@@ -56,27 +56,29 @@ def replay(m, d, entry, output, rounds, force_harvest=False):
     old_iterations = m.opt.iterations
     old_tolerance = wp.clone(m.opt.tolerance)
     snapshot = np.load(entry)
-    restored = []
-    for key in snapshot.files:
-        parts = key.split('.')
-        if parts[0] not in ('model', 'data'):
-            continue
-        obj = m if parts[0] == 'model' else d
-        try:
-            for part in parts[1:]:
-                obj = obj[int(part)] if part.isdigit() else getattr(obj, part)
-        except (AttributeError, IndexError, TypeError) as exc:
-            raise RuntimeError(f'captured array missing: {key}') from exc
-        if not isinstance(obj, wp.array):
-            raise RuntimeError(f'captured target is not an array: {key}')
-        value = snapshot[key]
-        if tuple(value.shape) != tuple(obj.numpy().shape):
-            raise RuntimeError(f'captured shape mismatch: {key}: {value.shape} vs {obj.shape}')
-        restored.append((obj, wp.array(value, dtype=obj.dtype, shape=obj.shape, device=obj.device)))
+    restored = {}
 
     def restore_entry(model, data, ctx, grad=True, compact=False):
-        for target, saved in restored:
-            wp.copy(target, saved)
+        # _solve replaces data.qfrc_smooth with a padded effective-force buffer.
+        # Resolve targets against this invocation's data, not the outer live Data.
+        for key in snapshot.files:
+            parts = key.split('.')
+            if parts[0] not in ('model', 'data'):
+                continue
+            obj = model if parts[0] == 'model' else data
+            try:
+                for part in parts[1:]:
+                    obj = obj[int(part)] if part.isdigit() else getattr(obj, part)
+            except (AttributeError, IndexError, TypeError) as exc:
+                raise RuntimeError(f'captured array missing: {key}') from exc
+            if not isinstance(obj, wp.array):
+                raise RuntimeError(f'captured target is not an array: {key}')
+            if key not in restored:
+                value = snapshot[key]
+                if tuple(value.shape) != tuple(obj.numpy().shape):
+                    raise RuntimeError(f'captured shape mismatch: {key}: {value.shape} vs {obj.shape}')
+                restored[key] = wp.array(value, dtype=obj.dtype, shape=obj.shape, device=obj.device)
+            wp.copy(obj, restored[key])
         original_init(model, data, ctx, grad=grad, compact=compact)
 
     results = []
