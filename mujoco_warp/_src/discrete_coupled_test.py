@@ -685,6 +685,25 @@ class SparseNewtonTest(parameterized.TestCase):
         sparse.newton_decrement.numpy(), dense.newton_decrement.numpy(), rtol=3e-3, atol=3e-4
       )
 
+  def test_capture_rebuilds_cache_after_jacobian_changes(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture needs a CUDA device")
+    m, d, dense, sparse, _ = self._contexts()
+    self._set_contact_state(d, dense, sparse, types.ConstraintState.CONE)
+    self._directions(m, d, dense, sparse)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      with wp.ScopedCapture() as capture:
+        solver._sparse_newton_prepare(m, d, sparse)
+        solver._update_gradient(m, d, sparse)
+    jac = d.efc.J.numpy().copy()
+    for scale in (0.7, 1.3, 1.0):
+      d.efc.J.assign(jac * scale)
+      with mock.patch.object(solver, "_use_sparse_newton", return_value=False):
+        solver._update_gradient(m, d, dense)
+      wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(sparse.search.numpy(), dense.search.numpy(), rtol=3e-3, atol=3e-4)
+
+
 
 class DiscreteCoupledRolloutTest(parameterized.TestCase):
   """Discrete rollouts of the branch with its floor contacts, deterministic, bitwise run to run."""
