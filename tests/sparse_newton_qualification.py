@@ -6,6 +6,7 @@ what they do at the measurement point. They must be the cgprecond oracle scripts
 handoff. Results are diagnostics, not automatic physics acceptance gates.
 """
 import argparse
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ def arrays(obj):
     return found
 
 
-def replay(m, d, entry, output, rounds):
+def replay(m, d, entry, output, rounds, force_harvest=False):
     from mujoco_warp import step
     from mujoco_warp._src import solver, types
 
@@ -87,9 +88,21 @@ def replay(m, d, entry, output, rounds):
                 wp.copy(target, saved)
             m.opt.tolerance.fill_(1e-8)
             m.opt.solver = types.SolverType.NEWTON
-            if mode == 'sparse' and not dispatch(m, d):
-                raise RuntimeError('sparse Newton dispatch rejected this captured scene')
-            solver._use_sparse_newton = dispatch if mode == 'sparse' else lambda *args, **kwargs: False
+            if mode == 'sparse':
+                if force_harvest:
+                    # Test only the small-model case: use the production predicate with
+                    # its size gate lifted, without relaxing the real row-capacity gate.
+                    eligible = (m.nv < 1024 and 0 < d.njmax <= min(1024, m.nv // 4)
+                                and dispatch(dataclasses.replace(m, nv=1024), d))
+                    if not eligible:
+                        raise RuntimeError('harvest fails sparse Newton prerequisites other than the size gate')
+                    solver._use_sparse_newton = lambda *args, **kwargs: True
+                else:
+                    if not dispatch(m, d):
+                        raise RuntimeError('sparse Newton dispatch rejected this captured scene')
+                    solver._use_sparse_newton = dispatch
+            else:
+                solver._use_sparse_newton = lambda *args, **kwargs: False
             solver.init_context = restore_entry
             wp.synchronize()
             start = time.perf_counter()
@@ -98,8 +111,8 @@ def replay(m, d, entry, output, rounds):
             elapsed = time.perf_counter() - start
             qacc, niter = d.qacc.numpy().copy(), d.solver_niter.numpy().copy()
             results.append((mode, qacc, niter))
-            emit('entry', mode=mode, wall_s=elapsed, niter=niter.tolist(),
-                 below_cap=bool(np.all(niter < 500)))
+            emit('entry', mode=mode, forced_harvest=force_harvest and mode == 'sparse',
+                 wall_s=elapsed, niter=niter.tolist(), below_cap=bool(np.all(niter < 500)))
         np.savez(output, qacc=np.stack([x[1] for x in results]),
                  niter=np.stack([x[2] for x in results]), modes=np.asarray([x[0] for x in results]))
         ref = results[0][1].astype(np.float64)
@@ -161,7 +174,7 @@ def main():
     emit('setup', scene=args.scene, entry=str(entry), overlay=str(HERE), contention=args.contention,
          note='captured entry restored into reconstructed live model; native stopping rules retained')
     def measure(m, d):
-        replay(m, d, entry, args.output, args.rounds)
+        replay(m, d, entry, args.output, args.rounds, force_harvest=args.scene == 'harvest')
     # The oracle drivers supply scene setup, including the partial seed checkpoint.
     # Fail loudly if their known insertion points have changed.
     if args.scene == 'seed':
