@@ -10,9 +10,6 @@ import dataclasses
 import json
 import os
 from pathlib import Path
-import runpy
-import shutil
-import tempfile
 import sys
 import time
 
@@ -85,26 +82,23 @@ def replay(m, d, entry, output, rounds, force_harvest=False):
     try:
         m.opt.iterations = 500
         m.opt.tolerance.fill_(1e-8)
-        for mode in ['dense', 'dense'] + [x for _ in range(rounds) for x in ('sparse', 'dense')]:
+        for _ in range(rounds):
+            mode = 'sparse'
             for target, saved in initial:
                 wp.copy(target, saved)
             m.opt.tolerance.fill_(1e-8)
             m.opt.solver = types.SolverType.NEWTON
-            if mode == 'sparse':
-                if force_harvest:
-                    # Test only the small-model case: use the production predicate with
-                    # its size gate lifted, without relaxing the real row-capacity gate.
-                    eligible = (m.nv < 1024 and 0 < d.njmax <= min(1024, m.nv // 4)
-                                and dispatch(dataclasses.replace(m, nv=1024), d))
-                    if not eligible:
-                        raise RuntimeError('harvest fails sparse Newton prerequisites other than the size gate')
-                    solver._use_sparse_newton = lambda *args, **kwargs: True
-                else:
-                    if not dispatch(m, d):
-                        raise RuntimeError('sparse Newton dispatch rejected this captured scene')
-                    solver._use_sparse_newton = dispatch
+            if force_harvest:
+                # Lift only the size gate; retain the real row-capacity bound.
+                eligible = (m.nv < 1024 and 0 < d.njmax <= min(1024, m.nv // 4)
+                            and dispatch(dataclasses.replace(m, nv=1024), d))
+                if not eligible:
+                    raise RuntimeError('harvest fails sparse Newton prerequisites other than the size gate')
+                solver._use_sparse_newton = lambda *args, **kwargs: True
             else:
-                solver._use_sparse_newton = lambda *args, **kwargs: False
+                if not dispatch(m, d):
+                    raise RuntimeError('sparse Newton dispatch rejected this captured scene')
+                solver._use_sparse_newton = dispatch
             solver.init_context = restore_entry
             wp.synchronize()
             start = time.perf_counter()
@@ -117,12 +111,6 @@ def replay(m, d, entry, output, rounds, force_harvest=False):
                  wall_s=elapsed, niter=niter.tolist(), below_cap=bool(np.all(niter < 500)))
         np.savez(output, qacc=np.stack([x[1] for x in results]),
                  niter=np.stack([x[2] for x in results]), modes=np.asarray([x[0] for x in results]))
-        ref = results[0][1].astype(np.float64)
-        for index, (mode, qacc, _) in enumerate(results[1:], 1):
-            delta = qacc.astype(np.float64) - ref
-            emit('entry_diff', index=index, mode=mode,
-                 relative_l2=float(np.linalg.norm(delta) / max(np.linalg.norm(ref), 1e-30)),
-                 max_abs=float(np.max(np.abs(delta))))
     finally:
         solver.init_context = original_init
         solver._use_sparse_newton = dispatch
@@ -135,23 +123,42 @@ def replay(m, d, entry, output, rounds, force_harvest=False):
         wp.synchronize()
 
 
-def objective(entry, result, tool):
-    # The prototype constructs the float64 objective and also runs its CPU Newton solve.
-    # Keep the prototype's generated CPU solution out of the source evidence.
+def objective(entry, result, tool, dense_reference, cpu_reference):
+    # Load only the objective definitions, not the prototype's CPU Newton run.
+    source = tool.read_text()
+    marker = 'start=time.perf_counter()'
+    if source.count(marker) != 1:
+        raise RuntimeError('unexpected CPU objective tool')
     old = sys.argv
+    ns = {'__name__': '__objective__'}
     try:
-        with tempfile.TemporaryDirectory() as directory:
-            copied = Path(directory) / 'entry.npz'
-            shutil.copyfile(entry, copied)
-            sys.argv = [str(tool), str(copied)]
-            ns = runpy.run_path(str(tool))
+        sys.argv = [str(tool), str(entry)]
+        exec(compile(source[:source.index(marker)], str(tool), 'exec'), ns)
     finally:
         sys.argv = old
-    with np.load(result) as values:
-        for i, (mode, qacc, niter) in enumerate(zip(values['modes'], values['qacc'], values['niter'])):
-            cost, grad, _ = ns['evaluate'](qacc[0].astype(np.float64), False)
-            emit('objective', index=i, mode=str(mode), cost=float(cost),
-                 scaled_grad=float(np.linalg.norm(grad) * ns['inertia_scale']), niter=niter.tolist())
+    def evaluate(label, qacc, niter=None):
+        x = np.asarray(qacc, dtype=np.float64).reshape(-1)
+        cost, grad, _ = ns['evaluate'](x, False)
+        emit('objective', mode=label, cost=float(cost),
+             scaled_grad=float(np.linalg.norm(grad) * ns['inertia_scale']), niter=niter)
+        return float(cost)
+    with np.load(dense_reference) as dense, np.load(cpu_reference) as cpu, np.load(result) as values:
+        a, b = dense['qacc'][0], dense['qacc'][1]
+        ca = evaluate('saved_dense_a', a, dense['niter'][0].tolist())
+        cb = evaluate('saved_dense_b', b, dense['niter'][1].tolist())
+        evaluate('saved_cpu_schur', cpu['qacc'])
+        delta = a.astype(np.float64) - b.astype(np.float64)
+        emit('native_aa_floor', objective_abs=abs(ca - cb),
+             qacc_relative_l2=float(np.linalg.norm(delta) / max(np.linalg.norm(a), 1e-30)),
+             qacc_max_abs=float(np.max(np.abs(delta))),
+             note='saved dense Newton solutions; objective reconstructed in float64')
+        for index, (qacc, niter) in enumerate(zip(values['qacc'], values['niter'])):
+            cost = evaluate(f'sparse_{index}', qacc, niter.tolist())
+            delta = qacc.astype(np.float64) - a.astype(np.float64)
+            emit('sparse_vs_saved_dense', index=index, objective_delta=cost-ca,
+                 qacc_relative_l2=float(np.linalg.norm(delta) / max(np.linalg.norm(a), 1e-30)),
+                 qacc_max_abs=float(np.max(np.abs(delta))))
+    ns['s'].close()
 
 
 def main():
@@ -159,6 +166,8 @@ def main():
     p.add_argument('scene', choices=('seed', 'harvest'))
     p.add_argument('--rounds', type=int, default=3)
     p.add_argument('--entry', type=Path)
+    p.add_argument('--dense-reference', type=Path)
+    p.add_argument('--cpu-reference', type=Path)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--drivers', type=Path, default=Path('/tmp'))
     p.add_argument('--contention', required=True)
@@ -169,6 +178,8 @@ def main():
         p.error('--rounds and --steps must be positive')
     if args.throughput and args.scene != 'seed':
         p.error('--throughput requires seed')
+    if args.entry and not args.throughput and (not args.dense_reference or not args.cpu_reference):
+        p.error('custom --entry requires matching --dense-reference and --cpu-reference')
     import mujoco_warp
     if not Path(mujoco_warp.__file__).resolve().is_relative_to(HERE):
         raise RuntimeError(f'candidate overlay not imported: {mujoco_warp.__file__}')
@@ -247,7 +258,10 @@ def main():
         if exc.code not in (None, 0):
             raise
     if not args.throughput:
-        objective(entry, args.output, args.drivers / 'cgprecond_newton.py')
+        name = 'helios' if args.scene == 'seed' else 'harvest'
+        dense = args.dense_reference or EVIDENCE / f'cgprecond-{name}-dense-oracle.npz'
+        cpu = args.cpu_reference or EVIDENCE / f'cgprecond-{name}-oracle-entry-newton-cpu.npz'
+        objective(entry, args.output, args.drivers / 'cgprecond_newton.py', dense, cpu)
 
 
 if __name__ == '__main__':
