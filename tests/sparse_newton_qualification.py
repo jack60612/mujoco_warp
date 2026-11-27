@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""FarmSim-only sparse Newton qualification; see --help for prerequisites and limits.
+
+The historical drivers construct the exact scene and live state; this harness replaces only
+what they do at the measurement point. They must be the cgprecond oracle scripts from the
+handoff. Results are diagnostics, not automatic physics acceptance gates.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import tempfile
+import sys
+import time
+
+import numpy as np
+import warp as wp
+
+HERE = Path(__file__).resolve().parents[1]
+EVIDENCE = Path('/home/jackn/DevProjects/farm-sim-evidence')
+
+
+def emit(kind, **fields):
+    print('QUAL_JSON ' + json.dumps(dict(kind=kind, **fields), allow_nan=False), flush=True)
+
+
+def arrays(obj):
+    found, seen = [], set()
+    def visit(value):
+        if id(value) in seen:
+            return
+        seen.add(id(value))
+        if isinstance(value, wp.array):
+            found.append((value, wp.clone(value)))
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                visit(item)
+        elif hasattr(value, '__dict__') and value.__class__.__module__.startswith('mujoco_warp'):
+            for item in vars(value).values():
+                visit(item)
+    visit(obj)
+    return found
+
+
+def replay(m, d, entry, output, rounds):
+    from mujoco_warp import step
+    from mujoco_warp._src import solver, types
+
+    original_init = solver.init_context
+    dispatch = solver._use_sparse_newton
+    initial = arrays(d) + arrays(m)
+    original_solver = m.opt.solver
+    old_iterations = m.opt.iterations
+    old_tolerance = wp.clone(m.opt.tolerance)
+    snapshot = np.load(entry)
+    restored = []
+    for key in snapshot.files:
+        parts = key.split('.')
+        if parts[0] not in ('model', 'data'):
+            continue
+        obj = m if parts[0] == 'model' else d
+        try:
+            for part in parts[1:]:
+                obj = obj[int(part)] if part.isdigit() else getattr(obj, part)
+        except (AttributeError, IndexError, TypeError) as exc:
+            raise RuntimeError(f'captured array missing: {key}') from exc
+        if not isinstance(obj, wp.array):
+            raise RuntimeError(f'captured target is not an array: {key}')
+        value = snapshot[key]
+        if tuple(value.shape) != tuple(obj.numpy().shape):
+            raise RuntimeError(f'captured shape mismatch: {key}: {value.shape} vs {obj.shape}')
+        restored.append((obj, wp.array(value, dtype=obj.dtype, shape=obj.shape, device=obj.device)))
+
+    def restore_entry(model, data, ctx, grad=True, compact=False):
+        for target, saved in restored:
+            wp.copy(target, saved)
+        original_init(model, data, ctx, grad=grad, compact=compact)
+
+    results = []
+    try:
+        m.opt.iterations = 500
+        m.opt.tolerance.fill_(1e-8)
+        for mode in ['dense', 'dense'] + [x for _ in range(rounds) for x in ('sparse', 'dense')]:
+            for target, saved in initial:
+                wp.copy(target, saved)
+            m.opt.tolerance.fill_(1e-8)
+            m.opt.solver = types.SolverType.NEWTON
+            if mode == 'sparse' and not dispatch(m, d):
+                raise RuntimeError('sparse Newton dispatch rejected this captured scene')
+            solver._use_sparse_newton = dispatch if mode == 'sparse' else lambda *args, **kwargs: False
+            solver.init_context = restore_entry
+            wp.synchronize()
+            start = time.perf_counter()
+            step(m, d)
+            wp.synchronize()
+            elapsed = time.perf_counter() - start
+            qacc, niter = d.qacc.numpy().copy(), d.solver_niter.numpy().copy()
+            results.append((mode, qacc, niter))
+            emit('entry', mode=mode, wall_s=elapsed, niter=niter.tolist(),
+                 below_cap=bool(np.all(niter < 500)))
+        np.savez(output, qacc=np.stack([x[1] for x in results]),
+                 niter=np.stack([x[2] for x in results]), modes=np.asarray([x[0] for x in results]))
+        ref = results[0][1].astype(np.float64)
+        for index, (mode, qacc, _) in enumerate(results[1:], 1):
+            delta = qacc.astype(np.float64) - ref
+            emit('entry_diff', index=index, mode=mode,
+                 relative_l2=float(np.linalg.norm(delta) / max(np.linalg.norm(ref), 1e-30)),
+                 max_abs=float(np.max(np.abs(delta))))
+    finally:
+        solver.init_context = original_init
+        solver._use_sparse_newton = dispatch
+        m.opt.solver = original_solver
+        m.opt.iterations = old_iterations
+        wp.copy(m.opt.tolerance, old_tolerance)
+        for target, saved in initial:
+            wp.copy(target, saved)
+        snapshot.close()
+        wp.synchronize()
+
+
+def objective(entry, result, tool):
+    # The prototype constructs the float64 objective and also runs its CPU Newton solve.
+    # Keep the prototype's generated CPU solution out of the source evidence.
+    old = sys.argv
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            copied = Path(directory) / 'entry.npz'
+            shutil.copyfile(entry, copied)
+            sys.argv = [str(tool), str(copied)]
+            ns = runpy.run_path(str(tool))
+    finally:
+        sys.argv = old
+    with np.load(result) as values:
+        for i, (mode, qacc, niter) in enumerate(zip(values['modes'], values['qacc'], values['niter'])):
+            cost, grad, _ = ns['evaluate'](qacc[0].astype(np.float64), False)
+            emit('objective', index=i, mode=str(mode), cost=float(cost),
+                 scaled_grad=float(np.linalg.norm(grad) * ns['inertia_scale']), niter=niter.tolist())
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('scene', choices=('seed', 'harvest'))
+    p.add_argument('--rounds', type=int, default=3)
+    p.add_argument('--entry', type=Path)
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--drivers', type=Path, default=Path('/tmp'))
+    p.add_argument('--contention', required=True)
+    p.add_argument('--throughput', choices=('cg', 'sparse'))
+    p.add_argument('--steps', type=int, default=10)
+    args = p.parse_args()
+    if args.rounds < 1 or args.steps < 1:
+        p.error('--rounds and --steps must be positive')
+    if args.throughput and args.scene != 'seed':
+        p.error('--throughput requires seed')
+    import mujoco_warp
+    if not Path(mujoco_warp.__file__).resolve().is_relative_to(HERE):
+        raise RuntimeError(f'candidate overlay not imported: {mujoco_warp.__file__}')
+    entry = args.entry or EVIDENCE / ('cgprecond-helios-oracle-entry.npz' if args.scene == 'seed' else 'cgprecond-harvest-oracle-entry.npz')
+    emit('setup', scene=args.scene, entry=str(entry), overlay=str(HERE), contention=args.contention,
+         note='captured entry restored into reconstructed live model; native stopping rules retained')
+    def measure(m, d):
+        replay(m, d, entry, args.output, args.rounds)
+    # The oracle drivers supply scene setup, including the partial seed checkpoint.
+    # Fail loudly if their known insertion points have changed.
+    if args.scene == 'seed':
+        driver = args.drivers / 'cgprecond-helios-oracle.py'
+        text = driver.read_text()
+        if args.throughput:
+            marker = '        from mujoco_warp._src import smooth, support\n'
+            injection = '''
+        from mujoco_warp._src import solver, types
+        create_original = solver._create_solver_context
+        creation_count = [0]
+        def force_solver(m, d, *a, **kw):
+            m.opt.solver = types.SolverType.CG if throughput_mode == 'cg' else types.SolverType.NEWTON
+            m.opt.iterations = 500
+            m.opt.tolerance.fill_(1e-8)
+            if throughput_mode == 'sparse' and not solver._use_sparse_newton(m, d):
+                raise RuntimeError('sparse Newton dispatch rejected seed graph')
+            creation_count[0] += 1
+            return create_original(m, d, *a, **kw)
+        solver._create_solver_context = force_solver
+'''
+            if text.count(marker) != 1:
+                raise RuntimeError('unexpected seed driver imports')
+            text = text.replace(marker, marker + injection, 1)
+            start = text.index('            def wrapped_step(actions):')
+            end = text.index('            env.step = wrapped_step', start)
+            text = text[:start] + '''
+            def wrapped_step(actions):
+                nonlocal completed
+                if env.binding.time_s < 0.8:
+                    return old_step(actions)
+                if not creation_count[0]:
+                    raise RuntimeError('solver context was not observed during graph construction')
+                wp.synchronize()
+                old_step(actions)
+                wp.synchronize()
+                for i in range(throughput_steps):
+                    before = env.binding.time_s
+                    start = time.perf_counter()
+                    old_step(actions)
+                    wp.synchronize()
+                    wall = time.perf_counter() - start
+                    sim = env.binding.time_s - before
+                    emit('control_step', mode=throughput_mode, index=i, wall_s=wall,
+                         sim_s=sim, sim_s_per_wall_s=sim / wall,
+                         context_creations=creation_count[0])
+                completed = True
+                raise StopIteration('control-step throughput complete')
+''' + text[end:]
+        else:
+            start = text.index('                    import cgprecond_capture as capture')
+            end = text.index("                    raise StopIteration('Newton oracle captured')", start)
+            text = text[:start] + '                    measure(m, d)\n                    completed = True\n' + text[end:]
+        sys.argv = [str(driver), '--state', '0', '--rounds', '1', '--kernel-repeats', '1',
+                    '--contention', args.contention, '--candidate-root', str(HERE / 'mujoco_warp/_src')]
+    else:
+        driver = args.drivers / 'cgprecond-harvest-oracle.py'
+        text = driver.read_text()
+        start = text.index('        from mujoco_warp import step as mjstep')
+        end = text.index('        raise SystemExit(0)', start)
+        text = text[:start] + '        measure(env.binding.physics.mjw_model, env.binding.physics.mjw_data)\n' + text[end:]
+        os.environ.update(FAST='1', CAP='500', TOL='1e-8', STEPS='3', WORLDS='1')
+        os.environ.pop('NEWTON', None)
+    try:
+        exec(compile(text, str(driver), 'exec'), {'__name__': '__main__', 'measure': measure,
+             'throughput_mode': args.throughput, 'throughput_steps': args.steps, 'emit': emit, 'time': time})
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            raise
+    if not args.throughput:
+        objective(entry, args.output, args.drivers / 'cgprecond_newton.py')
+
+
+if __name__ == '__main__':
+    main()
