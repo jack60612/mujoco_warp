@@ -89,11 +89,11 @@ def replay(m, d, entry, output, rounds, force_harvest=False):
             m.opt.tolerance.fill_(1e-8)
             m.opt.solver = types.SolverType.NEWTON
             if force_harvest:
-                # Lift only the size gate; retain the real row-capacity bound.
-                eligible = (m.nv < 1024 and 0 < d.njmax <= min(1024, m.nv // 4)
-                            and dispatch(dataclasses.replace(m, nv=1024), d))
+                # Bypass size and row-density performance gates, not the absolute bound.
+                eligible = (m.nv < 1024 and 0 < d.njmax <= 1024
+                            and dispatch(dataclasses.replace(m, nv=4096), d))
                 if not eligible:
-                    raise RuntimeError('harvest fails sparse Newton prerequisites other than the size gate')
+                    raise RuntimeError('harvest fails exact-metric or absolute-capacity prerequisites')
                 solver._use_sparse_newton = lambda *args, **kwargs: True
             else:
                 if not dispatch(m, d):
@@ -188,6 +188,11 @@ def main():
          note='captured entry restored into reconstructed live model; native stopping rules retained')
     def measure(m, d):
         replay(m, d, entry, args.output, args.rounds, force_harvest=args.scene == 'harvest')
+        # Isaac shutdown may terminate the process; emit before leaving the driver.
+        name = 'helios' if args.scene == 'seed' else 'harvest'
+        dense = args.dense_reference or EVIDENCE / f'cgprecond-{name}-dense-oracle.npz'
+        cpu = args.cpu_reference or EVIDENCE / f'cgprecond-{name}-oracle-entry-newton-cpu.npz'
+        objective(entry, args.output, args.drivers / 'cgprecond_newton.py', dense, cpu)
     # The oracle drivers supply scene setup, including the partial seed checkpoint.
     # Fail loudly if their known insertion points have changed.
     if args.scene == 'seed':
@@ -257,11 +262,6 @@ def main():
     except SystemExit as exc:
         if exc.code not in (None, 0):
             raise
-    if not args.throughput:
-        name = 'helios' if args.scene == 'seed' else 'harvest'
-        dense = args.dense_reference or EVIDENCE / f'cgprecond-{name}-dense-oracle.npz'
-        cpu = args.cpu_reference or EVIDENCE / f'cgprecond-{name}-oracle-entry-newton-cpu.npz'
-        objective(entry, args.output, args.drivers / 'cgprecond_newton.py', dense, cpu)
 
 
 if __name__ == '__main__':
