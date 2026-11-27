@@ -576,6 +576,116 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     np.testing.assert_array_equal(after[1], qacc_constraint[1])
 
 
+class SparseNewtonTest(parameterized.TestCase):
+  """Compare the row-space Newton direction with the native dense Hessian."""
+
+  def _contexts(self):
+    _, _, m, d = test_data.fixture(
+      xml=_xml(False, floor=True), keyframe=0, nworld=1, nconmax=64, njmax=128,
+      overrides={
+        "opt.solver": types.SolverType.NEWTON,
+        "opt.cone": types.ConeType.ELLIPTIC,
+        "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE,
+      },
+    )
+    self.assertTrue(m.is_sparse)
+    self.assertTrue(m.efm_qH_coupled)
+    # Generate the actual contact Jacobian, constraint groups and coupled metric factor.
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=False):
+      mjw.forward(m, d)
+      dense = solver._create_solver_context(m, d)
+      solver.init_context(m, d, dense, grad=False)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      sparse = solver._create_solver_context(m, d)
+      solver.init_context(m, d, sparse, grad=False)
+    n = int(d.nefc.numpy()[0])
+    self.assertGreater(n, 0)
+    self.assertLess(n, d.njmax)
+    return m, d, dense, sparse, n
+
+  def _set_contact_state(self, d, dense, sparse, state):
+    n = int(d.nefc.numpy()[0])
+    row_type = d.efc.type.numpy()[0]
+    ids = d.efc.id.numpy()[0]
+    addresses = d.contact.efc_address.numpy()
+    dims = d.contact.dim.numpy()
+    residual = dense.Jaref.numpy()
+    states = d.efc.state.numpy()
+    contacts = set()
+    for row in range(n):
+      if row_type[row] == int(types.ConstraintType.CONTACT_ELLIPTIC):
+        contacts.add(int(ids[row]))
+    self.assertNotEmpty(contacts)
+    for contact in contacts:
+      rows = addresses[contact, : dims[contact]]
+      self.assertTrue(np.all((rows >= 0) & (rows < n)))
+      states[0, rows] = int(state)
+      # A nonzero tangent gives a well-defined cone curvature, with anisotropic friction.
+      residual[0, rows] = 0.0
+      residual[0, rows[0]] = -0.25
+      residual[0, rows[1:]] = np.linspace(0.3, 0.7, len(rows) - 1)
+    d.efc.state.assign(states)
+    dense.Jaref.assign(residual)
+    sparse.Jaref.assign(residual)
+
+  def _directions(self, m, d, dense, sparse):
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=False):
+      solver._update_gradient(m, d, dense)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      solver._update_gradient(m, d, sparse)
+    np.testing.assert_allclose(sparse.search.numpy(), dense.search.numpy(), rtol=3e-3, atol=3e-4)
+    np.testing.assert_allclose(sparse.newton_decrement.numpy(), dense.newton_decrement.numpy(), rtol=3e-3, atol=3e-4)
+    np.testing.assert_allclose(sparse.search_dot.numpy(), dense.search_dot.numpy(), rtol=5e-3, atol=3e-4)
+
+  @parameterized.parameters(
+    types.ConstraintState.CONE, types.ConstraintState.QUADRATIC, types.ConstraintState.SATISFIED
+  )
+  def test_contact_curvature_matches_dense(self, state):
+    m, d, dense, sparse, _ = self._contexts()
+    self._set_contact_state(d, dense, sparse, state)
+    self._directions(m, d, dense, sparse)
+
+  def test_full_solve_matches_dense(self):
+    results = []
+    for sparse in (False, True):
+      _, _, m, d = test_data.fixture(
+        xml=_xml(False, floor=True), keyframe=0, nworld=1, nconmax=64, njmax=128,
+        overrides={
+          "opt.solver": types.SolverType.NEWTON,
+          "opt.cone": types.ConeType.ELLIPTIC,
+          "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE,
+        },
+      )
+      with mock.patch.object(solver, "_use_sparse_newton", return_value=sparse):
+        mjw.forward(m, d)
+      self.assertGreater(int(d.nefc.numpy()[0]), 0)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy()))
+    for dense, sparse in zip(*results):
+      np.testing.assert_allclose(sparse, dense, rtol=3e-3, atol=3e-4)
+
+  def test_capture_replay_with_changing_row_count(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture needs a CUDA device")
+    m, d, dense, sparse, n = self._contexts()
+    self._set_contact_state(d, dense, sparse, types.ConstraintState.CONE)
+    # Compile all kernels before capture; the graph must read nefc at replay time.
+    self._directions(m, d, dense, sparse)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      with wp.ScopedCapture() as capture:
+        solver._update_gradient(m, d, sparse)
+    nblocks = d.efc.jtdaj_nblock.numpy().copy()
+    for count in (0, n, 0, n):
+      d.nefc.fill_(count)
+      d.efc.jtdaj_nblock.assign(nblocks if count else np.zeros_like(nblocks))
+      with mock.patch.object(solver, "_use_sparse_newton", return_value=False):
+        solver._update_gradient(m, d, dense)
+      wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(sparse.search.numpy(), dense.search.numpy(), rtol=3e-3, atol=3e-4)
+      np.testing.assert_allclose(
+        sparse.newton_decrement.numpy(), dense.newton_decrement.numpy(), rtol=3e-3, atol=3e-4
+      )
+
+
 class DiscreteCoupledRolloutTest(parameterized.TestCase):
   """Discrete rollouts of the branch with its floor contacts, deterministic, bitwise run to run."""
 
