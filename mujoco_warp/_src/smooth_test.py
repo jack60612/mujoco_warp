@@ -1928,6 +1928,33 @@ class SmoothTest(parameterized.TestCase):
     mjw.solve_m(m, d, res, d.qfrc_smooth)
     _assert_eq(res.numpy()[0], ref[0], "M \\ qfrc_smooth (mixed blocks)")
 
+  @parameterized.parameters(False, True)
+  def test_solve_m_tree_mask(self, deterministic):
+    def chain(n):
+      return '<body pos="0 0 .05"><joint/><geom size=".02"/>' * n + "</body>" * n
+
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco><default><joint armature="1"/></default><worldbody>
+        {chain(70)}{chain(7)}{chain(6)}
+      </worldbody></mujoco>
+      """,
+      nworld=2,
+    )
+    if deterministic:
+      m.opt.deterministic |= types.DeterminismType.ATOMICS
+    mjw.crb(m, d)
+    mjw.factor_m(m, d)
+    rhs = wp.ones((2, m.nv), dtype=float)
+    baseline = wp.empty_like(rhs)
+    masked = wp.empty_like(rhs)
+    mjw.solve_m(m, d, baseline, rhs)
+    active = np.array([[1, 0, 1], [0, 1, 0]], dtype=np.int32)
+    mjw.solve_m(m, d, masked, rhs, tree_active=wp.array(active, dtype=int))
+    expected = baseline.numpy()
+    expected[active[:, m.dof_treeid.numpy()] == 0] = 0
+    np.testing.assert_allclose(masked.numpy(), expected, rtol=1e-6, atol=1e-6)
+
   @parameterized.product(nworld=(1, 2), mode=("separate", "combined", "deterministic", "all_sparse", "wide"))
   def test_sparse_factor_sleep(self, nworld, mode):
     def chain(n):

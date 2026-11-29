@@ -4195,15 +4195,17 @@ def _solve_LD_sparse(
   x: wp.array2d[float],
   y: wp.array2d[float],
   x_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
 ):
   """Computes sparse backsubstitution: x = inv(L'*D*L)*y."""
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) or tree_active is not None
+  tree_awake = d.tree_awake if tree_active is None else tree_active
   if m.opt.deterministic & DeterminismType.ATOMICS:
     x_in = x_scratch if x_scratch is not None else wp.empty_like(x)
     wp.launch(
       _solve_LD_sparse_copy(enable_sleep),
       dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, y],
+      inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, y],
       outputs=[x],
     )
     for qLD_updates in reversed(m.qLD_updates):
@@ -4211,13 +4213,13 @@ def _solve_LD_sparse(
       wp.launch(
         _solve_LD_sparse_level(True, enable_sleep, True),
         dim=(d.nworld, qLD_updates.size),
-        inputs=[m.dof_treeid, d.tree_awake, L, qLD_updates, x_in],
+        inputs=[m.dof_treeid, tree_awake, L, qLD_updates, x_in],
         outputs=[x],
       )
     wp.launch(
       _solve_LD_sparse_diag(enable_sleep),
       dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, D, x],
+      inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, D, x],
       outputs=[x],
     )
     for qLD_updates in m.qLD_updates:
@@ -4225,7 +4227,7 @@ def _solve_LD_sparse(
       wp.launch(
         _solve_LD_sparse_level(False, enable_sleep, True),
         dim=(d.nworld, qLD_updates.size),
-        inputs=[m.dof_treeid, d.tree_awake, L, qLD_updates, x_in],
+        inputs=[m.dof_treeid, tree_awake, L, qLD_updates, x_in],
         outputs=[x],
       )
     return
@@ -4240,7 +4242,7 @@ def _solve_LD_sparse(
   wp.launch(
     _solve_LD_sparse_fused(m.nv, nlevels, enable_sleep),
     dim=(d.nworld, dim_block),
-    inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, L, D, m.qLD_all_updates, m.qLD_level_offsets, y],
+    inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, L, D, m.qLD_all_updates, m.qLD_level_offsets, y],
     outputs=[x],
     block_dim=dim_block,
   )
@@ -4351,14 +4353,16 @@ def _solve_blocks(
   D: wp.array2d[float],
   x: wp.array2d[float],
   y: wp.array2d[float],
+  tree_active: Optional[wp.array] = None,
 ):
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) or tree_active is not None
+  tree_awake = d.tree_awake if tree_active is None else tree_active
   for tile in m.M_tiles:
     if tile.elemid.size == 0:
       wp.launch(
         _small_cholesky_solve_block(tile.size, enable_sleep),
         dim=(d.nworld, tile.adr.size),
-        inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, tile.adr, D, L, y],
+        inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, tile.adr, D, L, y],
         outputs=[x],
         block_dim=m.block_dim.small_cholesky,
       )
@@ -4369,7 +4373,7 @@ def _solve_blocks(
       wp.launch_tiled(
         _tile_cholesky_solve_block(tile, enable_sleep),
         dim=(d.nworld, tile.adr.size),
-        inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, tile.adr, L, y],
+        inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, tile.adr, L, y],
         outputs=[x],
         block_dim=block_dim,
       )
@@ -4383,6 +4387,7 @@ def solve_LD(
   x: wp.array2d[float],
   y: wp.array2d[float],
   x_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
 ):
   """Computes backsubstitution for the inertia factorization.
 
@@ -4397,11 +4402,12 @@ def solve_LD(
     x: Output array for the solution.
     y: Input right-hand side array.
     x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
+    tree_active: Optional per-world tree mask; zero entries produce zero output.
   """
   if m.M_tiles:
-    _solve_blocks(m, d, L, D, x, y)
+    _solve_blocks(m, d, L, D, x, y, tree_active=tree_active)
   if L.shape[1] > m.qLD_block_total:
-    _solve_LD_sparse(m, d, L[:, m.qLD_block_total :], D, x, y, x_scratch=x_scratch)
+    _solve_LD_sparse(m, d, L[:, m.qLD_block_total :], D, x, y, x_scratch=x_scratch, tree_active=tree_active)
 
 
 def skip_qacc_smooth(m: Model, d: Data) -> bool:
@@ -4417,7 +4423,14 @@ def skip_qacc_smooth(m: Model, d: Data) -> bool:
 
 
 @event_scope
-def solve_m(m: Model, d: Data, x: wp.array2d[float], y: wp.array2d[float], x_scratch: Optional[wp.array] = None):
+def solve_m(
+  m: Model,
+  d: Data,
+  x: wp.array2d[float],
+  y: wp.array2d[float],
+  x_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
+):
   """Computes backsubstitution: x = qLD * y.
 
   Args:
@@ -4426,8 +4439,9 @@ def solve_m(m: Model, d: Data, x: wp.array2d[float], y: wp.array2d[float], x_scr
     x: Output array for the solution.
     y: Input right-hand side array.
     x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
+    tree_active: Optional per-world tree mask; zero entries produce zero output.
   """
-  solve_LD(m, d, d.qLD, d.qLDiagInv, x, y, x_scratch=x_scratch)
+  solve_LD(m, d, d.qLD, d.qLDiagInv, x, y, x_scratch=x_scratch, tree_active=tree_active)
 
 
 @wp.kernel
