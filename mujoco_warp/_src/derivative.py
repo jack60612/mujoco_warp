@@ -5344,6 +5344,7 @@ def eff_prec(
   tw_diag: Optional[wp.array] = None,
   skip: Optional[wp.array] = None,
   chol_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
 ):
   """Preconditions residual using backbone qHLD, folded diagonal, efm0_L, efm_L, or 1D rod twist."""
   has_rod_twist = m.nflexrodedge > 0 and not (
@@ -5360,7 +5361,7 @@ def eff_prec(
         inputs=[m.efm0_dofid],
         outputs=[res],
       )
-      smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch)
+      smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch, tree_active=tree_active)
       if has_rod_twist:
         wp.launch(
           _eff_twist_solve(has_tw_diag),
@@ -5449,7 +5450,7 @@ def eff_prec(
         inputs=[m.efm_dofid],
         outputs=[res],
       )
-      smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch)
+      smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch, tree_active=tree_active)
     if has_rod_twist:
       wp.launch(
         _eff_twist_solve(has_tw_diag),
@@ -5526,7 +5527,7 @@ def eff_prec(
       inputs=[m.efm_dofid],
       outputs=[res],
     )
-    smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch)
+    smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch, tree_active=tree_active)
     if has_rod_twist:
       wp.launch(
         _eff_twist_solve(has_tw_diag),
@@ -5568,7 +5569,7 @@ def eff_prec(
       )
     return
 
-  smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, vec, x_scratch=x_scratch)
+  smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, vec, x_scratch=x_scratch, tree_active=tree_active)
   if has_rod_twist:
     wp.launch(
       _eff_twist_solve(has_tw_diag),

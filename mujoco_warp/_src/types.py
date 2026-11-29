@@ -1092,6 +1092,8 @@ class Option:
     run_qacc_smooth: if False, the Newton solver starts every world from qacc_warmstart and the
       step skips computing qacc_smooth (left stale) and factorizing M (experimental); ignored with
       CG, disabled warmstart, noslip, or zero njmax or iterations
+    skip_unconstrained_trees: if True, CG skips components with no constraint rows, including
+      all trees coupled by the discrete effective metric
     contact_sensor_maxmatch: max number of contacts considered by contact sensor matching criteria
                              contacts matched after this value is exceded will be ignored
     warn_overflow: overflow warning bitmask (OverflowType)
@@ -1128,6 +1130,7 @@ class Option:
   run_collision_detection: bool
   run_rne_postconstraint: bool
   run_qacc_smooth: bool
+  skip_unconstrained_trees: bool
   contact_sensor_maxmatch: int
   warn_overflow: int
   deterministic: int
@@ -2970,6 +2973,7 @@ class SolverContext:
   flex_scratch: Optional[tuple] = None
   solve_ld_scratch: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
+  tree_active: Optional[wp.array] = None
   # dense elliptic Newton: virtual Hessian rows of cone-state rows (solver._cone_virtual_row)
   cone_coef: Optional[wp.array] = None
   cone_weight: Optional[wp.array] = None

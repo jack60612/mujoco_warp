@@ -4393,6 +4393,41 @@ class CompactSolverTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-2, rtol=1e-3)
 
 
+class SkipUnconstrainedComponentsTest(absltest.TestCase):
+  def test_discrete_metric_components(self):
+    bodies = "".join(
+      f'<body pos="{i * 0.5} 0 {0.08 if i == 0 else 1}">'
+      f'<freejoint/><geom size=".1"/><site name="s{i}"/></body>'
+      for i in range(4)
+    )
+    xml = f"""
+    <mujoco>
+      <option integrator="discrete" solver="CG" iterations="500" tolerance="1e-8"/>
+      <worldbody><geom type="plane" size="3 3 .1"/>{bodies}</worldbody>
+      <tendon>
+        <spatial damping="2"><site site="s0"/><site site="s1"/></spatial>
+        <spatial damping="2"><site site="s2"/><site site="s3"/></spatial>
+      </tendon>
+    </mujoco>
+    """
+    _, _, m, d = test_data.fixture(xml=xml, nworld=2)
+    _, _, ref_m, ref_d = test_data.fixture(xml=xml, nworld=2)
+    qpos = d.qpos.numpy()
+    qpos[1, 2] = 1.0
+    d.qpos.assign(qpos)
+    ref_d.qpos.assign(qpos)
+    self.assertFalse(m.opt.skip_unconstrained_trees)
+    m.opt.skip_unconstrained_trees = True
+    mjw.forward(m, d)
+    mjw.forward(ref_m, ref_d)
+    actual = d.qacc.numpy()
+    smooth = d.qacc_smooth.numpy()
+    np.testing.assert_array_equal(actual[0, 12:], smooth[0, 12:])
+    np.testing.assert_array_equal(actual[1], smooth[1])
+    np.testing.assert_allclose(actual[0, :12], ref_d.qacc.numpy()[0, :12], rtol=1e-5, atol=1e-5)
+    self.assertGreater(np.max(np.abs(actual[0, 6:12] - smooth[0, 6:12])), 1e-5)
+
+
 if __name__ == "__main__":
   wp.init()
   absltest.main()

@@ -771,6 +771,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   opt.deterministic = int(types.DeterminismType.NONE)
   opt.run_rne_postconstraint = False
   opt.run_qacc_smooth = True
+  opt.skip_unconstrained_trees = False
   contact_sensor_maxmatch_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_NUMERIC, "contact_sensor_maxmatch")
   if contact_sensor_maxmatch_id > -1:
     opt.contact_sensor_maxmatch = mjm.numeric_data[mjm.numeric_adr[contact_sensor_maxmatch_id]]
@@ -4094,6 +4095,7 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
     "opt.run_collision_detection",
     "opt.run_rne_postconstraint",
     "opt.run_qacc_smooth",
+    "opt.skip_unconstrained_trees",
   }
   mj_only_fields = {"opt.jacobian", "vis.quality.offsamples"}
 

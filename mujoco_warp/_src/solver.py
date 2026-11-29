@@ -4828,6 +4828,27 @@ def _jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min
   return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
 
 
+@wp.kernel(module="unique")
+def _zero_inactive_gradient(
+  nv: int,
+  dof_treeid: wp.array[int],
+  tree_active: wp.array2d[int],
+  grad: wp.array2d[float],
+  grad_dot: wp.array[float],
+):
+  worldid, tid = wp.tid()
+  local_dot = float(0.0)
+  for dofid in range(tid, nv, wp.block_dim()):
+    value = grad[worldid, dofid]
+    if tree_active[worldid, dof_treeid[dofid]] == 0:
+      value = 0.0
+      grad[worldid, dofid] = 0.0
+    local_dot += value * value
+  total = wp.tile_reduce(wp.add, wp.tile(local_dot, preserve_type=True))
+  if tid == 0:
+    grad_dot[worldid] = total[0]
+
+
 def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False, grad: bool = True):
   # grad = Ma - qfrc_smooth - qfrc_constraint (CG iterations set it in _update_qfrc_constraint)
   if m.opt.solver == types.SolverType.CG:
@@ -4836,6 +4857,14 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
         _update_gradient_grad_tiled,
         dim=d.nworld,
         inputs=[m.nv, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, ctx.done],
+        outputs=[ctx.grad, ctx.grad_dot],
+        block_dim=m.block_dim.update_gradient_grad,
+      )
+    if ctx.tree_active is not None:
+      wp.launch_tiled(
+        _zero_inactive_gradient,
+        dim=d.nworld,
+        inputs=[m.nv, m.dof_treeid, ctx.tree_active],
         outputs=[ctx.grad, ctx.grad_dot],
         block_dim=m.block_dim.update_gradient_grad,
       )
@@ -4864,11 +4893,12 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
           ctx.grad,
           x_scratch=ctx.solve_ld_scratch,
           tw_diag=ctx.tw_diag,
+          tree_active=ctx.tree_active,
         )
       else:
-        smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch)
+        smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch, tree_active=ctx.tree_active)
     else:
-      smooth.solve_m(m, d, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch)
+      smooth.solve_m(m, d, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch, tree_active=ctx.tree_active)
   elif m.opt.solver == types.SolverType.NEWTON:
     # h = M + (efc_J.T * efc_D * active) @ efc_J
     sc = _sparse_compact(ctx)
@@ -5818,6 +5848,30 @@ def solve(m: types.Model, d: types.Data):
     island.compute_island_mapping(m, d)
 
 
+@wp.kernel
+def _start_row_free_components(
+  dof_treeid: wp.array[int],
+  tree_active: wp.array2d[int],
+  qacc_smooth: wp.array2d[float],
+  qacc: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  if tree_active[worldid, dof_treeid[dofid]] == 0:
+    qacc[worldid, dofid] = qacc_smooth[worldid, dofid]
+
+
+@wp.kernel
+def _pin_row_free_force(
+  dof_treeid: wp.array[int],
+  tree_active: wp.array2d[int],
+  qfrc_smooth: wp.array2d[float],
+  Ma: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  if tree_active[worldid, dof_treeid[dofid]] == 0:
+    Ma[worldid, dofid] = qfrc_smooth[worldid, dofid]
+
+
 def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
   """Finds forces that satisfy constraints."""
   if m.opt.integrator == types.IntegratorType.DISCRETE:
@@ -5847,9 +5901,27 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
   # TODO(team): extend _warmstart_best to non-discrete integrators and compact solve
   if warmstart and run_qacc_smooth and m.opt.integrator == types.IntegratorType.DISCRETE and not compact:
     _warmstart_best(m, d, ctx)
+  if m.opt.skip_unconstrained_trees and m.opt.solver == types.SolverType.CG:
+    if compact:
+      raise ValueError("skip_unconstrained_trees does not support compact sleeping solves")
+    ctx.tree_active = wp.empty((d.nworld, m.ntree), dtype=int)
+    island.direct_dsu(m, d, wp.empty((d.nworld, m.ntree), dtype=int), ctx.tree_active)
+    wp.launch(
+      _start_row_free_components,
+      dim=(d.nworld, m.nv),
+      inputs=[m.dof_treeid, ctx.tree_active, d.qacc_smooth],
+      outputs=[d.qacc],
+    )
 
   #  context
   init_context(m, d, ctx, grad=False, compact=compact)
+  if ctx.tree_active is not None:
+    wp.launch(
+      _pin_row_free_force,
+      dim=(d.nworld, m.nv),
+      inputs=[m.dof_treeid, ctx.tree_active, d.qfrc_smooth],
+      outputs=[d.efc.Ma],
+    )
   _update_gradient(m, d, ctx, compact=compact)
 
   if ctx.nsolving is not None:
