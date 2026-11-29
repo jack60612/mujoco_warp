@@ -345,8 +345,8 @@ def _eval_elliptic_delta(
 
 
 class SolverTest(parameterized.TestCase):
-  def test_newton_decrement_termination(self):
-    """Newton stops when only its local model predicts convergence."""
+  def test_newton_gradient_termination(self):
+    """Newton terminates when its scaled gradient reaches tolerance."""
     solver_niter = wp.zeros(1, dtype=int)
     nsolving = wp.ones(1, dtype=int)
     done = wp.zeros(1, dtype=bool)
@@ -359,10 +359,7 @@ class SolverTest(parameterized.TestCase):
         wp.array([1.0e-6], dtype=float),
         2,
         wp.array([1.0], dtype=float),
-        wp.array([4.0e-12], dtype=float),
-        wp.array([1.0e-6], dtype=float),
-        wp.array([2.0e-6], dtype=float),
-        wp.array([1.0], dtype=float),
+        wp.array([4.0e-14], dtype=float),
         done,
       ],
       outputs=[solver_niter, overflow, nsolving, done],
@@ -388,9 +385,6 @@ class SolverTest(parameterized.TestCase):
         1,
         wp.array([1.0], dtype=float),
         wp.array([1.0], dtype=float),
-        wp.array([1.0], dtype=float),
-        wp.array([1.0], dtype=float),
-        wp.array([1.0], dtype=float),
         done,
       ],
       outputs=[solver_niter, overflow, nsolving, done],
@@ -401,8 +395,8 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(nsolving.numpy()[0], 0)
     self.assertTrue(overflow.numpy()[0] & types.OverflowType.ITERATIONS)
 
-  def test_solve_done_zero_alpha_early_out(self):
-    """Newton terminates immediately without overflow when linesearch alpha == 0."""
+  def test_newton_gradient_above_tolerance_continues(self):
+    """Newton continues until the gradient criterion or iteration limit."""
     solver_niter = wp.zeros(1, dtype=int)
     nsolving = wp.ones(1, dtype=int)
     done = wp.zeros(1, dtype=bool)
@@ -416,17 +410,14 @@ class SolverTest(parameterized.TestCase):
         100,
         wp.array([1.0], dtype=float),
         wp.array([1.0], dtype=float),
-        wp.array([1.0], dtype=float),
-        wp.array([0.0], dtype=float),
-        wp.array([0.0], dtype=float),
         done,
       ],
       outputs=[solver_niter, overflow, nsolving, done],
     )
 
-    self.assertTrue(done.numpy()[0])
+    self.assertFalse(done.numpy()[0])
     self.assertEqual(solver_niter.numpy()[0], 1)
-    self.assertEqual(nsolving.numpy()[0], 0)
+    self.assertEqual(nsolving.numpy()[0], 1)
     self.assertEqual(overflow.numpy()[0], 0)
 
   def test_solve_cg_finalize_iterations_overflow(self):

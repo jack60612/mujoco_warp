@@ -4448,9 +4448,6 @@ def _solve_done(warn_overflow: int):
     # In:
     ctx_inertia_scale_in: wp.array[float],
     ctx_grad_dot_in: wp.array[float],
-    ctx_newton_decrement_in: wp.array[float],
-    ctx_improvement_in: wp.array[float],
-    ctx_alpha_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Data out:
     solver_niter_out: wp.array[int],
@@ -4468,16 +4465,8 @@ def _solve_done(warn_overflow: int):
     tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
     scale = ctx_inertia_scale_in[worldid]
 
-    alpha = ctx_alpha_in[worldid]
-    improvement = scale * ctx_improvement_in[worldid]
     gradient = scale * wp.sqrt(ctx_grad_dot_in[worldid])
-    model_improvement = scale * 0.5 * ctx_newton_decrement_in[worldid]
-    done = (
-      (alpha == 0.0)
-      or (improvement > 0.0 and improvement < tolerance)
-      or (gradient < tolerance)
-      or (model_improvement < tolerance)
-    )
+    done = gradient < tolerance
     if done or solver_niter_out[worldid] == opt_iterations:
       # if the solver has converged or the maximum number of iterations has been reached then
       # mark this world as done and remove it from the number of unconverged worlds
@@ -4600,9 +4589,6 @@ def _solver_iteration(
         m.opt.iterations,
         ctx.inertia_scale,
         ctx.grad_dot,
-        ctx.newton_decrement,
-        ctx.improvement,
-        ctx.alpha,
         ctx.done,
       ],
       outputs=[d.solver_niter, d.overflow, nsolving, ctx.done],
