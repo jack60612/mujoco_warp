@@ -1478,6 +1478,7 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
     fuse_jv: Whether jv is computed in-kernel (True) or pre-computed (False).
   """
   block_dim = m.block_dim.linesearch_iterative
+  # More threads share the long reductions in a large single-world solve.
   if d.qacc.device.is_cuda and d.nworld == 1 and m.nv >= 1024 and not m.opt.deterministic and block_dim == 256:
     block_dim = 512
 
@@ -1633,6 +1634,56 @@ def _linesearch_jv_fused_kernel(is_sparse: bool, nv: int, dofs_per_thread: int, 
   return kernel
 
 
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+  for (int offset = 16; offset > 0; offset >>= 1)
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+#endif
+  return value;
+"""
+)
+def _linesearch_jv_warp_sum(value: float) -> float:
+  ...
+
+
+@cache_kernel
+def _linesearch_jv_sparse_warp(compact: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    nefc_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    dof_cdof_in: wp.array2d[int],
+    ctx_search_in: wp.array2d[float],
+    skip_in: wp.array[bool],
+    nrows: int,
+    ctx_jv_out: wp.array2d[float],
+  ):
+    worldid, row, lane = wp.tid()
+    if skip_in[worldid]:
+      return
+    for efcid in range(row, wp.min(nefc_in[worldid], ctx_jv_out.shape[1]), nrows):
+      rowadr = efc_J_rowadr_in[worldid, efcid]
+      rownnz = efc_J_rownnz_in[worldid, efcid]
+      dot = float(0.0)
+      for i in range(lane, rownnz, 32):
+        sparseid = rowadr + i
+        colind = efc_J_colind_in[worldid, 0, sparseid]
+        if wp.static(compact):
+          colind = dof_cdof_in[worldid, colind]
+          if colind < 0:
+            continue
+        dot += efc_J_in[worldid, 0, sparseid] * ctx_search_in[worldid, colind]
+      dot = _linesearch_jv_warp_sum(dot)
+      if lane == 0:
+        ctx_jv_out[worldid, efcid] = dot
+
+  return kernel
+
+
 @event_scope
 def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext):
   """Linesearch for constraint solver.
@@ -1680,14 +1731,25 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext):
         outputs=[ctx.jv],
       )
 
-    wp.launch(
-      _linesearch_jv_fused_kernel(
-        sc or m.is_sparse, m.nv, dofs_per_thread, sc, bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-      ),
-      dim=(d.nworld, d.njmax, threads_per_efc),
-      inputs=[d.nefc, dj.efc.J_rownnz, dj.efc.J_rowadr, dj.efc.J_colind, dj.efc.J, dj.dof_cdof, ctx.search, skip],
-      outputs=[ctx.jv],
-    )
+    jv_inputs = [d.nefc, dj.efc.J_rownnz, dj.efc.J_rowadr, dj.efc.J_colind, dj.efc.J, dj.dof_cdof, ctx.search, skip]
+    if (sc or m.is_sparse) and d.qacc.device.is_cuda and d.nworld == 1 and m.nv >= 1024 and not m.opt.deterministic:
+      nrows = min(m.nv, d.njmax)
+      wp.launch(
+        _linesearch_jv_sparse_warp(sc),
+        dim=(d.nworld, nrows, 32),
+        inputs=[*jv_inputs, nrows],
+        outputs=[ctx.jv],
+        block_dim=256,
+      )
+    else:
+      wp.launch(
+        _linesearch_jv_fused_kernel(
+          sc or m.is_sparse, m.nv, dofs_per_thread, sc, bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+        ),
+        dim=(d.nworld, d.njmax, threads_per_efc),
+        inputs=jv_inputs,
+        outputs=[ctx.jv],
+      )
 
   _linesearch_iterative(m, d, ctx, fuse_jv)
 
@@ -2454,7 +2516,17 @@ def _update_constraint(
     # One atomic per Jacobian nonzero: a launch's scatter records, which Warp pools over its
     # threads, are bounded by the nonzero capacity, not by nv per row.
     max_records = -(-dj.efc.J.shape[2] // d.njmax) if det_atomics and d.njmax else 0
-    scatter_inputs = [d.nefc, dj.efc.J_rownnz, dj.efc.J_rowadr, dj.efc.J_colind, dj.efc.J, d.efc.force, dj.dof_cdof, changed, ctx.done]
+    scatter_inputs = [
+      d.nefc,
+      dj.efc.J_rownnz,
+      dj.efc.J_rowadr,
+      dj.efc.J_colind,
+      dj.efc.J,
+      d.efc.force,
+      dj.dof_cdof,
+      changed,
+      ctx.done,
+    ]
     if d.qacc.device.is_cuda and d.nworld == 1 and m.nv >= 1024 and not m.opt.deterministic:
       nrows = min(m.nv, d.njmax)
       wp.launch(
