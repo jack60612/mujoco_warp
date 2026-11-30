@@ -40,6 +40,35 @@ def _assert_eq(a, b, name):
 
 
 class DerivativeTest(parameterized.TestCase):
+  def test_tendon_warp_matches_serial_scatter(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("warp-per-tendon path requires CUDA")
+    rng = np.random.default_rng(24)
+    ntendon, nv, rownnz = 65, 300, 47
+    lengths = wp.array(np.full(ntendon, rownnz, dtype=np.int32), dtype=int)
+    offsets = wp.array(np.arange(ntendon, dtype=np.int32) * rownnz, dtype=int)
+    cols = wp.array(
+      np.concatenate([rng.choice(nv, rownnz, replace=False) for _ in range(ntendon)]).astype(np.int32), dtype=int
+    )
+    jac = wp.array(rng.normal(size=(1, ntendon * rownnz)).astype(np.float32), dtype=float)
+    scale = wp.array(rng.uniform(size=(1, ntendon)).astype(np.float32), dtype=float)
+    vec = wp.array(rng.normal(size=(1, nv)).astype(np.float32), dtype=float)
+    skip = wp.zeros(1, dtype=bool)
+    expected = wp.zeros((1, nv), dtype=float)
+    actual = wp.zeros_like(expected)
+    args = [lengths, offsets, cols, jac, scale, vec, skip]
+    wp.launch(derivative._eff_mul_add_tendon(True, 0), dim=(1, ntendon), inputs=args, outputs=[expected])
+    wp.launch(
+      derivative._eff_mul_add_tendon_warp(True), dim=(1, ntendon, 32), inputs=args, outputs=[actual], block_dim=32
+    )
+    np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=2e-5, atol=2e-5)
+    skip.fill_(True)
+    actual.fill_(3.0)
+    wp.launch(
+      derivative._eff_mul_add_tendon_warp(True), dim=(1, ntendon, 32), inputs=args, outputs=[actual], block_dim=32
+    )
+    np.testing.assert_array_equal(actual.numpy(), np.full((1, nv), 3.0))
+
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
   def test_smooth_vel(self, jacobian):
     """Tests qDeriv."""

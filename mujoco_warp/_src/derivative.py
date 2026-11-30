@@ -2428,6 +2428,56 @@ def _eff_mul_add_tendon(check_skip: bool, max_ten_J_rownnz: int, deterministic: 
 
   return kernel
 
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+  return __shfl_sync(0xffffffffu, value, 0);
+#else
+  return value;
+#endif
+"""
+)
+def _tendon_broadcast(value: float) -> float:
+  ...
+
+
+@cache_kernel
+def _eff_mul_add_tendon_warp(check_skip: bool):
+  """One warp per tendon; retain the serial dot and parallelize its scatter."""
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    ten_J_rownnz: wp.array[int],
+    ten_J_rowadr: wp.array[int],
+    ten_J_colind: wp.array[int],
+    ten_J_in: wp.array2d[float],
+    efm_ts_in: wp.array2d[float],
+    vec_in: wp.array2d[float],
+    skip: wp.array[bool],
+    res_out: wp.array2d[float],
+  ):
+    worldid, t, lane = wp.tid()
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+    s = efm_ts_in[worldid, t]
+    if s == 0.0:
+      return
+    rowadr = ten_J_rowadr[t]
+    rownnz = ten_J_rownnz[t]
+    dot = float(0.0)
+    if lane == 0:
+      for j in range(rownnz):
+        sparseid = rowadr + j
+        dot += ten_J_in[worldid, sparseid] * vec_in[worldid, ten_J_colind[sparseid]]
+      dot *= s
+    dot = _tendon_broadcast(dot)
+    for j in range(lane, rownnz, 32):
+      sparseid = rowadr + j
+      wp.atomic_add(res_out, worldid, ten_J_colind[sparseid], dot * ten_J_in[worldid, sparseid])
+
+  return kernel
+
+
 
 @cache_kernel
 def _eff_mul_add_actuator(check_skip: bool, max_records: int, deterministic: bool = False):
@@ -4447,20 +4497,24 @@ def eff_mul_m(
         outputs=[res],
       )
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-    wp.launch(
-      _eff_mul_add_tendon(check_skip, m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
-      dim=(d.nworld, m.ntendon),
-      inputs=[
-        m.ten_J_rownnz,
-        m.ten_J_rowadr,
-        m.ten_J_colind,
-        d.ten_J,
-        d.efm_ts,
-        vec,
-        skip_arr,
-      ],
-      outputs=[res],
-    )
+    tendon_inputs = [
+      m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J, d.efm_ts, vec, skip_arr,
+    ]
+    if vec.device.is_cuda and d.nworld == 1 and not det_atomics:
+      wp.launch(
+        _eff_mul_add_tendon_warp(check_skip),
+        dim=(d.nworld, m.ntendon, 32),
+        inputs=tendon_inputs,
+        outputs=[res],
+        block_dim=32,
+      )
+    else:
+      wp.launch(
+        _eff_mul_add_tendon(check_skip, m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+        dim=(d.nworld, m.ntendon),
+        inputs=tendon_inputs,
+        outputs=[res],
+      )
     wp.launch(
       _eff_mul_add_actuator(check_skip, actuator_moment_records(m, d) if det_atomics else 0, det_atomics),
       dim=(d.nworld, m.nactuator),
