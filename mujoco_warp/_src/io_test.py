@@ -446,6 +446,23 @@ _MESH_RANDOMIZE_XML = """
 
 
 class IOTest(parameterized.TestCase):
+  @parameterized.parameters(False, True)
+  def test_geom_pair_type_count_matches_scalar_oracle(self, empty):
+    bodies = "" if empty else """
+      <body><freejoint/><geom type="sphere" size=".1" mass="1"/></body>
+      <body pos="1 0 0"><freejoint/><geom type="box" size=".1 .1 .1" mass="1"/></body>
+      <body pos="2 0 0"><freejoint/><geom type="capsule" size=".1 .2" mass="1"/></body>
+      <body pos="3 0 0"><freejoint/><geom type="sphere" size=".1" mass="1" contype="0" conaffinity="0"/></body>
+    """
+    mjm = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{bodies}</worldbody></mujoco>")
+    model = put_model(mjm)
+    ntypes = len(types.GeomType)
+    expected = np.zeros(ntypes * (ntypes + 1) // 2, dtype=np.int64)
+    for geom1, geom2 in model.nxn_geom_pair_filtered.numpy():
+      lo, hi = sorted((int(mjm.geom_type[geom1]), int(mjm.geom_type[geom2])))
+      expected[(lo * (2 * ntypes - lo - 1)) // 2 + hi] += 1
+    np.testing.assert_array_equal(model.geom_pair_type_count, expected)
+
   @parameterized.named_parameters(
     dict(
       testcase_name="control_timestamps",

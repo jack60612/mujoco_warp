@@ -1416,17 +1416,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
   m.nxn_pairid_filtered = m.nxn_pairid[nxn_include]
 
-  # count contact pair types
-  def geom_trid_index(i, j):
-    i, j = (j, i) if j < i else (i, j)
-    return (i * (2 * len(types.GeomType) - i - 1)) // 2 + j
-
-  m.geom_pair_type_count = tuple(
-    np.bincount(
-      [geom_trid_index(mjm.geom_type[geom1[i]], mjm.geom_type[geom2[i]]) for i in np.arange(len(geom1)) if nxn_include[i]],
-      minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
-    )
-  )
+  # Count the same included unordered pairs without a Python call per pair.
+  pair_type1 = mjm.geom_type[geom1[nxn_include]]
+  pair_type2 = mjm.geom_type[geom2[nxn_include]]
+  lo = np.minimum(pair_type1, pair_type2)
+  hi = np.maximum(pair_type1, pair_type2)
+  ntypes = len(types.GeomType)
+  pair_type_index = (lo * (2 * ntypes - lo - 1)) // 2 + hi
+  m.geom_pair_type_count = tuple(np.bincount(pair_type_index, minlength=ntypes * (ntypes + 1) // 2))
+  del pair_type1, pair_type2, lo, hi, pair_type_index
 
   # filter plugins for only geom plugins, drop the rest
   m.plugin, m.plugin_attr = [], []
