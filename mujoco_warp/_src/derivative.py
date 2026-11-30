@@ -45,6 +45,7 @@ from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import mat43
@@ -1732,8 +1733,128 @@ def _free_body_block(
   block_out[worldid, freeid] = A
 
 
+@cache_kernel
+def _crosstree_actuator_mul(max_records: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    timestep: wp.array[float],
+    dof_bodyid: wp.array[int],
+    body_is_free: wp.array[bool],
+    M_elemid: wp.array2d[int],
+    rownnz: wp.array2d[int],
+    rowadr: wp.array2d[int],
+    colind: wp.array2d[int],
+    moment: wp.array2d[float],
+    velocity_deriv: wp.array2d[float],
+    vec: wp.array2d[float],
+    result: wp.array2d[float],
+  ):
+    worldid, actid = wp.tid()
+    scale = -timestep[worldid % timestep.shape[0]] * velocity_deriv[worldid, actid]
+    start = rowadr[worldid, actid]
+    count = rownnz[worldid, actid]
+    for i in range(count):
+      dofi = colind[worldid, start + i]
+      acc = float(0.0)
+      for j in range(count):
+        dofj = colind[worldid, start + j]
+        body = dof_bodyid[dofi]
+        if M_elemid[wp.max(dofi, dofj), wp.min(dofi, dofj)] < 0 and not (
+          body == dof_bodyid[dofj] and body_is_free[body]
+        ):
+          acc += moment[worldid, start + j] * vec[worldid, dofj]
+      wp.atomic_add(result, worldid, dofi, scale * moment[worldid, start + i] * acc)
+
+  return kernel
+
+
+@cache_kernel
+def _crosstree_tendon_mul(max_records: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    timestep: wp.array[float],
+    dof_bodyid: wp.array[int],
+    body_is_free: wp.array[bool],
+    M_elemid: wp.array2d[int],
+    rownnz: wp.array[int],
+    rowadr: wp.array[int],
+    colind: wp.array[int],
+    damping: wp.array2d[float],
+    dampingpoly: wp.array2d[wp.vec2],
+    tendon_actuatorid: wp.array[int],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    ten_J: wp.array2d[float],
+    ten_velocity: wp.array2d[float],
+    vec: wp.array2d[float],
+    result: wp.array2d[float],
+  ):
+    worldid, tenid = wp.tid()
+    act_damp, act_poly = util_misc.actuator_target_damping(
+      actuator_trntype, actuator_trnid, actuator_damping, actuator_dampingpoly, actuator_gear,
+      worldid, ObjType.TENDON, tenid, tendon_actuatorid[tenid],
+    )
+    b = damping[worldid % damping.shape[0], tenid] + act_damp
+    poly = dampingpoly[worldid % dampingpoly.shape[0], tenid] + act_poly
+    scale = timestep[worldid % timestep.shape[0]] * util_misc._poly_force_deriv(
+      b, poly, ten_velocity[worldid, tenid], 1
+    )
+    start = rowadr[tenid]
+    for i in range(rownnz[tenid]):
+      dofi = colind[start + i]
+      acc = float(0.0)
+      for j in range(rownnz[tenid]):
+        dofj = colind[start + j]
+        body = dof_bodyid[dofi]
+        if M_elemid[wp.max(dofi, dofj), wp.min(dofi, dofj)] < 0 and not (
+          body == dof_bodyid[dofj] and body_is_free[body]
+        ):
+          acc += ten_J[worldid, start + j] * vec[worldid, dofj]
+      wp.atomic_add(result, worldid, dofi, scale * ten_J[worldid, start + i] * acc)
+
+  return kernel
+
+
+def crosstree_damping_mul(m: Model, d: Data, actuator_vel: wp.array, vec: wp.array, result: wp.array):
+  """Add damping terms outside the M pattern and standalone free-body blocks."""
+  deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  if m.nactuator and not (m.opt.disableflags & DisableBit.ACTUATION):
+    wp.launch(
+      _crosstree_actuator_mul((m.nJmom + m.nactuator - 1) // m.nactuator if deterministic else 0, deterministic),
+      dim=(d.nworld, m.nactuator),
+      inputs=[m.opt.timestep, m.dof_bodyid, m.body_is_free, m.M_elemid,
+              d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment,
+              actuator_vel, vec], outputs=[result],
+    )
+  if m.ntendon and not (m.opt.disableflags & DisableBit.DAMPER):
+    wp.launch(
+      _crosstree_tendon_mul(m.max_ten_J_rownnz if deterministic else 0, deterministic), dim=(d.nworld, m.ntendon),
+      inputs=[m.opt.timestep, m.dof_bodyid, m.body_is_free, m.M_elemid,
+              m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, m.tendon_damping,
+              m.tendon_dampingpoly, m.tendon_actuatorid, m.actuator_trntype,
+              m.actuator_trnid, m.actuator_damping, m.actuator_dampingpoly, m.actuator_gear,
+              d.ten_J, d.ten_velocity, vec], outputs=[result],
+    )
+
+
 @event_scope
-def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Optional[wp.array2d[mat66]] = None):
+def deriv_smooth_vel(
+  m: Model, d: Data, out: wp.array2d[float], free_block: Optional[wp.array2d[mat66]] = None,
+  actuator_vel: Optional[wp.array2d[float]] = None,
+):
   """Analytical derivative of smooth forces w.r.t. velocities.
 
   Args:
@@ -1759,7 +1880,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         history.read_ctrl_delayed(m, d, ctrl)
       else:
         ctrl = d.ctrl
-      vel = wp.empty((d.nworld, m.nactuator), dtype=float)
+      vel = actuator_vel if actuator_vel is not None else wp.empty((d.nworld, m.nactuator), dtype=float)
       wp.launch(
         _qderiv_actuator_passive_vel,
         dim=(d.nworld, m.nactuator),

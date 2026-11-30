@@ -72,6 +72,8 @@ class BlockDim:
     convex_ccd: convex CCD kernel block dimension (collision_convex)
     flex_fps: flex contact FPS block dimension (collision_flex)
     island_dsu: island discovery DSU block dimension (island)
+    actuator_velocity: actuator velocity block dimension (forward)
+    implicit_crosstree_pcg: implicitfast cross-tree damping PCG reduction block dimension (forward)
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
     energy_vel_kinetic: energy velocity kinetic block dimension (sensor)
@@ -108,6 +110,9 @@ class BlockDim:
   flex_fps: int = 256
   # island
   island_dsu: int = 32
+  # forward
+  actuator_velocity: int = 32
+  implicit_crosstree_pcg: int = 256
   # ray
   ray: int = 64
   # sensor
@@ -1087,6 +1092,7 @@ class Option:
     run_collision_detection: if False, skips collision detection and allows user-populated
       contacts during the physics step (as opposed to DisableBit.CONTACT which explicitly
       zeros out the contacts at each step)
+    implicit_crosstree_iterations: implicitfast cross-tree damping PCG iterations, default zero
     run_rne_postconstraint: if True, evaluates rne_postconstraint after the solver step even if
       sensors are disabled or no sensors are present
     run_qacc_smooth: if False, the Newton solver starts every world from qacc_warmstart and the
@@ -1123,6 +1129,7 @@ class Option:
   sdf_initpoints: int
   sdf_iterations: int
   # warp only fields:
+  implicit_crosstree_iterations: int
   impratio_invsqrt: array("*", float)
   broadphase: BroadphaseType
   broadphase_filter: BroadphaseFilter
