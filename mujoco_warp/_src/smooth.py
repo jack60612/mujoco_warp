@@ -3886,14 +3886,19 @@ def _transmission_body_moment_scale(
 
 
 @event_scope
-def transmission(m: Model, d: Data):
+def transmission(
+  m: Model, d: Data, moment_nnz: Optional[wp.array] = None, ncon: Optional[wp.array] = None
+):
   """Computes actuator/transmission lengths and moments.
 
   Updates the actuator length and moments for all actuators in the model, including joint
   and tendon transmissions.
   """
   # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
-  moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  if moment_nnz is None:
+    moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  else:
+    moment_nnz.zero_()
 
   wp.launch(
     _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
@@ -3933,7 +3938,10 @@ def transmission(m: Model, d: Data):
 
   if m.nacttrnbody:
     # compute moments
-    ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
+    if ncon is None:
+      ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
+    else:
+      ncon.zero_()
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     wp.launch(
@@ -4469,7 +4477,14 @@ def _store_inv_m_column(
 
 
 @event_scope
-def inv_m(m: Model, d: Data, Minv: wp.array2d[float]):
+def inv_m(
+  m: Model,
+  d: Data,
+  Minv: wp.array2d[float],
+  unit: Optional[wp.array] = None,
+  col: Optional[wp.array] = None,
+  solve_scratch: Optional[wp.array] = None,
+):
   """Computes the inverse of the factorized inertia matrix.
 
   inv(M) is block diagonal per kinematic tree, so a single solve gives the same column of every
@@ -4479,13 +4494,16 @@ def inv_m(m: Model, d: Data, Minv: wp.array2d[float]):
     m: The model containing inertia and factorization information.
     d: The data object containing factorization results.
     Minv: Output inverse blocks, (nworld, Minv_block_total).
+    unit: Optional unit-vector scratch, (nworld, nv).
+    col: Optional solution-column scratch, (nworld, nv).
+    solve_scratch: Optional deterministic sparse-solve scratch.
   """
-  unit = wp.empty((d.nworld, m.nv), dtype=float)
-  col = wp.empty((d.nworld, m.nv), dtype=float)
+  unit = unit if unit is not None else wp.empty((d.nworld, m.nv), dtype=float)
+  col = col if col is not None else wp.empty((d.nworld, m.nv), dtype=float)
   # colid -1 only sets the unit vector of the first column
   for colid in range(-1, m.Minv_block_dofmax):
     if colid >= 0:
-      solve_m(m, d, col, unit)
+      solve_m(m, d, col, unit, x_scratch=solve_scratch)
     wp.launch(
       _store_inv_m_column,
       dim=(d.nworld, m.nv),
@@ -5543,7 +5561,7 @@ def _spatial_tendon_wrap(
 
 
 @event_scope
-def tendon(m: Model, d: Data):
+def tendon(m: Model, d: Data, wrap_geom_xpos: Optional[wp.array] = None):
   """Computes tendon lengths and moments.
 
   Updates the tendon length and moment arrays for all tendons in the model, including joint,
@@ -5556,7 +5574,8 @@ def tendon(m: Model, d: Data):
   d.ten_J.zero_()
 
   # Cartesian 3D points for geom wrap points
-  wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
+  if wrap_geom_xpos is None:
+    wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
 
   # process joint tendons
   wp.launch(

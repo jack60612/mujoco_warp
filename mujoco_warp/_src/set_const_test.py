@@ -27,6 +27,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src.set_const import Const0Workspace
 from mujoco_warp._src.set_const import set_length_range
 
 
@@ -780,6 +781,35 @@ class SetConstTest(parameterized.TestCase):
       mjm_val = getattr(mjm, f)
       _assert_eq(getattr(m, f).numpy()[0].reshape(mjm_val.shape), mjm_val, f)
     _assert_eq(m.tendon_lengthspring.numpy()[0], mjm.tendon_lengthspring, "tendon_lengthspring")
+
+  def test_set_const_workspace(self):
+    _, _, m, d = test_data.fixture("humanoid/humanoid.xml", keyframe=0, nworld=2)
+    groups = mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0
+    workspace = Const0Workspace(m, d)
+    qpos = d.qpos.numpy().copy()
+    mjwarp.set_const(m, d, groups=groups)
+    expected = {name: getattr(m, name).numpy().copy() for name in _setconst_output_fields("kin0", "inert0")}
+    for name in _setconst_output_fields("kin0", "inert0", pure_only=True):
+      getattr(m, name).fill_(wp.inf)
+    mjwarp.set_const(m, d, groups=groups, workspace=workspace)
+    np.testing.assert_array_equal(d.qpos.numpy(), qpos)
+    for name, value in expected.items():
+      _assert_eq(getattr(m, name).numpy(), value, name)
+
+  def test_set_const_workspace_conditional_capture(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA conditional graph required")
+    _, _, m, d = test_data.fixture("humanoid/humanoid.xml", keyframe=0)
+    groups = mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0
+    workspace = Const0Workspace(m, d)
+    condition = wp.ones(1, dtype=int)
+    mjwarp.set_const(m, d, groups=groups, workspace=workspace)
+    expected = m.dof_invweight0.numpy().copy()
+    with wp.ScopedCapture() as capture:
+      wp.capture_if(condition, on_true=mjwarp.set_const, m=m, d=d, groups=groups, workspace=workspace)
+    m.dof_invweight0.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+    _assert_eq(m.dof_invweight0.numpy(), expected, "conditional workspace")
 
   @parameterized.parameters(
     (mjwarp.SetConstGroup.ALL,),
