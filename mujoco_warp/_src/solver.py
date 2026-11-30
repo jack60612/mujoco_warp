@@ -5696,13 +5696,6 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
     inputs=[d.nefc, d.nf, d.solver_niter, d.qacc_warmstart, d.qacc_smooth, d.qacc_constraint],
     outputs=[d.qacc, d.qfrc_constraint],
   )
-  if m.opt.integrator == types.IntegratorType.DISCRETE and (m.opt.enableflags & types.EnableBit.SLEEP):
-    wp.launch(
-      derivative.zero_sleeping_dofs,
-      dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, d.tree_awake],
-      outputs=[d.qacc],
-    )
   skip_components = m.opt.skip_unconstrained_trees and m.opt.solver == types.SolverType.CG
   start_row_free = (
     warmstart and run_qacc_smooth and not compact and m.ntree > 1
@@ -5719,6 +5712,13 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
       _start_row_free_components,
       dim=(d.nworld, m.nv),
       inputs=[m.dof_treeid, tree_active, d.qacc_smooth],
+      outputs=[d.qacc],
+    )
+  if m.opt.integrator == types.IntegratorType.DISCRETE and (m.opt.enableflags & types.EnableBit.SLEEP):
+    wp.launch(
+      derivative.zero_sleeping_dofs,
+      dim=(d.nworld, m.nv),
+      inputs=[m.dof_treeid, d.tree_awake],
       outputs=[d.qacc],
     )
 
