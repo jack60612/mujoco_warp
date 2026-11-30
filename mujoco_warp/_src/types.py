@@ -1702,24 +1702,6 @@ class Model:
     efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
-    efq_qH_active: whether the discrete CG equality/friction preconditioner has a static layout
-    efq_qH_rownnz: factor CSR row lengths, including diagonal (nv,)
-    efq_qH_rowadr: factor CSR row addresses (nv,)
-    efq_qH_colind: factor CSR column indices (nefq_qH,)
-    efq_qH_madr: native qH address for each factor entry, or -1 for fill (nefq_qH,)
-    efq_qH_eq_adr: offsets into constraint row-group pairs (nefq_qH + 1,)
-    efq_qH_eq_pair: (group, dof i, dof j) triples, including diagonal
-    efq_qH_eq_nrow: row counts by equality, then tendon and dof friction group
-    efq_qH_ten_adr: offsets into tendon metric pairs (nefq_qH + 1,)
-    efq_qH_ten_pair: (tendon, ten_J address i, ten_J address j) off-diagonal triples
-    efq_qH_act_adr: offsets into actuator metric pairs (nefq_qH + 1,)
-    efq_qH_act_pair: (actuator, dof i, dof j) off-diagonal triples
-    efq_qH_all_updates: reverse-LDL (column, row, address) updates grouped by depth
-    efq_qH_level_offsets: offsets of update levels
-    efq_qH_factor_elem: (destination, source, pivot entry, pivot diagonal) factor updates
-    efq_qH_factor_elem_offsets: offsets of factor update levels
-    efq_qH_level_offsets_host: host copy of level offsets
-    efq_qH_factor_elem_offsets_host: host copy of factor update offsets
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
@@ -1813,6 +1795,24 @@ class Model:
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
     qLD_level_offsets: tuple of start offsets for each level
+    efq_qH_active: whether the discrete CG equality/friction preconditioner has a static layout
+    efq_qH_rownnz: factor CSR row lengths, including diagonal (nv,)
+    efq_qH_rowadr: factor CSR row addresses (nv,)
+    efq_qH_colind: factor CSR column indices (nefq_qH,)
+    efq_qH_madr: native qH address for each factor entry, or -1 for fill (nefq_qH,)
+    efq_qH_eq_adr: offsets into constraint row-group pairs (nefq_qH + 1,)
+    efq_qH_eq_pair: (group, dof i, dof j) triples, including diagonal
+    efq_qH_eq_nrow: row counts by equality, then tendon and dof friction group
+    efq_qH_ten_adr: offsets into tendon metric pairs (nefq_qH + 1,)
+    efq_qH_ten_pair: (tendon, ten_J address i, ten_J address j) off-diagonal triples
+    efq_qH_act_adr: offsets into actuator metric pairs (nefq_qH + 1,)
+    efq_qH_act_pair: (actuator, dof i, dof j) off-diagonal triples
+    efq_qH_all_updates: reverse-LDL (column, row, address) updates grouped by depth
+    efq_qH_level_offsets: offsets of update levels
+    efq_qH_factor_elem: (destination, source, pivot entry, pivot diagonal) factor updates
+    efq_qH_factor_elem_offsets: offsets of factor update levels
+    efq_qH_level_offsets_host: host copy of level offsets
+    efq_qH_factor_elem_offsets_host: host copy of factor update offsets
     M_elemid: (row, col) -> CSR madr addresses; -1 if not a chain ancestor
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
