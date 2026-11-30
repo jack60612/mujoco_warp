@@ -345,6 +345,46 @@ def _eval_elliptic_delta(
 
 
 class SolverTest(parameterized.TestCase):
+  @parameterized.parameters(False, True)
+  def test_constraint_sparse_warp_scatter(self, compact):
+    if not wp.get_device().is_cuda:
+      self.skipTest("warp-per-row scatter requires CUDA")
+    rng = np.random.default_rng(83)
+    rows, nv, width, warps = 21, 40, 37, 5
+    nnz = wp.array(np.full((1, rows), width, dtype=np.int32), dtype=int)
+    adr = wp.array((np.arange(rows, dtype=np.int32) * width).reshape(1, -1), dtype=int)
+    cols = wp.array(rng.integers(0, nv, size=(1, 1, rows * width), dtype=np.int32), dtype=int)
+    jac = wp.array(rng.normal(size=(1, 1, rows * width)).astype(np.float32), dtype=float)
+    force = wp.array(rng.normal(size=(1, rows)).astype(np.float32), dtype=float)
+    mapping = np.arange(nv, dtype=np.int32)
+    mapping[::7] = -1
+    cdof = wp.array(mapping.reshape(1, -1), dtype=int)
+    nefc = wp.array([rows], dtype=int)
+    changed = wp.array([1], dtype=int)
+    done = wp.zeros(1, dtype=bool)
+    inputs = [nefc, nnz, adr, cols, jac, force, cdof, changed, done]
+    expected = wp.zeros((1, nv), dtype=float)
+    actual = wp.zeros_like(expected)
+    wp.launch(solver._update_constraint_init_qfrc_constraint_sparse(compact, 0), dim=(1, rows), inputs=inputs, outputs=[expected])
+    wp.launch(
+      solver._update_constraint_init_qfrc_constraint_sparse_warp(compact),
+      dim=(1, warps, 32),
+      inputs=[*inputs, warps],
+      outputs=[actual],
+      block_dim=256,
+    )
+    np.testing.assert_allclose(actual.numpy(), expected.numpy(), atol=2e-5, rtol=2e-5)
+    actual.fill_(3.0)
+    changed.zero_()
+    wp.launch(
+      solver._update_constraint_init_qfrc_constraint_sparse_warp(compact),
+      dim=(1, warps, 32),
+      inputs=[*inputs, warps],
+      outputs=[actual],
+      block_dim=256,
+    )
+    np.testing.assert_array_equal(actual.numpy(), np.full((1, nv), 3.0))
+
   def test_newton_decrement_termination(self):
     """Newton stops when only its local model predicts convergence."""
     solver_niter = wp.zeros(1, dtype=int)

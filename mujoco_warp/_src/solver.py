@@ -2200,6 +2200,43 @@ def _update_constraint_init_qfrc_constraint_sparse(compact: bool, max_records: i
   return kernel
 
 
+@cache_kernel
+def _update_constraint_init_qfrc_constraint_sparse_warp(compact: bool):
+  """Scatter each sparse row cooperatively, with a bounded number of warps."""
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    nefc_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_force_in: wp.array2d[float],
+    dof_cdof_in: wp.array2d[int],
+    state_changed_count_in: wp.array[int],
+    ctx_done_in: wp.array[bool],
+    nrows: int,
+    qfrc_constraint_out: wp.array2d[float],
+  ):
+    worldid, row, lane = wp.tid()
+    if ctx_done_in[worldid] or state_changed_count_in[worldid] == 0:
+      return
+    for efcid in range(row, wp.min(nefc_in[worldid], efc_force_in.shape[1]), nrows):
+      force = efc_force_in[worldid, efcid]
+      if force != 0.0:
+        rowadr = efc_J_rowadr_in[worldid, efcid]
+        rownnz = efc_J_rownnz_in[worldid, efcid]
+        for i in range(lane, rownnz, 32):
+          sparseid = rowadr + i
+          colind = efc_J_colind_in[worldid, 0, sparseid]
+          if wp.static(compact):
+            colind = dof_cdof_in[worldid, colind]
+            if colind < 0:
+              continue
+          wp.atomic_add(qfrc_constraint_out, worldid, colind, efc_J_in[worldid, 0, sparseid] * force)
+
+  return kernel
+
+
 @wp.kernel
 def _qfrc_constraint_from_grad(
   # Data in:
@@ -2417,12 +2454,23 @@ def _update_constraint(
     # One atomic per Jacobian nonzero: a launch's scatter records, which Warp pools over its
     # threads, are bounded by the nonzero capacity, not by nv per row.
     max_records = -(-dj.efc.J.shape[2] // d.njmax) if det_atomics and d.njmax else 0
-    wp.launch(
-      _update_constraint_init_qfrc_constraint_sparse(sc, max_records, det_atomics),
-      dim=(d.nworld, d.njmax),
-      inputs=[d.nefc, dj.efc.J_rownnz, dj.efc.J_rowadr, dj.efc.J_colind, dj.efc.J, d.efc.force, dj.dof_cdof, changed, ctx.done],
-      outputs=[d.qfrc_constraint],
-    )
+    scatter_inputs = [d.nefc, dj.efc.J_rownnz, dj.efc.J_rowadr, dj.efc.J_colind, dj.efc.J, d.efc.force, dj.dof_cdof, changed, ctx.done]
+    if d.qacc.device.is_cuda and d.nworld == 1 and m.nv >= 1024 and not m.opt.deterministic:
+      nrows = min(m.nv, d.njmax)
+      wp.launch(
+        _update_constraint_init_qfrc_constraint_sparse_warp(sc),
+        dim=(d.nworld, nrows, 32),
+        inputs=[*scatter_inputs, nrows],
+        outputs=[d.qfrc_constraint],
+        block_dim=256,
+      )
+    else:
+      wp.launch(
+        _update_constraint_init_qfrc_constraint_sparse(sc, max_records, det_atomics),
+        dim=(d.nworld, d.njmax),
+        inputs=scatter_inputs,
+        outputs=[d.qfrc_constraint],
+      )
   else:
     wp.launch(
       _update_constraint_init_qfrc_constraint_dense(stable_fast),
