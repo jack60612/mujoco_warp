@@ -5703,15 +5703,22 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
       inputs=[m.dof_treeid, d.tree_awake],
       outputs=[d.qacc],
     )
-  if m.opt.skip_unconstrained_trees and m.opt.solver == types.SolverType.CG:
+  skip_components = m.opt.skip_unconstrained_trees and m.opt.solver == types.SolverType.CG
+  start_row_free = (
+    warmstart and run_qacc_smooth and not compact and m.ntree > 1
+    and m.opt.integrator == types.IntegratorType.DISCRETE and m.opt.solver == types.SolverType.CG
+  )
+  if skip_components or start_row_free:
     if compact:
       raise ValueError("skip_unconstrained_trees does not support compact sleeping solves")
-    ctx.tree_active = wp.empty((d.nworld, m.ntree), dtype=int)
-    island.direct_dsu(m, d, wp.empty((d.nworld, m.ntree), dtype=int), ctx.tree_active)
+    tree_active = wp.empty((d.nworld, m.ntree), dtype=int)
+    island.direct_dsu(m, d, wp.empty((d.nworld, m.ntree), dtype=int), tree_active)
+    if skip_components:
+      ctx.tree_active = tree_active
     wp.launch(
       _start_row_free_components,
       dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, ctx.tree_active, d.qacc_smooth],
+      inputs=[m.dof_treeid, tree_active, d.qacc_smooth],
       outputs=[d.qacc],
     )
 

@@ -4481,6 +4481,25 @@ class CompactSolverTest(parameterized.TestCase):
 
 
 class SkipUnconstrainedComponentsTest(absltest.TestCase):
+  def test_row_free_warm_start_without_skip(self):
+    xml = """
+    <mujoco>
+      <option integrator="discrete" solver="CG" iterations="0"/>
+      <worldbody>
+        <body><joint name="constrained" type="slide" frictionloss="1"/><geom size=".1" mass="1"/></body>
+        <body pos="1 0 0"><joint name="free" type="slide"/><geom size=".1" mass="1"/></body>
+      </worldbody>
+    </mujoco>
+    """
+    _, _, m, d = test_data.fixture(xml=xml)
+    self.assertFalse(m.opt.skip_unconstrained_trees)
+    d.qacc_constraint.fill_(7.0)
+    d.solver_niter.fill_(1)
+    mjw.forward(m, d)
+    self.assertGreater(d.nefc.numpy()[0], 0)
+    np.testing.assert_allclose(d.qacc.numpy()[0, 0], d.qacc_smooth.numpy()[0, 0] + 7.0)
+    np.testing.assert_allclose(d.qacc.numpy()[0, 1], d.qacc_smooth.numpy()[0, 1])
+
   def test_discrete_metric_components(self):
     bodies = "".join(
       f'<body pos="{i * 0.5} 0 {0.08 if i == 0 else 1}">'
