@@ -2069,7 +2069,6 @@ def _solve_init_search_cg_tiled(
   # Model:
   nv: int,
   opt_tolerance: wp.array[float],
-  opt_integrator: int,
   # In:
   ctx_inertia_scale_in: wp.array[float],
   ctx_grad_in: wp.array2d[float],
@@ -2086,7 +2085,6 @@ def _solve_init_search_cg_tiled(
   worldid, tid = wp.tid()
 
   local_search_dot = float(0.0)
-  local_grad_mgrad = float(0.0)
   BLOCK_DIM = wp.block_dim()
 
   for dofid in range(tid, nv, BLOCK_DIM):
@@ -2095,25 +2093,19 @@ def _solve_init_search_cg_tiled(
     search = -1.0 * mgrad
     ctx_search_out[worldid, dofid] = search
     local_search_dot += search * search
-    local_grad_mgrad += grad * mgrad
 
     ctx_prev_grad_out[worldid, dofid] = grad
     ctx_prev_Mgrad_out[worldid, dofid] = mgrad
 
   search_dot_tile = wp.tile(local_search_dot, preserve_type=True)
   search_dot_sum = wp.tile_reduce(wp.add, search_dot_tile)
-  grad_mgrad_tile = wp.tile(local_grad_mgrad, preserve_type=True)
-  grad_mgrad_sum = wp.tile_reduce(wp.add, grad_mgrad_tile)
 
   if tid == 0:
     ctx_search_dot_out[worldid] = search_dot_sum[0]
     if not ctx_done_out[worldid]:
       tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
       scale = ctx_inertia_scale_in[worldid]
-      flg_gap = wp.max(0.0, 0.5 * scale * grad_mgrad_sum[0]) < tolerance
-      if flg_gap and (
-        opt_integrator != int(types.IntegratorType.DISCRETE.value) or scale * wp.sqrt(ctx_grad_dot_in[worldid]) < tolerance
-      ):
+      if scale * wp.sqrt(wp.max(0.0, ctx_grad_dot_in[worldid])) < tolerance:
         ctx_done_out[worldid] = True
         wp.atomic_sub(nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
 
@@ -5208,7 +5200,6 @@ def _solve_search_update_cg_tiled(warn_overflow: int):
     ctx_prev_grad_in: wp.array2d[float],
     ctx_prev_Mgrad_in: wp.array2d[float],
     ctx_search_in: wp.array2d[float],
-    ctx_improvement_in: wp.array[float],
     ctx_alpha_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Data out:
@@ -5246,9 +5237,8 @@ def _solve_search_update_cg_tiled(warn_overflow: int):
     tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
     scale = ctx_inertia_scale_in[worldid]
     alpha = ctx_alpha_in[worldid]
-    improvement = scale * ctx_improvement_in[worldid]
     gradient = scale * wp.sqrt(sums[4])
-    done = (alpha == 0.0) or (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance)
+    done = (alpha == 0.0) or (gradient < tolerance)
     stop = done or niter == opt_iterations
 
     if tid == 0:
@@ -5503,7 +5493,6 @@ def _solver_iteration(
         ctx.prev_grad,
         ctx.prev_Mgrad,
         ctx.search,
-        ctx.improvement,
         ctx.alpha,
         ctx.done,
       ],
@@ -5942,7 +5931,7 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
     wp.launch_tiled(
       _solve_init_search_cg_tiled,
       dim=d.nworld,
-      inputs=[m.nv, m.opt.tolerance, m.opt.integrator, ctx.inertia_scale, ctx.grad, ctx.grad_dot, ctx.Mgrad],
+      inputs=[m.nv, m.opt.tolerance, ctx.inertia_scale, ctx.grad, ctx.grad_dot, ctx.Mgrad],
       outputs=[ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad, ctx.done, nsolving],
       block_dim=m.block_dim.solve_init_search_cg,
     )

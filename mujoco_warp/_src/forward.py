@@ -2793,8 +2793,10 @@ def _crosstree_pcg_direction_tiled(
   worldid, tid = wp.tid()
   BLOCK_DIM = wp.block_dim()
 
-  # read before the reduction barrier; thread 0 overwrites rz after it
-  rz_prev = rz_out[worldid]
+  # Read before the reduction barrier; thread 0 overwrites rz after it.
+  rz_prev = float(0.0)
+  if not first_in:
+    rz_prev = rz_out[worldid]
 
   local_rz = float(0.0)
   for dofid in range(tid, nv, BLOCK_DIM):
