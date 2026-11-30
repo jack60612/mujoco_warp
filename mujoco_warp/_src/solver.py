@@ -1477,6 +1477,10 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
     ctx: SolverContext.
     fuse_jv: Whether jv is computed in-kernel (True) or pre-computed (False).
   """
+  block_dim = m.block_dim.linesearch_iterative
+  if d.qacc.device.is_cuda and d.nworld == 1 and m.nv >= 1024 and not m.opt.deterministic and block_dim == 256:
+    block_dim = 512
+
   wp.launch_tiled(
     _linesearch_iterative_kernel(
       m.opt.ls_iterations,
@@ -1530,7 +1534,7 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
       ctx.alpha,
       ctx.ls_exhausted,
     ],
-    block_dim=m.block_dim.linesearch_iterative,
+    block_dim=block_dim,
   )
 
 
