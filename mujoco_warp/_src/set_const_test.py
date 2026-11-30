@@ -796,6 +796,24 @@ class SetConstTest(parameterized.TestCase):
     for name, value in expected.items():
       _assert_eq(getattr(m, name).numpy(), value, name)
 
+  def test_set_const_world_mask(self):
+    batch_sizes = {name: 2 for name in mujoco.MjModel._setconst_fields if _is_batched_model_field(name)}
+    _, _, m, d = test_data.fixture(
+      "humanoid/humanoid.xml", keyframe=0, nworld=2, batch_sizes=batch_sizes
+    )
+    groups = mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0
+    workspace = Const0Workspace(m, d)
+    fields = _setconst_output_fields("kin0", "inert0")
+    before = {name: getattr(m, name).numpy().copy() for name in fields}
+    m.body_inertia.assign(m.body_inertia.numpy() * 2)
+    mjwarp.set_const(m, d, groups=groups, workspace=workspace, world_mask=wp.array([0, 1], dtype=int))
+    masked = {name: getattr(m, name).numpy().copy() for name in fields}
+    mjwarp.set_const(m, d, groups=groups, workspace=workspace)
+    for name in fields:
+      value = getattr(m, name).numpy()
+      np.testing.assert_array_equal(masked[name][0], before[name][0], err_msg=name)
+      _assert_eq(masked[name][1], value[1], name)
+
   def test_set_const_workspace_conditional_capture(self):
     if not wp.get_device().is_cuda:
       self.skipTest("CUDA conditional graph required")

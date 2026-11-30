@@ -73,9 +73,12 @@ def _copy_body_to_mocap(
 @wp.kernel
 def _copy_tendon_length0(
   ten_length_in: wp.array2d[float],
+  world_mask: wp.array[int],
   tendon_length0_out: wp.array2d[float],
 ):
   worldid, tenid = wp.tid()
+  if world_mask[worldid] == 0:
+    return
   tendon_length0_id = worldid % tendon_length0_out.shape[0]
   tendon_length0_out[tendon_length0_id, tenid] = ten_length_in[worldid, tenid]
 
@@ -90,6 +93,7 @@ def _compute_eq_data0(
   # Data in:
   xpos_in: wp.array2d[wp.vec3],
   xquat_in: wp.array2d[wp.quat],
+  world_mask: wp.array[int],
   # Out:
   eq_data_out: wp.array2d[types.vec12],
 ):
@@ -99,6 +103,8 @@ def _compute_eq_data0(
   data[11] for it to be computed. Kinematics must have been evaluated at qpos0.
   """
   worldid, eqid = wp.tid()
+  if world_mask[worldid] == 0:
+    return
 
   if eq_objtype[eqid] != int(types.ObjType.BODY.value):
     return
@@ -231,9 +237,12 @@ def _finalize_dof_invweight0(
   tree_dofnum: wp.array[int],
   Minv_block_adr: wp.array[int],
   Minv_in: wp.array2d[float],
+  world_mask: wp.array[int],
   dof_invweight0_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
+  if world_mask[worldid] == 0:
+    return
   jntid = dof_jntid[dofid]
   jtype = jnt_type[jntid]
   dofadr = jnt_dofadr[jntid]
@@ -269,9 +278,12 @@ def _compute_body_invweight0(
   subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
   Minv_in: wp.array2d[float],
+  world_mask: wp.array[int],
   body_invweight0_out: wp.array2d[wp.vec2],
 ):
   worldid, bodyid = wp.tid()
+  if world_mask[worldid] == 0:
+    return
   body_invweight0_id = worldid % body_invweight0_out.shape[0]
 
   # World body and static bodies have zero invweight
@@ -335,9 +347,12 @@ def _compute_tendon_invweight0(
   Minv_block_adr: wp.array[int],
   ten_J_in: wp.array2d[float],
   Minv_in: wp.array2d[float],
+  world_mask: wp.array[int],
   tendon_invweight0_out: wp.array2d[float],
 ):
   worldid, tenid = wp.tid()
+  if world_mask[worldid] == 0:
+    return
   rownnz = ten_J_rownnz[tenid]
   rowadr = ten_J_rowadr[tenid]
 
@@ -362,11 +377,14 @@ def _compute_cam_pos0(
   xpos_in: wp.array2d[wp.vec3],
   xquat_in: wp.array2d[wp.quat],
   subtree_com_in: wp.array2d[wp.vec3],
+  world_mask: wp.array[int],
   cam_pos0_out: wp.array2d[wp.vec3],
   cam_poscom0_out: wp.array2d[wp.vec3],
   cam_mat0_out: wp.array2d[wp.mat33],
 ):
   worldid, camid = wp.tid()
+  if world_mask[worldid] == 0:
+    return
   bodyid = cam_bodyid[camid]
   targetid = cam_targetbodyid[camid]
   xpos = xpos_in[worldid, bodyid]
@@ -392,11 +410,14 @@ def _compute_light_pos0(
   xpos_in: wp.array2d[wp.vec3],
   xquat_in: wp.array2d[wp.quat],
   subtree_com_in: wp.array2d[wp.vec3],
+  world_mask: wp.array[int],
   light_pos0_out: wp.array2d[wp.vec3],
   light_poscom0_out: wp.array2d[wp.vec3],
   light_dir0_out: wp.array2d[wp.vec3],
 ):
   worldid, lightid = wp.tid()
+  if world_mask[worldid] == 0:
+    return
   bodyid = light_bodyid[lightid]
   targetid = light_targetbodyid[lightid]
   xpos = xpos_in[worldid, bodyid]
@@ -425,9 +446,12 @@ def _compute_actuator_acc0(
   moment_colind_in: wp.array2d[int],
   actuator_moment_in: wp.array2d[float],
   Minv_in: wp.array2d[float],
+  world_mask: wp.array[int],
   actuator_acc0_out: wp.array2d[float],
 ):
   worldid, actid = wp.tid()
+  if world_mask[worldid] == 0:
+    return
   rownnz = moment_rownnz_in[worldid, actid]
   rowadr = moment_rowadr_in[worldid, actid]
 
@@ -493,6 +517,12 @@ def _set_length_range(
 # kernel_analyzer: on
 
 
+@wp.kernel
+def _expand_world_mask(world_mask: wp.array[int], tree_mask: wp.array2d[int]):
+  worldid, treeid = wp.tid()
+  tree_mask[worldid, treeid] = world_mask[worldid]
+
+
 class Const0Workspace:
   """Reusable qpos0 refresh buffers for graph capture."""
 
@@ -507,6 +537,8 @@ class Const0Workspace:
     self.Minv = wp.empty((d.nworld, m.Minv_block_total), dtype=float, device=d.qpos.device)
     self.unit = wp.empty((d.nworld, m.nv), dtype=float, device=d.qpos.device)
     self.col = wp.empty_like(self.unit)
+    self.world_mask = wp.ones(d.nworld, dtype=int, device=d.qpos.device)
+    self.tree_mask = wp.empty((d.nworld, m.ntree), dtype=int, device=d.qpos.device)
     self.solve_scratch = wp.empty_like(self.unit)
 
 
@@ -547,14 +579,14 @@ def _kinematics0(m: types.Model, d: types.Data, workspace: Const0Workspace):
   smooth.tendon(m, d, wrap_geom_xpos=workspace.wrap_geom_xpos)
 
 
-def _set_kinematics0(m: types.Model, d: types.Data):
+def _set_kinematics0(m: types.Model, d: types.Data, world_mask: wp.array):
   """Compute kinematic quantities in qpos0 (requires _kinematics0)."""
-  wp.launch(_copy_tendon_length0, dim=(m.tendon_length0.shape[0], m.ntendon), inputs=[d.ten_length], outputs=[m.tendon_length0])
+  wp.launch(_copy_tendon_length0, dim=(m.tendon_length0.shape[0], m.ntendon), inputs=[d.ten_length, world_mask], outputs=[m.tendon_length0])
 
   wp.launch(
     _compute_eq_data0,
     dim=(m.eq_data.shape[0], m.neq),
-    inputs=[m.eq_type, m.eq_obj1id, m.eq_obj2id, m.eq_objtype, d.xpos, d.xquat],
+    inputs=[m.eq_type, m.eq_obj1id, m.eq_obj2id, m.eq_objtype, d.xpos, d.xquat, world_mask],
     outputs=[m.eq_data],
   )
 
@@ -562,7 +594,7 @@ def _set_kinematics0(m: types.Model, d: types.Data):
   wp.launch(
     _compute_cam_pos0,
     dim=(nworld_cam, m.ncam),
-    inputs=[m.cam_bodyid, m.cam_targetbodyid, m.cam_pos, m.cam_quat, d.xpos, d.xquat, d.subtree_com],
+    inputs=[m.cam_bodyid, m.cam_targetbodyid, m.cam_pos, m.cam_quat, d.xpos, d.xquat, d.subtree_com, world_mask],
     outputs=[m.cam_pos0, m.cam_poscom0, m.cam_mat0],
   )
 
@@ -570,12 +602,12 @@ def _set_kinematics0(m: types.Model, d: types.Data):
   wp.launch(
     _compute_light_pos0,
     dim=(nworld_light, m.nlight),
-    inputs=[m.light_bodyid, m.light_targetbodyid, m.light_pos, m.light_dir, d.xpos, d.xquat, d.subtree_com],
+    inputs=[m.light_bodyid, m.light_targetbodyid, m.light_pos, m.light_dir, d.xpos, d.xquat, d.subtree_com, world_mask],
     outputs=[m.light_pos0, m.light_poscom0, m.light_dir0],
   )
 
 
-def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace):
+def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace, world_mask: wp.array, masked: bool):
   """Compute inertial quantities in qpos0 (requires _kinematics0)."""
   smooth.crb(m, d)
   smooth.tendon_armature(m, d)
@@ -583,7 +615,12 @@ def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace):
   smooth.transmission(m, d, moment_nnz=workspace.moment_nnz, ncon=workspace.ncon)
 
   Minv = workspace.Minv
-  smooth.inv_m(m, d, Minv, unit=workspace.unit, col=workspace.col, solve_scratch=workspace.solve_scratch)
+  if masked:
+    wp.launch(_expand_world_mask, dim=(d.nworld, m.ntree), inputs=[world_mask], outputs=[workspace.tree_mask])
+  smooth.inv_m(
+    m, d, Minv, unit=workspace.unit, col=workspace.col, solve_scratch=workspace.solve_scratch,
+    tree_active=workspace.tree_mask if masked else None,
+  )
 
   # dof_invweight0: computed per joint with averaging for multi-DOF joints
   # FREE: 6 DOFs, trans gets mean(A[0:3]), rot gets mean(A[3:6])
@@ -592,7 +629,7 @@ def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace):
   wp.launch(
     _finalize_dof_invweight0,
     dim=(m.dof_invweight0.shape[0], m.nv),
-    inputs=[m.dof_jntid, m.jnt_type, m.jnt_dofadr, m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.Minv_block_adr, Minv],
+    inputs=[m.dof_jntid, m.jnt_type, m.jnt_dofadr, m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.Minv_block_adr, Minv, world_mask],
     outputs=[m.dof_invweight0],
   )
 
@@ -615,6 +652,7 @@ def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace):
       d.subtree_com,
       d.cdof,
       Minv,
+      world_mask,
     ],
     outputs=[m.body_invweight0],
   )
@@ -633,6 +671,7 @@ def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace):
       m.Minv_block_adr,
       d.ten_J,
       Minv,
+      world_mask,
     ],
     outputs=[m.tendon_invweight0],
   )
@@ -652,6 +691,7 @@ def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace):
       d.moment_colind,
       d.actuator_moment,
       Minv,
+      world_mask,
     ],
     outputs=[m.actuator_acc0],
   )
@@ -675,6 +715,7 @@ def set_const(
   groups: int = types.SetConstGroup.ALL,
   restore: bool = True,
   workspace: Const0Workspace | None = None,
+  world_mask: wp.array | None = None,
 ):
   """Recomputes qpos0-dependent and fixed constant model fields.
 
@@ -744,15 +785,32 @@ def set_const(
     groups: Bitmask of SetConstGroup flags selecting which groups to compute.
     restore: Whether to restore state fields to correspond to d.qpos.
     workspace: Optional reusable qpos0 scratch; construct before conditional graph capture.
+    world_mask: Optional per-world mask for qpos0-dependent groups.
   """
+  if world_mask is not None and (groups & types.SetConstGroup.FIXED):
+    raise ValueError("world_mask is only supported for KIN0 and INERT0")
   if groups & types.SetConstGroup.FIXED:
     _set_bound(m)
     _set_fixed(m)
 
   if groups & (types.SetConstGroup.KIN0 | types.SetConstGroup.INERT0):
+    if world_mask is not None and world_mask.shape[0] != d.nworld:
+      raise ValueError("world_mask length must equal nworld")
+    if world_mask is not None:
+      names = []
+      if groups & types.SetConstGroup.KIN0:
+        names += ["tendon_length0", "eq_data", "cam_pos0", "cam_poscom0", "cam_mat0",
+                  "light_pos0", "light_poscom0", "light_dir0"]
+      if groups & types.SetConstGroup.INERT0:
+        names += ["dof_invweight0", "body_invweight0", "tendon_invweight0", "actuator_acc0"]
+      for name in names:
+        value = getattr(m, name)
+        if value.size and value.shape[0] != d.nworld:
+          raise ValueError(f"world_mask requires per-world {name}")
     opt = dataclasses.replace(m.opt, enableflags=m.opt.enableflags & ~types.EnableBit.SLEEP)
     m = dataclasses.replace(m, opt=opt)
     workspace = workspace if workspace is not None else Const0Workspace(m, d)
+    mask = world_mask if world_mask is not None else workspace.world_mask
     qpos_saved = workspace.qpos
     wp.copy(qpos_saved, d.qpos)
     mocap_pos_saved = workspace.mocap_pos
@@ -769,9 +827,9 @@ def set_const(
 
     _kinematics0(m, d, workspace)
     if groups & types.SetConstGroup.KIN0:
-      _set_kinematics0(m, d)
+      _set_kinematics0(m, d, mask)
     if groups & types.SetConstGroup.INERT0:
-      _set_inertia0(m, d, workspace)
+      _set_inertia0(m, d, workspace, mask, world_mask is not None)
 
     wp.copy(d.qpos, qpos_saved)
     if m.nmocap:

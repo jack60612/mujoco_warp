@@ -4484,6 +4484,7 @@ def inv_m(
   unit: Optional[wp.array] = None,
   col: Optional[wp.array] = None,
   solve_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
 ):
   """Computes the inverse of the factorized inertia matrix.
 
@@ -4497,13 +4498,14 @@ def inv_m(
     unit: Optional unit-vector scratch, (nworld, nv).
     col: Optional solution-column scratch, (nworld, nv).
     solve_scratch: Optional deterministic sparse-solve scratch.
+    tree_active: Optional tree mask for inverse solves.
   """
   unit = unit if unit is not None else wp.empty((d.nworld, m.nv), dtype=float)
   col = col if col is not None else wp.empty((d.nworld, m.nv), dtype=float)
   # colid -1 only sets the unit vector of the first column
   for colid in range(-1, m.Minv_block_dofmax):
     if colid >= 0:
-      solve_m(m, d, col, unit, x_scratch=solve_scratch)
+      solve_m(m, d, col, unit, x_scratch=solve_scratch, tree_active=tree_active)
     wp.launch(
       _store_inv_m_column,
       dim=(d.nworld, m.nv),
