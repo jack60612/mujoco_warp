@@ -1085,6 +1085,7 @@ class Option:
     sdf_iterations: max number of iterations for gradient descent
 
   warp only fields:
+    implicit_crosstree_iterations: implicitfast cross-tree damping PCG iterations, default zero
     impratio_invsqrt: ratio of friction-to-normal contact impedance (stored as inverse square root)
     broadphase: broadphase type (BroadphaseType)
     broadphase_filter: broadphase filter bitflag (BroadphaseFilter)
@@ -1092,7 +1093,6 @@ class Option:
     run_collision_detection: if False, skips collision detection and allows user-populated
       contacts during the physics step (as opposed to DisableBit.CONTACT which explicitly
       zeros out the contacts at each step)
-    implicit_crosstree_iterations: implicitfast cross-tree damping PCG iterations, default zero
     run_rne_postconstraint: if True, evaluates rne_postconstraint after the solver step even if
       sensors are disabled or no sensors are present
     run_qacc_smooth: if False, the Newton solver starts every world from qacc_warmstart and the
