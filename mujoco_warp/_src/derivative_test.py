@@ -877,6 +877,12 @@ class DerivativeTest(parameterized.TestCase):
         mujoco.mj_forward(mjm, mjd)
         _assert_eq(actuator_force[w], mjd.actuator_force, f"actuator_force_w{w}")
         _assert_eq(qfrc_actuator[w], mjd.qfrc_actuator, f"qfrc_actuator_w{w}")
+        if w == 0:
+          _assert_eq(qacc_smooth[w], mjd.qacc_smooth, "unclamped_qacc_smooth")
+          _assert_eq(qacc[w], mjd.qacc, "unclamped_qacc")
+        else:
+          self.assertTrue(np.all(np.isfinite(qacc_smooth[w])))
+          self.assertTrue(np.all(np.isfinite(qacc[w])))
         self.assertGreater(efm_as[w, 0], 0.0)
         self.assertTrue(np.all(efm_as[w, 1:] > 0.0))
 
