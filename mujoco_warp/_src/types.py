@@ -1155,6 +1155,15 @@ class Callback:
     act_bias: custom actuator biases, writes to ``Data.actuator_force``
     sensor: custom sensors, writes to ``Data.sensordata``
     contactfilter: custom contact filtering, writes to ``Data.contact``
+    broadphase: optional observer called as ``broadphase(m, d, ctx, incremental)`` after each
+      geom broadphase pass and before narrowphase. ``ctx.collision_pair`` and
+      ``ctx.collision_worldid`` contain at most ``d.naconmax`` entries; ``d.ncollision[0]``
+      is the attempted count and may exceed that capacity. Entries are unordered and exclude
+      flex collisions. The incremental sleeping pass reports only newly awakened pairs.
+      The arrays are transient; enqueue copies or reduction kernels into preallocated buffers.
+      During graph capture the Python callback runs only at capture time; its device operations
+      replay with the graph. Do not synchronize, read device data on the host, or allocate in
+      a captured conditional. No callback is invoked when collision is disabled.
   """
 
   passive: Callable | None = None
@@ -1164,6 +1173,7 @@ class Callback:
   act_bias: Callable | None = None
   sensor: Callable | None = None
   contactfilter: Callable | None = None
+  broadphase: Callable | None = None
 
 
 @dataclasses.dataclass

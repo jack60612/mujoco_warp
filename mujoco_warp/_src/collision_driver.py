@@ -1109,6 +1109,9 @@ def collision(
   else:
     sap_broadphase(m, d, ctx, awake_prev)
 
+  if m.callback.broadphase:
+    m.callback.broadphase(m, d, ctx, incremental)
+
   _narrowphase(m, d, ctx)
 
   # Flex collision is not sleeping-aware: pass 1 emits every flex contact regardless of awake state,

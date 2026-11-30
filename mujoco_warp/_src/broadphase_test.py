@@ -48,6 +48,93 @@ class BroadphaseTest(parameterized.TestCase):
   plane_sphere_obb = plane_sphere | BroadphaseFilter.OBB
   plane_sphere_aabb_obb = plane_sphere_aabb | BroadphaseFilter.OBB
 
+  @parameterized.parameters(*list(BroadphaseType))
+  def test_broadphase_observer_graph_replay(self, broadphase):
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="sphere" size=".1"/>
+          <body pos="0 0 .15">
+            <freejoint/>
+            <geom type="sphere" size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m.opt.broadphase = broadphase
+    pairs = wp.empty(d.naconmax, dtype=wp.vec2i)
+    worlds = wp.empty(d.naconmax, dtype=int)
+    count = wp.empty(1, dtype=int)
+    calls = []
+
+    def observe(model, data, ctx, incremental):
+      calls.append(incremental)
+      wp.copy(pairs, ctx.collision_pair)
+      wp.copy(worlds, ctx.collision_worldid)
+      wp.copy(count, data.ncollision)
+
+    m.callback.broadphase = observe
+    with wp.ScopedCapture() as capture:
+      mjw.kinematics(m, d)
+      mjw.collision(m, d)
+
+    wp.capture_launch(capture.graph)
+    self.assertEqual(calls, [False])
+    self.assertEqual(count.numpy()[0], 1)
+    np.testing.assert_array_equal(pairs.numpy()[0], [0, 1])
+    self.assertEqual(worlds.numpy()[0], 0)
+    self.assertEqual(d.nacon.numpy()[0], 1)
+
+    qpos = d.qpos.numpy()
+    qpos[0, 2] = 1.0
+    d.qpos.assign(qpos)
+    wp.capture_launch(capture.graph)
+    self.assertEqual(calls, [False])
+    self.assertEqual(count.numpy()[0], 0)
+    self.assertEqual(d.nacon.numpy()[0], 0)
+
+  @parameterized.parameters(*list(BroadphaseType))
+  def test_broadphase_observer_reports_overflow_across_worlds(self, broadphase):
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="sphere" size=".1"/>
+          <body pos="0 0 .15"><freejoint/><geom type="sphere" size=".1"/></body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    d = mjw.make_data(mjm, nworld=2, naconmax=1, njmax=32)
+    m.opt.broadphase = broadphase
+    pairs = wp.empty(1, dtype=wp.vec2i)
+    worlds = wp.empty(1, dtype=int)
+    count = wp.empty(1, dtype=int)
+
+    def observe(model, data, ctx, incremental):
+      wp.copy(pairs, ctx.collision_pair)
+      wp.copy(worlds, ctx.collision_worldid)
+      wp.copy(count, data.ncollision)
+
+    m.callback.broadphase = observe
+    mjw.kinematics(m, d)
+    mjw.collision(m, d)
+    self.assertEqual(count.numpy()[0], 2)
+    np.testing.assert_array_equal(pairs.numpy()[0], [0, 1])
+    self.assertIn(worlds.numpy()[0], (0, 1))
+
+  def test_broadphase_observer_disabled_collision(self):
+    _, _, m, d = test_data.fixture(
+      xml='<mujoco><worldbody><geom type="sphere" size=".1"/></worldbody></mujoco>'
+    )
+    calls = []
+    m.callback.broadphase = lambda *args: calls.append(args)
+    m.opt.disableflags |= DisableBit.CONTACT
+    mjw.collision(m, d)
+    self.assertEmpty(calls)
+
   @parameterized.product(
     broadphase=list(BroadphaseType),
     filter=[plane_sphere, plane_aabb, plane_obb, plane_sphere_aabb, plane_sphere_obb, plane_sphere_aabb_obb],
