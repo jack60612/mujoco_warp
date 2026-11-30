@@ -1626,6 +1626,88 @@ def flex_scatter_vert(
 
 
 @wp.func
+def _flex_gather_vert64(
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  body_simple: wp.array[int],
+  dof_parentid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  vec_in: wp.array2d[wp.float64],
+  worldid: int,
+  gvert: int,
+) -> wp.vec3d:
+  res = wp.vec3d(0.0)
+  bodyid = flex_vertbodyid[gvert]
+  if bodyid < 0:
+    return res
+  body = body_weldid[bodyid]
+  dofnum = body_dofnum[body]
+  if dofnum == 0:
+    return res
+  da = body_dofadr[body]
+  if body_simple[body] == 2:
+    for j in range(dofnum):
+      axis = wp.vec3d(wp.spatial_bottom(cdof_in[worldid, da + j]))
+      res += axis * vec_in[worldid, da + j]
+    return res
+  offset = wp.vec3d(flexvert_xpos_in[worldid, gvert]) - wp.vec3d(subtree_com_in[worldid, body_rootid[body]])
+  i = da + dofnum - 1
+  while i >= 0:
+    cdof = cdof_in[worldid, i]
+    column = wp.vec3d(wp.spatial_bottom(cdof)) + wp.cross(wp.vec3d(wp.spatial_top(cdof)), offset)
+    res += column * vec_in[worldid, i]
+    i = dof_parentid[i]
+  return res
+
+
+@wp.func
+def _flex_scatter_vert64(
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  body_simple: wp.array[int],
+  dof_parentid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  worldid: int,
+  gvert: int,
+  f_world: wp.vec3d,
+  scale: float,
+  res_out: wp.array2d[wp.float64],
+):
+  if f_world[0] == wp.float64(0.0) and f_world[1] == wp.float64(0.0) and f_world[2] == wp.float64(0.0):
+    return
+  bodyid = flex_vertbodyid[gvert]
+  if bodyid < 0:
+    return
+  body = body_weldid[bodyid]
+  dofnum = body_dofnum[body]
+  if dofnum == 0:
+    return
+  da = body_dofadr[body]
+  if body_simple[body] == 2:
+    for j in range(dofnum):
+      axis = wp.vec3d(wp.spatial_bottom(cdof_in[worldid, da + j]))
+      wp.atomic_add(res_out, worldid, da + j, wp.float64(scale) * wp.dot(axis, f_world))
+    return
+  offset = wp.vec3d(flexvert_xpos_in[worldid, gvert]) - wp.vec3d(subtree_com_in[worldid, body_rootid[body]])
+  i = da + dofnum - 1
+  while i >= 0:
+    cdof = cdof_in[worldid, i]
+    column = wp.vec3d(wp.spatial_bottom(cdof)) + wp.cross(wp.vec3d(wp.spatial_top(cdof)), offset)
+    wp.atomic_add(res_out, worldid, i, wp.float64(scale) * wp.dot(column, f_world))
+    i = dof_parentid[i]
+
+
+@wp.func
 def _rod_hinge(xa: wp.vec3, xv: wp.vec3, xb: wp.vec3) -> tuple[bool, wp.vec3, wp.mat33, wp.mat33]:
   """Curvature binormal of a 1D rod hinge and its derivatives, see Bergou et al. 2008.
 
@@ -2436,7 +2518,9 @@ def rod_stencil_jacobian(J0: mat43, J1: mat43, J2: mat43, J3: mat43, i: int) -> 
 
 
 @cache_kernel
-def _flex_gather_kernel(check_skip: bool):
+def _flex_gather_kernel(check_skip: bool, dtype):
+  vec3 = wp.vec3d if dtype == wp.float64 else wp.vec3
+  gather_vert = _flex_gather_vert64 if dtype == wp.float64 else flex_gather_vert
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2452,16 +2536,16 @@ def _flex_gather_kernel(check_skip: bool):
     cdof_in: wp.array2d[wp.spatial_vector],
     flexvert_xpos_in: wp.array2d[wp.vec3],
     # In:
-    vec_in: wp.array2d[float],
+    vec_in: wp.array2d[dtype],
     skip: wp.array[bool],
     # Out:
-    res_out: wp.array2d[wp.vec3],
+    res_out: wp.array2d[vec3],
   ):
     worldid, gvert = wp.tid()
     if wp.static(check_skip):
       if skip[worldid]:
         return
-    res_out[worldid, gvert] = flex_gather_vert(
+    res_out[worldid, gvert] = gather_vert(
       body_rootid,
       body_weldid,
       body_dofnum,
@@ -2481,7 +2565,9 @@ def _flex_gather_kernel(check_skip: bool):
 
 
 @cache_kernel
-def _flex_scatter_kernel(check_skip: bool, nv: int, deterministic: bool = False):
+def _flex_scatter_kernel(check_skip: bool, nv: int, deterministic: bool, dtype):
+  vec3 = wp.vec3d if dtype == wp.float64 else wp.vec3
+  scatter_vert = _flex_scatter_vert64 if dtype == wp.float64 else flex_scatter_vert
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2502,17 +2588,17 @@ def _flex_scatter_kernel(check_skip: bool, nv: int, deterministic: bool = False)
     cdof_in: wp.array2d[wp.spatial_vector],
     flexvert_xpos_in: wp.array2d[wp.vec3],
     # In:
-    vec_in: wp.array2d[wp.vec3],
+    vec_in: wp.array2d[vec3],
     scale: float,
     skip: wp.array[bool],
     # Out:
-    res_out: wp.array2d[float],
+    res_out: wp.array2d[dtype],
   ):
     worldid, gvert = wp.tid()
     if wp.static(check_skip):
       if skip[worldid]:
         return
-    flex_scatter_vert(
+    scatter_vert(
       body_rootid,
       body_weldid,
       body_dofnum,
@@ -2536,8 +2622,8 @@ def _flex_scatter_kernel(check_skip: bool, nv: int, deterministic: bool = False)
 def flex_gather(
   m: Model,
   d: Data,
-  res: wp.array2d[wp.vec3],
-  vec: wp.array2d[float],
+  res: wp.array2d,
+  vec: wp.array2d,
   skip: Optional[wp.array] = None,
 ):
   """Gathers generalized vector into world-space flex vertex coordinates."""
@@ -2546,7 +2632,7 @@ def flex_gather(
   check_skip = skip is not None
   skip_arr = skip if check_skip else m.body_is_free
   wp.launch(
-    _flex_gather_kernel(check_skip),
+    _flex_gather_kernel(check_skip, vec.dtype),
     dim=(d.nworld, m.nflexvert),
     inputs=[
       m.body_rootid,
@@ -2569,8 +2655,8 @@ def flex_gather(
 def flex_scatter(
   m: Model,
   d: Data,
-  res: wp.array2d[float],
-  vec: wp.array2d[wp.vec3],
+  res: wp.array2d,
+  vec: wp.array2d,
   scale: float = 1.0,
   skip: Optional[wp.array] = None,
 ):
@@ -2581,7 +2667,7 @@ def flex_scatter(
   skip_arr = skip if check_skip else m.body_is_free
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
-    _flex_scatter_kernel(check_skip, m.nv if det_atomics else 0, det_atomics),
+    _flex_scatter_kernel(check_skip, m.nv if det_atomics else 0, det_atomics, res.dtype),
     dim=(d.nworld, m.nflexvert),
     inputs=[
       m.body_rootid,
@@ -2966,7 +3052,8 @@ def _flex_stretch_mul_scale(
 
 
 @cache_kernel
-def _flex_hessian_mul_vert(check_skip: bool):
+def _flex_hessian_mul_vert(check_skip: bool, dtype):
+  vec3 = wp.vec3d if dtype == wp.float64 else wp.vec3
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2983,7 +3070,7 @@ def _flex_hessian_mul_vert(check_skip: bool):
     # Data in:
     flexvert_hessian_in: wp.array2d[vec6],
     # In:
-    vec_in: wp.array2d[wp.vec3],
+    vec_in: wp.array2d[vec3],
     skip: wp.array[bool],
     s1_in: float,
     s2_in: float,
@@ -2991,7 +3078,7 @@ def _flex_hessian_mul_vert(check_skip: bool):
     non_simple_only: bool,
     snh_only: bool,
     # Out:
-    res_out: wp.array2d[wp.vec3],
+    res_out: wp.array2d[vec3],
   ):
     worldid, vertid = wp.tid()
     if wp.static(check_skip):
@@ -3017,21 +3104,23 @@ def _flex_hessian_mul_vert(check_skip: bool):
       snh_only,
     )
     if scale == 0.0:
-      res_out[worldid, vertid] = wp.vec3(0.0, 0.0, 0.0)
+      res_out[worldid, vertid] = vec3(0.0, 0.0, 0.0)
       return
     a = flexvert_hessian_in[worldid, vertid]
     x = vec_in[worldid, vertid]
-    res_out[worldid, vertid] = scale * wp.vec3(
-      a[0] * x[0] + a[1] * x[1] + a[2] * x[2],
-      a[1] * x[0] + a[3] * x[1] + a[4] * x[2],
-      a[2] * x[0] + a[4] * x[1] + a[5] * x[2],
+    res_out[worldid, vertid] = dtype(scale) * vec3(
+      dtype(a[0]) * x[0] + dtype(a[1]) * x[1] + dtype(a[2]) * x[2],
+      dtype(a[1]) * x[0] + dtype(a[3]) * x[1] + dtype(a[4]) * x[2],
+      dtype(a[2]) * x[0] + dtype(a[4]) * x[1] + dtype(a[5]) * x[2],
     )
 
   return kernel
 
 
 @cache_kernel
-def _flex_hessian_mul_edge(check_skip: bool, deterministic: bool = False):
+def _flex_hessian_mul_edge(check_skip: bool, deterministic: bool, dtype):
+  vec3 = wp.vec3d if dtype == wp.float64 else wp.vec3
+  mat33_work = wp.mat33d if dtype == wp.float64 else wp.mat33
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3054,7 +3143,7 @@ def _flex_hessian_mul_edge(check_skip: bool, deterministic: bool = False):
     # Data in:
     flexedge_hessian_in: wp.array2d[wp.mat33],
     # In:
-    vec_in: wp.array2d[wp.vec3],
+    vec_in: wp.array2d[vec3],
     skip: wp.array[bool],
     s1_in: float,
     s2_in: float,
@@ -3062,7 +3151,7 @@ def _flex_hessian_mul_edge(check_skip: bool, deterministic: bool = False):
     non_simple_only: bool,
     snh_only: bool,
     # Out:
-    res_out: wp.array2d[wp.vec3],
+    res_out: wp.array2d[vec3],
   ):
     worldid, edgeid = wp.tid()
     if wp.static(check_skip):
@@ -3093,11 +3182,11 @@ def _flex_hessian_mul_edge(check_skip: bool, deterministic: bool = False):
     v = flex_edge[edgeid]
     v0 = va + v[0]
     v1 = va + v[1]
-    block = flexedge_hessian_in[worldid, edgeid]
+    block = mat33_work(flexedge_hessian_in[worldid, edgeid])
     x = vec_in[worldid, v0]
     y = vec_in[worldid, v1]
-    wp.atomic_add(res_out, worldid, v0, scale * (block * y))
-    wp.atomic_add(res_out, worldid, v1, scale * (wp.transpose(block) * x))
+    wp.atomic_add(res_out, worldid, v0, dtype(scale) * (block * y))
+    wp.atomic_add(res_out, worldid, v1, dtype(scale) * (wp.transpose(block) * x))
 
   return kernel
 
@@ -3105,8 +3194,8 @@ def _flex_hessian_mul_edge(check_skip: bool, deterministic: bool = False):
 def flex_hessian_mul(
   m: Model,
   d: Data,
-  res: wp.array2d[wp.vec3],
-  vec: wp.array2d[wp.vec3],
+  res: wp.array2d,
+  vec: wp.array2d,
   s1_in: float = 1.0,
   s2_in: float = 0.0,
   use_timestep: bool = False,
@@ -3120,7 +3209,7 @@ def flex_hessian_mul(
   check_skip = skip is not None
   skip_arr = skip if check_skip else m.body_is_free
   wp.launch(
-    _flex_hessian_mul_vert(check_skip),
+    _flex_hessian_mul_vert(check_skip, vec.dtype._wp_scalar_type_),
     dim=(d.nworld, m.nflexvert),
     inputs=[
       m.opt.timestep,
@@ -3145,7 +3234,7 @@ def flex_hessian_mul(
     outputs=[res],
   )
   wp.launch(
-    _flex_hessian_mul_edge(check_skip, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+    _flex_hessian_mul_edge(check_skip, bool(m.opt.deterministic & DeterminismType.ATOMICS), vec.dtype._wp_scalar_type_),
     dim=(d.nworld, m.nflexedge),
     inputs=[
       m.opt.timestep,
@@ -3173,10 +3262,11 @@ def flex_hessian_mul(
   )
 
 
-def flex_stretch_scratch(m: Model, d: Data) -> tuple[wp.array2d[wp.vec3], wp.array2d[wp.vec3]]:
-  """Allocates the per-vertex scratch arrays used by flex_stretch_mul."""
-  wvec = wp.empty((d.nworld, m.nflexvert), dtype=wp.vec3)
-  wres = wp.empty((d.nworld, m.nflexvert), dtype=wp.vec3)
+def flex_stretch_scratch(m: Model, d: Data, dtype=wp.float32) -> tuple[wp.array2d, wp.array2d]:
+  """Allocates per-vertex scratch in the generalized vector's scalar dtype."""
+  vec3 = wp.vec3d if dtype == wp.float64 else wp.vec3
+  wvec = wp.empty((d.nworld, m.nflexvert), dtype=vec3)
+  wres = wp.empty((d.nworld, m.nflexvert), dtype=vec3)
   return wvec, wres
 
 
@@ -3191,16 +3281,16 @@ def flex_stretch_mul(
   non_simple_only: bool = False,
   snh_only: bool = False,
   skip: Optional[wp.array] = None,
-  scratch: Optional[tuple[wp.array2d[wp.vec3], wp.array2d[wp.vec3]]] = None,
+  scratch: Optional[tuple[wp.array2d, wp.array2d]] = None,
 ):
   """Adds (s1 + s2*flex_damping) * J^T * K_stretch * J * vec to res.
 
-  Pass scratch (from flex_stretch_scratch) when calling inside wp.capture_while, where memory
-  cannot be allocated.
+  Pass scratch from flex_stretch_scratch(m, d, dtype=vec.dtype) inside wp.capture_while,
+  where memory cannot be allocated. Scratch and generalized vectors must have matching precision.
   """
   if m.nflex == 0 or m.nflexvert == 0:
     return
-  wvec, wres = scratch if scratch is not None else flex_stretch_scratch(m, d)
+  wvec, wres = scratch if scratch is not None else flex_stretch_scratch(m, d, dtype=vec.dtype)
   flex_gather(m, d, wvec, vec, skip=skip)
   flex_hessian_mul(
     m,
@@ -3218,7 +3308,11 @@ def flex_stretch_mul(
 
 
 @cache_kernel
-def _flex_bend_mul(check_skip: bool, nv: int, deterministic: bool = False):
+def _flex_bend_mul(check_skip: bool, nv: int, deterministic: bool, dtype):
+  vec3 = wp.vec3d if dtype == wp.float64 else wp.vec3
+  mat43_work = wp.types.matrix(shape=(4, 3), dtype=dtype)
+  gather_vert = _flex_gather_vert64 if dtype == wp.float64 else flex_gather_vert
+  scatter_vert = _flex_scatter_vert64 if dtype == wp.float64 else flex_scatter_vert
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3253,14 +3347,14 @@ def _flex_bend_mul(check_skip: bool, nv: int, deterministic: bool = False):
     cdof_in: wp.array2d[wp.spatial_vector],
     flexvert_xpos_in: wp.array2d[wp.vec3],
     # In:
-    vec_in: wp.array2d[float],
+    vec_in: wp.array2d[dtype],
     skip: wp.array[bool],
     s1_in: float,
     s2_in: float,
     use_timestep: bool,
     non_simple_only: bool,
     # Out:
-    res_out: wp.array2d[float],
+    res_out: wp.array2d[dtype],
   ):
     worldid, edgeid = wp.tid()
     if wp.static(check_skip):
@@ -3302,9 +3396,9 @@ def _flex_bend_mul(check_skip: bool, nv: int, deterministic: bool = False):
       return
     verts = wp.vec4i(edge[0], edge[1], flap[0], flap[1])
 
-    wvec = mat43()
+    wvec = mat43_work()
     for j in range(4):
-      wvec[j] = flex_gather_vert(
+      wvec[j] = gather_vert(
         body_rootid,
         body_weldid,
         body_dofnum,
@@ -3321,11 +3415,11 @@ def _flex_bend_mul(check_skip: bool, nv: int, deterministic: bool = False):
       )
 
     for i in range(4):
-      vw = wp.vec3(0.0, 0.0, 0.0)
+      vw = vec3(0.0, 0.0, 0.0)
       for j in range(4):
-        q = flex_bending[bend_offset + 4 * i + j]
+        q = dtype(flex_bending[bend_offset + 4 * i + j])
         vw += q * wvec[j]
-      flex_scatter_vert(
+      scatter_vert(
         body_rootid,
         body_weldid,
         body_dofnum,
@@ -3364,7 +3458,7 @@ def flex_bend_mul(
   skip_arr = skip if check_skip else m.body_is_free
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
-    _flex_bend_mul(check_skip, m.nv if det_atomics else 0, det_atomics),
+    _flex_bend_mul(check_skip, m.nv if det_atomics else 0, det_atomics, vec.dtype),
     dim=(d.nworld, m.nflexedge),
     inputs=[
       m.opt.timestep,
@@ -3403,7 +3497,13 @@ def flex_bend_mul(
 
 
 @cache_kernel
-def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool = False):
+def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool, dtype):
+  vec3 = wp.vec3d if dtype == wp.float64 else wp.vec3
+  vec4 = wp.vec4d if dtype == wp.float64 else wp.vec4
+  mat43_work = wp.types.matrix(shape=(4, 3), dtype=dtype)
+  mat44_work = wp.mat44d if dtype == wp.float64 else wp.mat44
+  gather_vert = _flex_gather_vert64 if dtype == wp.float64 else flex_gather_vert
+  scatter_vert = _flex_scatter_vert64 if dtype == wp.float64 else flex_scatter_vert
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3434,14 +3534,14 @@ def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool = False):
     flex_rodhinge_Wk_in: wp.array2d[wp.mat33],
     flex_rodhinge_Wd_in: wp.array2d[wp.mat33],
     # In:
-    vec_in: wp.array2d[float],
+    vec_in: wp.array2d[dtype],
     skip: wp.array[bool],
     s1_in: float,
     s2_in: float,
     use_timestep: bool,
     non_simple_only: bool,
     # Out:
-    res_out: wp.array2d[float],
+    res_out: wp.array2d[dtype],
   ):
     worldid, hingeid = wp.tid()
     if wp.static(check_skip):
@@ -3474,14 +3574,14 @@ def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool = False):
     if ok_chain:
       Wk = _rod_pad44(flex_rodhinge_Wk_in[worldid, hingeid])
       Wd = _rod_pad44(flex_rodhinge_Wd_in[worldid, hingeid])
-    W = s1 * Wk + sd * Wd
+    W = dtype(s1) * mat44_work(Wk) + dtype(sd) * mat44_work(Wd)
     nvert = 3 if verts[3] < 0 else 4
 
     # J' W J vec, without forming the hinge stiffness
-    vel_v = mat43()
-    u = wp.vec4(0.0)
+    vel_v = mat43_work()
+    u = vec4(0.0)
     for i in range(nvert):
-      vel_i = flex_gather_vert(
+      vel_i = gather_vert(
         body_rootid,
         body_weldid,
         body_dofnum,
@@ -3497,11 +3597,11 @@ def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool = False):
         verts[i],
       )
       vel_v[i] = vel_i
-      u += rod_stencil_jacobian(J0, J1, J2, J3, i) * vel_i
+      u += mat43_work(rod_stencil_jacobian(J0, J1, J2, J3, i)) * vel_i
     w = W * u
 
     j_psi = mat43()
-    dot_psi = float(0.0)
+    dot_psi = dtype(0.0)
     if verts[3] < 0 and ok_chain:
       wt = (s1 + sd) * 2.0 * flex_bending[adr + 8]
       if wt > 0.0:
@@ -3517,10 +3617,10 @@ def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool = False):
           j_psi[0] = -inv0 * kb_t
           j_psi[1] = (inv0 - inv1) * kb_t
           j_psi[2] = inv1 * kb_t
-          dot_psi = wt * (wp.dot(j_psi[0], vel_v[0]) + wp.dot(j_psi[1], vel_v[1]) + wp.dot(j_psi[2], vel_v[2]))
+          dot_psi = dtype(wt) * (wp.dot(vec3(j_psi[0]), vel_v[0]) + wp.dot(vec3(j_psi[1]), vel_v[1]) + wp.dot(vec3(j_psi[2]), vel_v[2]))
 
     for i in range(nvert):
-      flex_scatter_vert(
+      scatter_vert(
         body_rootid,
         body_weldid,
         body_dofnum,
@@ -3533,7 +3633,7 @@ def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool = False):
         flexvert_xpos_in,
         worldid,
         verts[i],
-        wp.transpose(rod_stencil_jacobian(J0, J1, J2, J3, i)) * w + dot_psi * j_psi[i],
+        wp.transpose(mat43_work(rod_stencil_jacobian(J0, J1, J2, J3, i))) * w + dot_psi * vec3(j_psi[i]),
         1.0,
         res_out,
       )
@@ -3560,7 +3660,7 @@ def flex_rod_mul(
   skip_arr = skip if check_skip else m.body_is_free
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
-    _flex_rod_mul(check_skip, m.nv if det_atomics else 0, det_atomics),
+    _flex_rod_mul(check_skip, m.nv if det_atomics else 0, det_atomics, vec.dtype),
     dim=(d.nworld, m.nflexrodhinge),
     inputs=[
       m.opt.timestep,

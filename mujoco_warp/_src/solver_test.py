@@ -475,19 +475,19 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(overflow.numpy()[0], 0)
 
   def test_cg_initial_gradient_stop(self):
-    grad = wp.array([[1.0e-2], [1.0e-7]], dtype=float)
-    mgrad = wp.array([[1.0e-5], [1.0e-7]], dtype=float)
+    grad = wp.array([[1.0e-2], [1.0e-7]], dtype=wp.float64)
+    mgrad = wp.array([[1.0e-5], [1.0e-7]], dtype=wp.float64)
     done = wp.zeros(2, dtype=bool)
     nsolving = wp.array([2], dtype=int)
-    search = wp.zeros((2, 1), dtype=float)
+    search = wp.zeros((2, 1), dtype=wp.float64)
     wp.launch_tiled(
       solver._solve_init_search_cg_tiled,
       dim=2,
       inputs=[
         1, wp.array([1.0e-6], dtype=float), wp.ones(2, dtype=float),
-        grad, wp.array([1.0e-4, 1.0e-14], dtype=float), mgrad,
+        grad, wp.array([1.0e-4, 1.0e-14], dtype=wp.float64), mgrad,
       ],
-      outputs=[search, wp.zeros(2, dtype=float), wp.zeros_like(grad), wp.zeros_like(mgrad), done, nsolving],
+      outputs=[search, wp.zeros(2, dtype=wp.float64), wp.zeros_like(grad), wp.zeros_like(mgrad), done, nsolving],
       block_dim=32,
     )
     np.testing.assert_array_equal(done.numpy(), [False, True])
@@ -503,17 +503,17 @@ class SolverTest(parameterized.TestCase):
   def test_cg_gradient_stop(self, alpha, grad, cap, expected, capped):
     niter, overflow, done = wp.zeros(1, dtype=int), wp.zeros(1, dtype=int), wp.zeros(1, dtype=bool)
     nsolving = wp.ones(1, dtype=int)
-    vector = wp.array([[grad]], dtype=float)
+    vector = wp.array([[grad]], dtype=wp.float64)
     wp.launch_tiled(
       solver._solve_search_update_cg_tiled(types.OverflowType.NONE),
       dim=1,
       inputs=[
         1, wp.array([1.0e-6], dtype=float), cap, wp.ones(1, dtype=float),
         vector, wp.zeros_like(vector), wp.zeros_like(vector), wp.zeros_like(vector),
-        wp.zeros_like(vector), wp.array([alpha], dtype=float), done,
+        wp.zeros_like(vector), wp.array([alpha], dtype=wp.float64), done,
       ],
       outputs=[
-        niter, overflow, wp.zeros_like(vector), wp.zeros(1, dtype=float),
+        niter, overflow, wp.zeros_like(vector), wp.zeros(1, dtype=wp.float64),
         wp.zeros_like(vector), wp.zeros_like(vector), nsolving, done,
       ],
       block_dim=32,
@@ -537,21 +537,21 @@ class SolverTest(parameterized.TestCase):
         wp.array([1.0e-6], dtype=float),
         1,
         wp.array([1.0], dtype=float),
-        wp.ones((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.array([1.0], dtype=float),
+        wp.ones((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.array([1.0], dtype=wp.float64),
         done,
       ],
       outputs=[
         solver_niter,
         overflow,
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros(1, dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros(1, dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
         nsolving,
         done,
       ],
@@ -577,21 +577,21 @@ class SolverTest(parameterized.TestCase):
         wp.array([1.0e-6], dtype=float),
         100,
         wp.array([1.0], dtype=float),
-        wp.ones((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.array([0.0], dtype=float),
+        wp.ones((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.array([0.0], dtype=wp.float64),
         done,
       ],
       outputs=[
         solver_niter,
         overflow,
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros(1, dtype=float),
-        wp.zeros((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros(1, dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
+        wp.zeros((1, 1), dtype=wp.float64),
         nsolving,
         done,
       ],
@@ -608,13 +608,13 @@ class SolverTest(parameterized.TestCase):
     nsolving = wp.array([3], dtype=int)
     done = wp.zeros(3, dtype=bool)
     overflow = wp.zeros(3, dtype=int)
-    search_dot = wp.full(3, wp.inf, dtype=float)
+    search_dot = wp.full(3, wp.inf, dtype=wp.float64)
 
-    grad = wp.array([[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]], dtype=float)
-    prev_grad = wp.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]], dtype=float)
-    Mgrad = wp.array([[4.0, 4.0], [4.0, 4.0], [4.0, 4.0]], dtype=float)
-    prev_Mgrad = wp.array([[2.0, 4.0], [2.0, 4.0], [2.0, 4.0]], dtype=float)
-    search = wp.array([[2.0, -1.5], [2.0, 1.0], [-1.0, -3.0]], dtype=float)
+    grad = wp.array([[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]], dtype=wp.float64)
+    prev_grad = wp.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]], dtype=wp.float64)
+    Mgrad = wp.array([[4.0, 4.0], [4.0, 4.0], [4.0, 4.0]], dtype=wp.float64)
+    prev_Mgrad = wp.array([[2.0, 4.0], [2.0, 4.0], [2.0, 4.0]], dtype=wp.float64)
+    search = wp.array([[2.0, -1.5], [2.0, 1.0], [-1.0, -3.0]], dtype=wp.float64)
 
     wp.launch_tiled(
       solver._solve_search_update_cg_tiled(types.OverflowType.NONE),
@@ -629,7 +629,7 @@ class SolverTest(parameterized.TestCase):
         prev_grad,
         prev_Mgrad,
         search,
-        wp.ones(3, dtype=float),
+        wp.ones(3, dtype=wp.float64),
         done,
       ],
       outputs=[solver_niter, overflow, search, search_dot, prev_grad, prev_Mgrad, nsolving, done],
@@ -638,7 +638,7 @@ class SolverTest(parameterized.TestCase):
 
     # search = -Mgrad + beta * search
     # World 0: exact Hager-Zhang beta = (4 - 2 * (2 / 2) * 1) / 2 = 1.0 (distinct from PRP = 0.4)
-    # World 1: negative beta_hz = (4 - 2 * (2 / 2) * 6) / 2 = -4.0 clamped to 0 in float32 (HZ+)
+    # World 1: negative beta_hz = (4 - 2 * (2 / 2) * 6) / 2 = -4.0 clamped to 0 (HZ+)
     # World 2: d' * y = -1 < MJ_MINVAL restarts to steepest descent (raw beta_hz = 28 > 0)
     np.testing.assert_allclose(search.numpy(), [[-2.0, -5.5], [-4.0, -4.0], [-4.0, -4.0]], rtol=1e-6)
     np.testing.assert_allclose(search_dot.numpy(), [34.25, 32.0, 32.0], rtol=1e-6)
@@ -1363,8 +1363,8 @@ class SolverTest(parameterized.TestCase):
     d.nefc.fill_(5)
     d.nacon.zero_()
     d.M.fill_(1.0)
-    d.qacc.zero_()
-    d.efc.Ma.zero_()
+    ctx.cg_qacc.zero_()
+    ctx.cg_Ma.zero_()
     d.qfrc_smooth.zero_()
     d.efc.J.fill_(1.0)
     d.efc.D.assign(np.array([efc_D], dtype=np.float32))
@@ -1580,8 +1580,8 @@ class SolverTest(parameterized.TestCase):
     mass = np.zeros(d.M.shape, dtype=np.float32)
     mass[:, 0] = case.get("m", (1.0, 1.0))[:nworld]
     d.M.assign(mass)
-    d.qacc.zero_()
-    d.efc.Ma.zero_()
+    ctx.cg_qacc.zero_()
+    ctx.cg_Ma.zero_()
     d.qfrc_smooth.fill_(case.get("qfrc_smooth", 0.0))
     efc_j = np.zeros(d.efc.J.shape, dtype=np.float32)
     efc_j[:, 0, 0] = case["efc_j"][:nworld]
@@ -1880,7 +1880,7 @@ class SolverTest(parameterized.TestCase):
 
   def test_cg_tiled_kernels_are_unique(self):
     """Ensure CG tiled kernels with custom block_dim do not share solver.py's module."""
-    shared_module = solver._solve_init_efc.module
+    shared_module = solver._solve_init_efc(wp.float32).module
     self.assertNotEqual(solver._solve_init_search_cg_tiled.module, shared_module)
     self.assertNotEqual(solver._update_gradient_grad_tiled.module, shared_module)
     self.assertNotEqual(solver._solve_search_update_cg_tiled(0).module, shared_module)

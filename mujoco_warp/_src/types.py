@@ -952,6 +952,10 @@ class vec5f(wp.types.vector(length=5, dtype=float)):
   pass
 
 
+class vec5d(wp.types.vector(length=5, dtype=wp.float64)):
+  pass
+
+
 class vec6f(wp.types.vector(length=6, dtype=float)):
   pass
 
@@ -3008,6 +3012,11 @@ class SolverContext:
   quad_changed_ids: wp.array2d[int]
   quad_changed_count: wp.array[int]
   inertia_scale: wp.array[float]
+  # Private CG iteration state; public Data remains float32.
+  cg_qacc: Optional[wp.array] = None
+  cg_Ma: Optional[wp.array] = None
+  cg_force: Optional[wp.array] = None
+  cg_qfrc_constraint: Optional[wp.array] = None
   # the full-coordinate Data, set by solve_compact (None natively)
   compact_m_full: Optional["Model"] = None
   compact_d_full: Optional["Data"] = None

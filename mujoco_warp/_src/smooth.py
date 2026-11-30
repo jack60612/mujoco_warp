@@ -1799,34 +1799,38 @@ def _factor_equality_sparse(m: Model, d: Data, matrix: wp.array, factor: wp.arra
             inputs=[m.efq_qH_rownnz, m.efq_qH_rowadr, factor, diag])
 
 
-@wp.kernel
-def _efq_solve(
-  rownnz: wp.array[int], rowadr: wp.array[int], colind: wp.array[int],
-  factor: wp.array2d[float], diag: wp.array2d[float], y: wp.array2d[float],
-  done: wp.array[bool], x: wp.array2d[float]
-):
-  worldid = wp.tid()
-  if done[worldid]:
-    return
-  n = rownnz.shape[0]
-  for i in range(n):
-    x[worldid, i] = y[worldid, i]
-  for k0 in range(n):
-    k = n - 1 - k0
-    for a in range(rowadr[k], rowadr[k] + rownnz[k] - 1):
-      i = colind[a]
-      x[worldid, i] -= factor[worldid, a] * x[worldid, k]
-  for i in range(n):
-    x[worldid, i] *= diag[worldid, i]
-  for k in range(n):
-    value = x[worldid, k]
-    for a in range(rowadr[k], rowadr[k] + rownnz[k] - 1):
-      value -= factor[worldid, a] * x[worldid, colind[a]]
-    x[worldid, k] = value
+@cache_kernel
+def _efq_solve(dtype):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    rownnz: wp.array[int], rowadr: wp.array[int], colind: wp.array[int],
+    factor: wp.array2d[float], diag: wp.array2d[float], y: wp.array2d[dtype],
+    done: wp.array[bool], x: wp.array2d[dtype]
+  ):
+    worldid = wp.tid()
+    if done[worldid]:
+      return
+    n = rownnz.shape[0]
+    for i in range(n):
+      x[worldid, i] = y[worldid, i]
+    for k0 in range(n):
+      k = n - 1 - k0
+      for a in range(rowadr[k], rowadr[k] + rownnz[k] - 1):
+        i = colind[a]
+        x[worldid, i] -= dtype(factor[worldid, a]) * x[worldid, k]
+    for i in range(n):
+      x[worldid, i] *= dtype(diag[worldid, i])
+    for k in range(n):
+      value = x[worldid, k]
+      for a in range(rowadr[k], rowadr[k] + rownnz[k] - 1):
+        value -= dtype(factor[worldid, a]) * x[worldid, colind[a]]
+      x[worldid, k] = value
+
+  return kernel
 
 
 @cache_kernel
-def _efq_solve_fused(nv: int, nlevels: int):
+def _efq_solve_fused(nv: int, nlevels: int, dtype):
   @wp.func_native(snippet="WP_TILE_SYNC();")
   def sync():
     pass
@@ -1834,7 +1838,7 @@ def _efq_solve_fused(nv: int, nlevels: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     updates: wp.array[wp.vec3i], offsets: wp.array[int], factor: wp.array2d[float],
-    diag: wp.array2d[float], y: wp.array2d[float], done: wp.array[bool], x: wp.array2d[float]
+    diag: wp.array2d[float], y: wp.array2d[dtype], done: wp.array[bool], x: wp.array2d[dtype]
   ):
     worldid, tid = wp.tid()
     if done[worldid]:
@@ -1847,15 +1851,15 @@ def _efq_solve_fused(nv: int, nlevels: int):
       idx = wp.static(nlevels) - 1 - level
       for a in range(offsets[idx] + tid, offsets[idx + 1], block):
         u = updates[a]
-        wp.atomic_sub(x[worldid], u[0], factor[worldid, u[2]] * x[worldid, u[1]])
+        wp.atomic_sub(x[worldid], u[0], dtype(factor[worldid, u[2]]) * x[worldid, u[1]])
       sync()
     for i in range(tid, wp.static(nv), block):
-      x[worldid, i] *= diag[worldid, i]
+      x[worldid, i] *= dtype(diag[worldid, i])
     sync()
     for level in range(wp.static(nlevels)):
       for a in range(offsets[level] + tid, offsets[level + 1], block):
         u = updates[a]
-        wp.atomic_sub(x[worldid], u[1], factor[worldid, u[2]] * x[worldid, u[0]])
+        wp.atomic_sub(x[worldid], u[1], dtype(factor[worldid, u[2]]) * x[worldid, u[0]])
       sync()
 
   return kernel
@@ -4134,57 +4138,8 @@ def transmission(
     )
 
 
-@wp.func
-def _solve_LD_sparse_copy_fn(
-  # Model:
-  qLD_block_adr: wp.array[int],
-  # In:
-  y_in: wp.array2d[float],
-  worldid: int,
-  dofid: int,
-  # Out:
-  x_out: wp.array2d[float],
-):
-  if qLD_block_adr[dofid] == Q_LD_BLOCK_SPARSE:
-    x_out[worldid, dofid] = y_in[worldid, dofid]
-
-
-@wp.func
-def _solve_LD_sparse_diag_fn(
-  # Model:
-  qLD_block_adr: wp.array[int],
-  # In:
-  D_in: wp.array2d[float],
-  x_in: wp.array2d[float],
-  worldid: int,
-  dofid: int,
-  # Out:
-  x_out: wp.array2d[float],
-):
-  if qLD_block_adr[dofid] == Q_LD_BLOCK_SPARSE:
-    x_out[worldid, dofid] = x_in[worldid, dofid] * D_in[worldid, dofid]
-
-
-@wp.func
-def _solve_LD_sparse_update_fn(
-  # In:
-  L_in: wp.array2d[float],
-  x_in: wp.array2d[float],
-  update: wp.vec3i,
-  worldid: int,
-  up: bool,
-  # Out:
-  x_out: wp.array2d[float],
-):
-  i, k, Madr_ki = update[0], update[1], update[2]
-  if up:
-    wp.atomic_sub(x_out[worldid], i, L_in[worldid, Madr_ki] * x_in[worldid, k])
-  else:
-    wp.atomic_sub(x_out[worldid], k, L_in[worldid, Madr_ki] * x_in[worldid, i])
-
-
 @cache_kernel
-def _solve_LD_sparse_copy(enable_sleep: bool = False):
+def _solve_LD_sparse_copy(enable_sleep: bool = False, dtype=wp.float32):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -4193,22 +4148,23 @@ def _solve_LD_sparse_copy(enable_sleep: bool = False):
     # Data in:
     tree_awake_in: wp.array2d[int],
     # In:
-    y_in: wp.array2d[float],
+    y_in: wp.array2d[dtype],
     # Out:
-    x_out: wp.array2d[float],
+    x_out: wp.array2d[dtype],
   ):
     worldid, dofid = wp.tid()
     if wp.static(enable_sleep):
       if qLD_block_adr[dofid] == Q_LD_BLOCK_SPARSE and _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
-        x_out[worldid, dofid] = 0.0
+        x_out[worldid, dofid] = dtype(0.0)
         return
-    _solve_LD_sparse_copy_fn(qLD_block_adr, y_in, worldid, dofid, x_out)
+    if qLD_block_adr[dofid] == Q_LD_BLOCK_SPARSE:
+      x_out[worldid, dofid] = y_in[worldid, dofid]
 
   return kernel
 
 
 @cache_kernel
-def _solve_LD_sparse_diag(enable_sleep: bool = False):
+def _solve_LD_sparse_diag(enable_sleep: bool = False, dtype=wp.float32):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -4218,21 +4174,22 @@ def _solve_LD_sparse_diag(enable_sleep: bool = False):
     tree_awake_in: wp.array2d[int],
     # In:
     D_in: wp.array2d[float],
-    x_in: wp.array2d[float],
+    x_in: wp.array2d[dtype],
     # Out:
-    x_out: wp.array2d[float],
+    x_out: wp.array2d[dtype],
   ):
     worldid, dofid = wp.tid()
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
         return
-    _solve_LD_sparse_diag_fn(qLD_block_adr, D_in, x_in, worldid, dofid, x_out)
+    if qLD_block_adr[dofid] == Q_LD_BLOCK_SPARSE:
+      x_out[worldid, dofid] = x_in[worldid, dofid] * dtype(D_in[worldid, dofid])
 
   return kernel
 
 
 @cache_kernel
-def _solve_LD_sparse_level(up: bool, enable_sleep: bool = False, deterministic: bool = False):
+def _solve_LD_sparse_level(up: bool, enable_sleep: bool = False, deterministic: bool = False, dtype=wp.float32):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -4246,22 +4203,26 @@ def _solve_LD_sparse_level(up: bool, enable_sleep: bool = False, deterministic: 
     # In:
     L_in: wp.array2d[float],
     qLD_updates_: wp.array[wp.vec3i],
-    x_in: wp.array2d[float],
+    x_in: wp.array2d[dtype],
     # Out:
-    x_out: wp.array2d[float],
+    x_out: wp.array2d[dtype],
   ):
     worldid, nodeid = wp.tid()
     update = qLD_updates_[nodeid]
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, dof_treeid[update[0]]):
         return
-    _solve_LD_sparse_update_fn(L_in, x_in, update, worldid, wp.static(up), x_out)
+    i, k, adr = update[0], update[1], update[2]
+    if wp.static(up):
+      wp.atomic_sub(x_out[worldid], i, dtype(L_in[worldid, adr]) * x_in[worldid, k])
+    else:
+      wp.atomic_sub(x_out[worldid], k, dtype(L_in[worldid, adr]) * x_in[worldid, i])
 
   return kernel
 
 
 @cache_kernel
-def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False):
+def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False, dtype=wp.float32):
   """Fused sparse backsubstitution: UP + diag + DOWN in one kernel."""
 
   @wp.func_native(snippet="WP_TILE_SYNC();")
@@ -4280,9 +4241,9 @@ def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False):
     D: wp.array2d[float],
     all_updates: wp.array[wp.vec3i],
     level_offsets: wp.array[int],
-    y: wp.array2d[float],
+    y: wp.array2d[dtype],
     # Out:
-    x_out: wp.array2d[float],
+    x_out: wp.array2d[dtype],
   ):
     worldid, tid = wp.tid()
     NV = wp.static(nv)
@@ -4294,7 +4255,7 @@ def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False):
       if qLD_block_adr[dofid] == Q_LD_BLOCK_SPARSE:
         if wp.static(enable_sleep):
           if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
-            x_out[worldid, dofid] = 0.0
+            x_out[worldid, dofid] = dtype(0.0)
           else:
             x_out[worldid, dofid] = y[worldid, dofid]
         else:
@@ -4313,7 +4274,7 @@ def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False):
         if wp.static(enable_sleep):
           if _tree_asleep(tree_awake_in, worldid, dof_treeid[i]):
             continue
-        wp.atomic_sub(x_out[worldid], i, L[worldid, Madr_ki] * x_out[worldid, k])  # kernel_analyzer: ignore[atomic]
+        wp.atomic_sub(x_out[worldid], i, dtype(L[worldid, Madr_ki]) * x_out[worldid, k])  # kernel_analyzer: ignore[atomic]
       _syncthreads()
 
     # Diagonal multiply (sparse-block dofs only)
@@ -4322,7 +4283,7 @@ def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False):
         if wp.static(enable_sleep):
           if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
             continue
-        x_out[worldid, dofid] *= D[worldid, dofid]
+        x_out[worldid, dofid] *= dtype(D[worldid, dofid])
     _syncthreads()
 
     # Backward substitution
@@ -4337,7 +4298,7 @@ def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False):
         if wp.static(enable_sleep):
           if _tree_asleep(tree_awake_in, worldid, dof_treeid[i]):
             continue
-        wp.atomic_sub(x_out[worldid], k, L[worldid, Madr_ki] * x_out[worldid, i])  # kernel_analyzer: ignore[atomic]
+        wp.atomic_sub(x_out[worldid], k, dtype(L[worldid, Madr_ki]) * x_out[worldid, i])  # kernel_analyzer: ignore[atomic]
       _syncthreads()
 
   return kernel
@@ -4359,7 +4320,7 @@ def _solve_LD_sparse(
   if m.opt.deterministic & DeterminismType.ATOMICS:
     x_in = x_scratch if x_scratch is not None else wp.empty_like(x)
     wp.launch(
-      _solve_LD_sparse_copy(enable_sleep),
+      _solve_LD_sparse_copy(enable_sleep, x.dtype),
       dim=(d.nworld, m.nv),
       inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, y],
       outputs=[x],
@@ -4367,13 +4328,13 @@ def _solve_LD_sparse(
     for qLD_updates in reversed(m.qLD_updates):
       wp.copy(x_in, x)
       wp.launch(
-        _solve_LD_sparse_level(True, enable_sleep, True),
+        _solve_LD_sparse_level(True, enable_sleep, True, x.dtype),
         dim=(d.nworld, qLD_updates.size),
         inputs=[m.dof_treeid, tree_awake, L, qLD_updates, x_in],
         outputs=[x],
       )
     wp.launch(
-      _solve_LD_sparse_diag(enable_sleep),
+      _solve_LD_sparse_diag(enable_sleep, x.dtype),
       dim=(d.nworld, m.nv),
       inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, D, x],
       outputs=[x],
@@ -4381,7 +4342,7 @@ def _solve_LD_sparse(
     for qLD_updates in m.qLD_updates:
       wp.copy(x_in, x)
       wp.launch(
-        _solve_LD_sparse_level(False, enable_sleep, True),
+        _solve_LD_sparse_level(False, enable_sleep, True, x.dtype),
         dim=(d.nworld, qLD_updates.size),
         inputs=[m.dof_treeid, tree_awake, L, qLD_updates, x_in],
         outputs=[x],
@@ -4396,7 +4357,7 @@ def _solve_LD_sparse(
     dim_block = 1
 
   wp.launch(
-    _solve_LD_sparse_fused(m.nv, nlevels, enable_sleep),
+    _solve_LD_sparse_fused(m.nv, nlevels, enable_sleep, x.dtype),
     dim=(d.nworld, dim_block),
     inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, L, D, m.qLD_all_updates, m.qLD_level_offsets, y],
     outputs=[x],
@@ -4404,34 +4365,8 @@ def _solve_LD_sparse(
   )
 
 
-@wp.func
-def _small_cholesky_solve(
-  # In:
-  block_size: int,
-  worldid: int,
-  factor_adr: int,
-  start: int,
-  L_in: wp.array2d[float],
-  y_in: wp.array2d[float],
-  # Out:
-  x_out: wp.array2d[float],
-):
-  for i in range(block_size):
-    value = y_in[worldid, start + i]
-    for k in range(i):
-      value -= L_in[worldid, factor_adr + k * block_size + i] * x_out[worldid, start + k]
-    x_out[worldid, start + i] = value / L_in[worldid, factor_adr + i * block_size + i]
-
-  for reverse_i in range(block_size):
-    i = block_size - 1 - reverse_i
-    value = x_out[worldid, start + i]
-    for k in range(i + 1, block_size):
-      value -= L_in[worldid, factor_adr + i * block_size + k] * x_out[worldid, start + k]
-    x_out[worldid, start + i] = value / L_in[worldid, factor_adr + i * block_size + i]
-
-
 @cache_kernel
-def _small_cholesky_solve_block(block_size: int, enable_sleep: bool = False):
+def _small_cholesky_solve_block(block_size: int, enable_sleep: bool = False, dtype=wp.float32):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -4443,9 +4378,9 @@ def _small_cholesky_solve_block(block_size: int, enable_sleep: bool = False):
     block_dof: wp.array[int],
     D_in: wp.array2d[float],
     L_in: wp.array2d[float],
-    y_in: wp.array2d[float],
+    y_in: wp.array2d[dtype],
     # Out:
-    x_out: wp.array2d[float],
+    x_out: wp.array2d[dtype],
   ):
     worldid, blk = wp.tid()
     start = block_dof[blk]
@@ -4453,14 +4388,24 @@ def _small_cholesky_solve_block(block_size: int, enable_sleep: bool = False):
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, dof_treeid[start]):
         for i in range(wp.static(block_size)):
-          x_out[worldid, start + i] = 0.0
+          x_out[worldid, start + i] = dtype(0.0)
         return
     factor_adr = qLD_block_adr[start]
     if factor_adr == Q_LD_BLOCK_COMPACT:
       for i in range(wp.static(block_size)):
-        x_out[worldid, start + i] = D_in[worldid, start + i] * y_in[worldid, start + i]
+        x_out[worldid, start + i] = dtype(D_in[worldid, start + i]) * y_in[worldid, start + i]
     else:
-      _small_cholesky_solve(size, worldid, factor_adr, start, L_in, y_in, x_out)
+      for i in range(size):
+        value = y_in[worldid, start + i]
+        for k in range(i):
+          value -= dtype(L_in[worldid, factor_adr + k * size + i]) * x_out[worldid, start + k]
+        x_out[worldid, start + i] = value / dtype(L_in[worldid, factor_adr + i * size + i])
+      for reverse_i in range(size):
+        i = size - 1 - reverse_i
+        value = x_out[worldid, start + i]
+        for k in range(i + 1, size):
+          value -= dtype(L_in[worldid, factor_adr + i * size + k]) * x_out[worldid, start + k]
+        x_out[worldid, start + i] = value / dtype(L_in[worldid, factor_adr + i * size + i])
 
   return kernel
 
@@ -4514,9 +4459,9 @@ def _solve_blocks(
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) or tree_active is not None
   tree_awake = d.tree_awake if tree_active is None else tree_active
   for tile in m.M_tiles:
-    if tile.elemid.size == 0:
+    if tile.elemid.size == 0 or x.dtype == wp.float64:
       wp.launch(
-        _small_cholesky_solve_block(tile.size, enable_sleep),
+        _small_cholesky_solve_block(tile.size, enable_sleep, x.dtype),
         dim=(d.nworld, tile.adr.size),
         inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, tile.adr, D, L, y],
         outputs=[x],
@@ -4555,9 +4500,9 @@ def solve_LD(
     d: The data object containing workspace and factorization results.
     L: The factor: packed dense region followed by the nC LDL region.
     D: Reciprocal diagonal for compact and sparse blocks.
-    x: Output array for the solution.
-    y: Input right-hand side array.
-    x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
+    x: Output array for the solution, float32 or float64.
+    y: Input right-hand side array, with the same dtype as x.
+    x_scratch: Preallocated array matching x for deterministic sparse backsubstitution.
     tree_active: Optional per-world tree mask; zero entries produce zero output.
   """
   if m.M_tiles:
@@ -4592,9 +4537,9 @@ def solve_m(
   Args:
     m: The model containing inertia and factorization information.
     d: The data object containing factorization results.
-    x: Output array for the solution.
-    y: Input right-hand side array.
-    x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
+    x: Output array for the solution, float32 or float64.
+    y: Input right-hand side array, with the same dtype as x.
+    x_scratch: Preallocated array matching x for deterministic sparse backsubstitution.
     tree_active: Optional per-world tree mask; zero entries produce zero output.
   """
   solve_LD(m, d, d.qLD, d.qLDiagInv, x, y, x_scratch=x_scratch, tree_active=tree_active)
