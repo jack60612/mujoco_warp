@@ -2649,9 +2649,6 @@ def _eff_actuator_actuation(max_records: int, deterministic: bool = False):
     # Model:
     opt_timestep: wp.array[float],
     opt_disableflags: int,
-    jnt_dofadr: wp.array[int],
-    jnt_actfrclimited: wp.array[bool],
-    jnt_actfrcrange: wp.array2d[wp.vec2],
     tendon_actfrclimited: wp.array[bool],
     tendon_actfrcrange: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
@@ -2687,7 +2684,6 @@ def _eff_actuator_actuation(max_records: int, deterministic: bool = False):
     actuator_moment_in: wp.array2d[float],
     actuator_velocity_in: wp.array2d[float],
     actuator_force_in: wp.array2d[float],
-    qfrc_actuator_in: wp.array2d[float],
     # Data out:
     efm_ca_out: wp.array2d[float],
     efm_as_out: wp.array2d[float],
@@ -2887,20 +2883,8 @@ def _eff_actuator_actuation(max_records: int, deterministic: bool = False):
       efm_as_out[worldid, actid] = 0.0
       return
 
-    # skip if joint total actuator force is clamped by actfrcrange
-    # (keeping tendon/site actuator contributions on this dof is an approximation)
-    if _jnt_actfrc_clamped(
-      jnt_dofadr,
-      jnt_actfrclimited,
-      jnt_actfrcrange,
-      actuator_trntype,
-      actuator_trnid,
-      qfrc_actuator_in,
-      worldid,
-      actid,
-    ):
-      efm_as_out[worldid, actid] = 0.0
-      return
+    # Keep the discrete implicit drive terms when the combined joint force is clamped.
+    # Dropping them makes a saturated stiff drive explicit and can cause a limit cycle.
 
     as_val = h * h * gp + h * gv
     ak_val = h * gp
@@ -5023,9 +5007,6 @@ def eff_actuation(m: Model, d: Data):
     inputs=[
       m.opt.timestep,
       m.opt.disableflags,
-      m.jnt_dofadr,
-      m.jnt_actfrclimited,
-      m.jnt_actfrcrange,
       m.tendon_actfrclimited,
       m.tendon_actfrcrange,
       m.actuator_trntype,
@@ -5060,7 +5041,6 @@ def eff_actuation(m: Model, d: Data):
       d.actuator_moment,
       d.actuator_velocity,
       d.actuator_force,
-      d.qfrc_actuator,
     ],
     outputs=[d.efm_ca, d.efm_as],
   )
