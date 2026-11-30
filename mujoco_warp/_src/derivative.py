@@ -4500,7 +4500,7 @@ def eff_mul_m(
     tendon_inputs = [
       m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J, d.efm_ts, vec, skip_arr,
     ]
-    if vec.device.is_cuda and d.nworld == 1 and not det_atomics:
+    if vec.device.is_cuda and d.nworld == 1 and not m.opt.deterministic:
       wp.launch(
         _eff_mul_add_tendon_warp(check_skip),
         dim=(d.nworld, m.ntendon, 32),
