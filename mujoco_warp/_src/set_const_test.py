@@ -27,6 +27,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import smooth
 from mujoco_warp._src.set_const import Const0Workspace
 from mujoco_warp._src.set_const import set_length_range
 
@@ -814,18 +815,57 @@ class SetConstTest(parameterized.TestCase):
       np.testing.assert_array_equal(masked[name][0], before[name][0], err_msg=name)
       _assert_eq(masked[name][1], value[1], name)
 
-  def test_set_const_workspace_conditional_capture(self):
+  @parameterized.parameters(False, True)
+  def test_set_const_workspace_conditional_capture(self, deterministic):
     if not wp.get_device().is_cuda:
       self.skipTest("CUDA conditional graph required")
-    _, _, m, d = test_data.fixture("humanoid/humanoid.xml", keyframe=0)
+    batch_sizes = {name: 2 for name in mujoco.MjModel._setconst_fields if _is_batched_model_field(name)}
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="anchor" pos="0 0 2"/>
+          <body name="link" pos="0 0 1">
+            <freejoint/>
+            <geom type="sphere" size=".1" mass="1"/>
+            <site name="tip" pos="0 0 .2"/>
+          </body>
+        </worldbody>
+        <tendon><spatial name="stem"><site site="anchor"/><site site="tip"/></spatial></tendon>
+        <actuator><motor tendon="stem"/></actuator>
+      </mujoco>
+      """,
+      nworld=2,
+      batch_sizes=batch_sizes,
+    )
+    if deterministic:
+      m.opt.deterministic |= mjwarp.DeterminismType.ATOMICS
     groups = mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0
     workspace = Const0Workspace(m, d)
     condition = wp.ones(1, dtype=int)
-    mjwarp.set_const(m, d, groups=groups, workspace=workspace)
-    expected = m.dof_invweight0.numpy().copy()
+    mask = wp.array([1, 0], dtype=int)
+
+    def refresh():
+      # The physical-inertia pass preceding set_const uses the same workspace.
+      smooth.kinematics(m, d)
+      smooth.com_pos(m, d)
+      smooth.tendon(m, d, wrap_geom_xpos=workspace.wrap_geom_xpos)
+      smooth.crb(m, d)
+      smooth.tendon_armature(m, d)
+      smooth.factor_m(m, d)
+      smooth.transmission(m, d, moment_nnz=workspace.moment_nnz, ncon=workspace.ncon)
+      mjwarp.set_const(m, d, groups=groups, workspace=workspace, world_mask=mask)
+
+    refresh()
+    before = m.dof_invweight0.numpy().copy()
     with wp.ScopedCapture() as capture:
-      wp.capture_if(condition, on_true=mjwarp.set_const, m=m, d=d, groups=groups, workspace=workspace)
-    m.dof_invweight0.fill_(wp.inf)
+      wp.capture_if(condition, on_true=refresh)
+    m.dof_armature.assign(m.dof_armature.numpy() + 1.0)
+    refresh()
+    expected = m.dof_invweight0.numpy().copy()
+    np.testing.assert_array_equal(expected[1], before[1])
+    self.assertFalse(np.allclose(expected[0], before[0]))
+    m.dof_invweight0.assign(before)
     wp.capture_launch(capture.graph)
     _assert_eq(m.dof_invweight0.numpy(), expected, "conditional workspace")
 
