@@ -3117,92 +3117,134 @@ class SolverTest(parameterized.TestCase):
     self.assertGreater(qfrc[0], 0.0, "early-converged world was zeroed")
     self.assertGreater(qfrc[1], 0.0)
 
-  @parameterized.product(
-    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
-    nworld=(1, 2),
-  )
-  def test_discrete_warmstart_best(self, cone, nworld):
-    """Tests discrete integrator warmstart selection against qacc_smooth with iterations=0."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" solver="CG"/>
-        <worldbody>
-          <geom name="floor" type="plane" size="2 2 0.1"/>
-          <body name="box" pos="0 0 0.045">
-            <freejoint/>
-            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
-          </body>
-          <body name="pend" pos="0.3 0 0.5">
-            <joint name="hinge" axis="0 1 0" damping="0.5" frictionloss="0.5"/>
-            <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.03" mass="0.5"/>
-          </body>
-        </worldbody>
-        <equality>
-          <joint joint1="hinge" polycoef="0.1 0 0 0 0"/>
-        </equality>
-      </mujoco>
-      """,
-      overrides={"opt.cone": cone},
-      qvel_noise=0.5,
-      nworld=nworld,
-    )
-    mjds = [mjd]
-    if nworld == 2:
-      qvel_np = d.qvel.numpy()
-      qvel_np[1] *= 0.6
-      d.qvel.assign(qvel_np)
-      mjd1 = copy.deepcopy(mjd)
-      mjd1.qvel[:] = qvel_np[1]
-      mjds.append(mjd1)
-
-    qacc_opts = np.zeros((nworld, mjm.nv), dtype=np.float32)
-    for w, mjd_w in enumerate(mjds):
-      mujoco.mj_forward(mjm, mjd_w)
-      qacc_opts[w] = mjd_w.qacc
-
-    # With iterations=0, _solve performs only _warmstart_best selection.
-    mjm.opt.iterations = 0
+  @parameterized.parameters(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON)
+  def test_discrete_warmstart_from_constraint_acceleration(self, solver_):
+    """A changed damped velocity starts from smooth plus the prior constraint acceleration."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" timestep="0.002"/>
+      <worldbody>
+        <site name="anchor" pos="0 0 1"/>
+        <body name="collar" pos="0 0 1">
+          <freejoint/>
+          <geom type="capsule" size=".003 .01" mass="2e-4" contype="0" conaffinity="0"/>
+          <site name="child"/>
+        </body>
+      </worldbody>
+      <equality><connect body1="collar" body2="world" anchor="0 0 0"/></equality>
+      <actuator>
+        <general site="child" refsite="anchor" gear="0 0 0 0 0 1" biastype="affine" biasprm="0 -0.2 -0.025"/>
+      </actuator>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjm.opt.solver = solver_
+    mjd = mujoco.MjData(mjm)
+    for _ in range(50):
+      mujoco.mj_step(mjm, mjd)
+    self.assertGreater(np.abs(mjd.qfrc_constraint[:3]).max(), 1e-3)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd)
+    mjw.forward(m, d)
+    qacc_previous = d.qacc.numpy()[0].copy()
+    qacc_constraint = d.qacc.numpy() - d.qacc_smooth.numpy()
+    self.assertGreater(np.abs(qacc_constraint[0, :3]).max(), 1.0)
+    qvel = d.qvel.numpy()
+    qvel[0, 5] = 1.0
+    d.qvel.assign(qvel)
+    mjw.forward(m, d)
+    converged = d.qacc.numpy()[0].copy()
+    self.assertGreater(abs(converged[5] - qacc_previous[5]), 100.0)
+    d.qacc_constraint.assign(qacc_constraint)
     m.opt.iterations = 0
+    mjw.solve(m, d)
+    start = d.qacc.numpy()[0]
+    np.testing.assert_allclose(start[3:], converged[3:], rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(start[:3], converged[:3], atol=1e-2)
 
-    # Optimal warmstart has lower cost than qacc_smooth -> retained.
-    for w, mjd_w in enumerate(mjds):
-      mjd_w.qacc_warmstart[:] = qacc_opts[w]
-      mujoco.mj_forward(mjm, mjd_w)
-    d.qacc_warmstart.assign(qacc_opts)
-    d.qacc.fill_(wp.inf)
-    d.qfrc_constraint.fill_(wp.inf)
+  @parameterized.product(friction_only=(True, False), previous_niter=(0, 3))
+  def test_discrete_idle_hold_is_for_friction_only_worlds(self, friction_only, previous_niter):
+    equality = "" if friction_only else '<equality><joint joint1="a" joint2="b"/></equality>'
+    xml = f"""
+    <mujoco>
+      <option integrator="discrete" timestep="0.002" solver="CG" iterations="0"/>
+      <worldbody>
+        <body>
+          <joint name="a" type="slide" axis="1 0 0" frictionloss="1e-4"/>
+          <geom type="sphere" size="0.05" mass="1"/>
+        </body>
+        <body pos="1 0 0">
+          <joint name="b" type="slide" axis="1 0 0"/>
+          <geom type="sphere" size="0.05" mass="1"/>
+        </body>
+      </worldbody>
+      {equality}
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    d = mjw.put_data(mjm, mujoco.MjData(mjm))
+    m = mjw.put_model(mjm)
+    d.qacc_warmstart.fill_(7.0)
+    d.qacc_constraint.assign(np.array([[0.25, 0.0]], dtype=np.float32))
+    d.solver_niter.fill_(previous_niter)
     mjw.forward(m, d)
+    self.assertEqual(d.nf.numpy()[0], 1)
+    self.assertEqual(d.nefc.numpy()[0], 1 if friction_only else 2)
+    held = friction_only and previous_niter == 0
+    np.testing.assert_allclose(d.qacc.numpy()[0, 0], 7.0 if held else 0.25, rtol=1e-5)
 
-    qacc_np = d.qacc.numpy()
-    qfrc_con_np = d.qfrc_constraint.numpy()
-    for w, mjd_w in enumerate(mjds):
-      _assert_eq(qacc_np[w], qacc_opts[w], f"qacc_opt_warmstart_w{w}", tol=1e-4)
-      _assert_eq(qacc_np[w], mjd_w.qacc, f"qacc_cpu_opt_w{w}", tol=1e-4)
-      _assert_eq(qfrc_con_np[w], mjd_w.qfrc_constraint, f"qfrc_constraint_opt_w{w}", tol=1e-3)
-    if nworld == 2:
-      self.assertFalse(np.allclose(qacc_np[0], qacc_np[1]))
+  def test_discrete_idle_solve_holds_its_start(self):
+    """Strict CG settles to quasi-static creep instead of restarting under the load."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" timestep="0.002" solver="CG"/>
+      <worldbody>
+        <body>
+          <joint type="slide" axis="1 0 0" frictionloss="1e-4"/>
+          <geom type="sphere" size="0.05" mass="1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mujoco.MjData(mjm))
+    d.qfrc_applied.fill_(1e-5)
+    qvel = []
+    for _ in range(40):
+      mjw.step(m, d)
+      qvel.append(d.qvel.numpy()[0, 0])
+    self.assertEqual(d.nefc.numpy()[0], 1)
+    self.assertEqual(d.solver_niter.numpy()[0], 0)
+    np.testing.assert_array_less(np.abs(qvel), 1e-7)  # a smooth-only restart reaches 8e-7
+    self.assertLess(abs(qvel[-1] - qvel[-11]), 1e-9)
 
-    # High-cost warmstart is rejected in favor of qacc_smooth.
-    bad_warmstarts = np.zeros((nworld, mjm.nv), dtype=np.float32)
-    for w, mjd_w in enumerate(mjds):
-      bad_warmstarts[w] = mjd_w.qacc_smooth + 100.0
-      mjd_w.qacc_warmstart[:] = bad_warmstarts[w]
-      mujoco.mj_forward(mjm, mjd_w)
-    d.qacc_warmstart.assign(bad_warmstarts)
-    d.qacc.fill_(wp.inf)
-    d.qfrc_constraint.fill_(wp.inf)
+  def test_discrete_idle_hold_follows_solver_niter_in_a_graph(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture needs a CUDA device")
+    xml = """
+    <mujoco>
+      <option integrator="discrete" timestep="0.002" solver="CG" iterations="0"/>
+      <worldbody>
+        <body>
+          <joint type="slide" axis="1 0 0" frictionloss="1e-4"/>
+          <geom type="sphere" size="0.05" mass="1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mujoco.MjData(mjm))
+    d.qacc_warmstart.fill_(7.0)
+    d.qacc_constraint.fill_(0.25)
     mjw.forward(m, d)
-
-    qacc_np = d.qacc.numpy()
-    qacc_smooth_np = d.qacc_smooth.numpy()
-    qfrc_con_np = d.qfrc_constraint.numpy()
-    for w, mjd_w in enumerate(mjds):
-      _assert_eq(qacc_np[w], qacc_smooth_np[w], f"qacc_rejected_warmstart_w{w}", tol=1e-5)
-      _assert_eq(qacc_np[w], mjd_w.qacc, f"qacc_cpu_rejected_w{w}", tol=1e-4)
-      _assert_eq(qfrc_con_np[w], mjd_w.qfrc_constraint, f"qfrc_constraint_rejected_w{w}", tol=1e-3)
-    if nworld == 2:
-      self.assertFalse(np.allclose(qacc_np[0], qacc_np[1]))
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d)
+    for niter, held in ((0, True), (3, False), (0, True), (3, False)):
+      d.solver_niter.fill_(niter)
+      wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(d.qacc.numpy()[0, 0], 7.0 if held else 0.25, rtol=1e-5)
 
   @parameterized.product(
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
@@ -3388,7 +3430,7 @@ class SolverTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
     # exact warmstart still certifies in 0 iterations
-    d.qacc_warmstart.assign(wp.array([ref.qacc for ref in mjd_refs], dtype=float))
+    d.qacc_constraint.assign(np.array([ref.qacc for ref in mjd_refs], dtype=np.float32) - d.qacc_smooth.numpy())
     d.qacc.fill_(wp.inf)
     d.solver_niter.fill_(-1)
     mjw.forward(m, d)

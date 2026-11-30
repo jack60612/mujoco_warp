@@ -1328,6 +1328,16 @@ def _next_plastic_flex_interp(
       plastic_out[worldid, padr + 5] = sp5
 
 
+@wp.kernel
+def _discrete_qacc_constraint(
+  qacc_in: wp.array2d[float],
+  qacc_smooth_in: wp.array2d[float],
+  qacc_constraint_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  qacc_constraint_out[worldid, dofid] = qacc_in[worldid, dofid] - qacc_smooth_in[worldid, dofid]
+
+
 def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None, act_dot: Optional[wp.array] = None):
   """Advance state and time given activation derivatives and acceleration."""
   # TODO(team): can we assume static timesteps?
@@ -1601,6 +1611,12 @@ def _advance(m: Model, d: Data, qacc: wp.array, qvel: Optional[wp.array] = None,
       _on_slept()
 
   wp.copy(d.qacc_warmstart, d.qacc)
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    if smooth.skip_qacc_smooth(m, d):
+      # No valid smooth acceleration exists for this step; a later solve must cold-start.
+      d.qacc_constraint.zero_()
+    else:
+      wp.launch(_discrete_qacc_constraint, dim=(d.nworld, m.nv), inputs=[d.qacc, d.qacc_smooth], outputs=[d.qacc_constraint])
 
 
 @cache_kernel

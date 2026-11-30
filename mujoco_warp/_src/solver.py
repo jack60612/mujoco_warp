@@ -2010,17 +2010,21 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext):
 
 
 @cache_kernel
-def _solve_init_dof(warmstart: bool, sparse: bool, run_qacc_smooth: bool):
+def _solve_init_dof(warmstart: bool, sparse: bool, run_qacc_smooth: bool, discrete: bool):
   WARMSTART = warmstart
   SPARSE = sparse
   RUN_QACC_SMOOTH = run_qacc_smooth
+  DISCRETE = discrete
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Data in:
     nefc_in: wp.array[int],
+    nf_in: wp.array[int],
+    solver_niter_in: wp.array[int],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
+    qacc_constraint_in: wp.array2d[float],
     # Data out:
     qacc_out: wp.array2d[float],
     qfrc_constraint_out: wp.array2d[float],
@@ -2032,7 +2036,16 @@ def _solve_init_dof(warmstart: bool, sparse: bool, run_qacc_smooth: bool):
       qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
     elif wp.static(WARMSTART):
       if nefc_in[worldid] > 0:
-        qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
+        if wp.static(DISCRETE):
+          # An idle friction-only solve returned its start without resolving the
+          # rows. Hold that fixed point rather than following smooth-force noise.
+          nf = nf_in[worldid]
+          if nf > 0 and nf == nefc_in[worldid] and solver_niter_in[worldid] == 0:
+            qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
+          else:
+            qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid] + qacc_constraint_in[worldid, dofid]
+        else:
+          qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
       else:
         qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
     else:
@@ -5538,219 +5551,6 @@ def _solver_iteration(
     )
 
 
-@wp.func
-def _elliptic_row_cost(
-  # Data in:
-  contact_efc_address_in: wp.array2d[int],
-  efc_D_in: wp.array2d[float],
-  # In:
-  friction: types.vec5,
-  mu: float,
-  dim: int,
-  Dm: float,
-  conid: int,
-  worldid: int,
-  jar: float,
-  jar_in: wp.array2d[float],
-) -> float:
-  N = jar * mu
-  T2 = float(0.0)
-  for j in range(1, dim):
-    uj = jar_in[worldid, contact_efc_address_in[conid, j]] * friction[j - 1]
-    T2 += uj * uj
-  T = wp.sqrt(T2)
-  if N >= mu * T or (T <= 0.0 and N >= 0.0):
-    return 0.0
-  if mu * N + T <= 0.0 or (T <= 0.0 and N < 0.0):
-    cost = float(0.0)
-    for j in range(dim):
-      rowj = contact_efc_address_in[conid, j]
-      jarj = jar_in[worldid, rowj]
-      cost += 0.5 * efc_D_in[worldid, rowj] * jarj * jarj
-    return cost
-  NmT = N - mu * T
-  return 0.5 * Dm * NmT * NmT
-
-
-@wp.func
-def _constraint_row_cost_diff(
-  # Data in:
-  contact_friction_in: wp.array[types.vec5],
-  contact_dim_in: wp.array[int],
-  contact_efc_address_in: wp.array2d[int],
-  efc_type_in: wp.array2d[int],
-  efc_id_in: wp.array2d[int],
-  efc_D_in: wp.array2d[float],
-  efc_frictionloss_in: wp.array2d[float],
-  # In:
-  impratio_invsqrt: float,
-  nrow_equality: int,
-  nrow_friction: int,
-  efcid: int,
-  worldid: int,
-  jar_warmstart_in: wp.array2d[float],
-  jar_smooth_in: wp.array2d[float],
-) -> float:
-  """Cost difference (warmstart - smooth) of row efcid (MuJoCo C mj_constraintUpdate_impl).
-
-  An elliptic contact's cost is counted on its first row.
-  """
-  D = efc_D_in[worldid, efcid]
-  jar_w = jar_warmstart_in[worldid, efcid]
-  jar_s = jar_smooth_in[worldid, efcid]
-  if efcid < nrow_equality:
-    return 0.5 * D * (jar_w * jar_w - jar_s * jar_s)
-  if efcid < nrow_equality + nrow_friction:
-    f = efc_frictionloss_in[worldid, efcid]
-    rf = math.safe_div(f, D)
-    return _eval_frictionloss_cost_diff(jar_s, jar_w - jar_s, f, rf, D)
-  if efc_type_in[worldid, efcid] != types.ConstraintType.CONTACT_ELLIPTIC:
-    cost_w = 0.5 * D * jar_w * jar_w if jar_w < 0.0 else 0.0
-    cost_s = 0.5 * D * jar_s * jar_s if jar_s < 0.0 else 0.0
-    return cost_w - cost_s
-  conid = efc_id_in[worldid, efcid]
-  if efcid != contact_efc_address_in[conid, 0]:
-    return 0.0
-  friction = contact_friction_in[conid]
-  efcid1 = contact_efc_address_in[conid, 1]
-  if efcid1 >= 0:
-    mu_scale = _elliptic_mu_scale(D, efc_D_in[worldid, efcid1])
-  else:
-    mu_scale = impratio_invsqrt
-  mu = friction[0] * mu_scale
-  dim = contact_dim_in[conid]
-  Dm = math.safe_div(D, mu * mu * (1.0 + mu * mu))
-  return _elliptic_row_cost(
-    contact_efc_address_in, efc_D_in, friction, mu, dim, Dm, conid, worldid, jar_w, jar_warmstart_in
-  ) - _elliptic_row_cost(contact_efc_address_in, efc_D_in, friction, mu, dim, Dm, conid, worldid, jar_s, jar_smooth_in)
-
-
-@wp.kernel(module="unique", enable_backward=False)
-def _warmstart_cost(
-  # Model:
-  nv: int,
-  opt_impratio_invsqrt: wp.array[float],
-  # Data in:
-  ne_in: wp.array[int],
-  nf_in: wp.array[int],
-  nefc_in: wp.array[int],
-  contact_friction_in: wp.array[types.vec5],
-  contact_dim_in: wp.array[int],
-  contact_efc_address_in: wp.array2d[int],
-  efc_type_in: wp.array2d[int],
-  efc_id_in: wp.array2d[int],
-  efc_D_in: wp.array2d[float],
-  efc_frictionloss_in: wp.array2d[float],
-  # In:
-  jar_warmstart_in: wp.array2d[float],
-  jar_smooth_in: wp.array2d[float],
-  da_in: wp.array2d[float],
-  Mda_in: wp.array2d[float],
-  # Out:
-  use_smooth_out: wp.array[bool],
-):
-  """Selects qacc_smooth when it costs less than the warmstart, one block per world."""
-  worldid, tid = wp.tid()
-  nthread = wp.block_dim()
-  if tid == 0:
-    use_smooth_out[worldid] = False
-  nefc = wp.min(nefc_in[worldid], efc_type_in.shape[1])
-  if nefc == 0:
-    return
-  impratio_invsqrt = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
-  ne = ne_in[worldid]
-  nf = nf_in[worldid]
-  # cost difference warmstart - smooth, rows and dofs split over the block
-  diff = float(0.0)
-  for efcid in range(tid, nefc, nthread):
-    diff += _constraint_row_cost_diff(
-      contact_friction_in,
-      contact_dim_in,
-      contact_efc_address_in,
-      efc_type_in,
-      efc_id_in,
-      efc_D_in,
-      efc_frictionloss_in,
-      impratio_invsqrt,
-      ne,
-      nf,
-      efcid,
-      worldid,
-      jar_warmstart_in,
-      jar_smooth_in,
-    )
-  for dofid in range(tid, nv, nthread):
-    diff += 0.5 * da_in[worldid, dofid] * Mda_in[worldid, dofid]
-  total = wp.tile_sum(wp.tile(diff))[0]
-  if tid == 0:
-    use_smooth_out[worldid] = total > 0.0
-
-
-@wp.kernel
-def _warmstart_diff(
-  # Data in:
-  qacc_in: wp.array2d[float],
-  qacc_smooth_in: wp.array2d[float],
-  # Out:
-  da_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  da_out[worldid, dofid] = qacc_in[worldid, dofid] - qacc_smooth_in[worldid, dofid]
-
-
-@wp.kernel
-def _warmstart_select(
-  # Data in:
-  qacc_smooth_in: wp.array2d[float],
-  # In:
-  use_smooth_in: wp.array[bool],
-  # Data out:
-  qacc_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  if use_smooth_in[worldid]:
-    qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
-
-
-def _warmstart_best(m: types.Model, d: types.Data, ctx: SolverContext):
-  """Starts from the better of qacc_warmstart and qacc_smooth (MuJoCo C warmstart).
-
-  Uses solver context buffers that are overwritten before their first use in the solve:
-  Jaref and jv for the two constraint residuals, search and mv for the metric Gauss term, and
-  search_unchanged for the per-world choice.
-  """
-  # jar at qacc_smooth (into ctx.jv) and at qacc_warmstart (into ctx.Jaref, d.qacc = warmstart)
-  _init_jaref(m, dataclasses.replace(d, qacc=d.qacc_smooth), dataclasses.replace(ctx, Jaref=ctx.jv))
-  _init_jaref(m, d, ctx)
-  wp.launch(_warmstart_diff, dim=(d.nworld, m.nv), inputs=[d.qacc, d.qacc_smooth], outputs=[ctx.search])
-  derivative.eff_mul_m(m, d, ctx.mv, ctx.search, efm_con=ctx.efm_con, flex_scratch=ctx.flex_scratch)
-  wp.launch_tiled(
-    _warmstart_cost,
-    dim=d.nworld,
-    block_dim=m.block_dim.warmstart_cost,
-    inputs=[
-      m.nv,
-      m.opt.impratio_invsqrt,
-      d.ne,
-      d.nf,
-      d.nefc,
-      d.contact.friction,
-      d.contact.dim,
-      d.contact.efc_address,
-      d.efc.type,
-      d.efc.id,
-      d.efc.D,
-      d.efc.frictionloss,
-      ctx.Jaref,
-      ctx.jv,
-      ctx.search,
-      ctx.mv,
-    ],
-    outputs=[ctx.search_unchanged],
-  )
-  wp.launch(_warmstart_select, dim=(d.nworld, m.nv), inputs=[d.qacc_smooth, ctx.search_unchanged], outputs=[d.qacc])
-
-
 def _init_jaref(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext):
   """Computes ctx.Jaref = d.efc.J @ d.qacc - d.efc.aref."""
   # ctx.done may be stale from a previous solve here, so no world is skipped
@@ -5889,9 +5689,11 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
   wp.launch(
-    _solve_init_dof(warmstart, m.is_sparse or _sparse_compact(ctx), run_qacc_smooth),
+    _solve_init_dof(
+      warmstart, m.is_sparse or _sparse_compact(ctx), run_qacc_smooth, m.opt.integrator == types.IntegratorType.DISCRETE
+    ),
     dim=(d.nworld, m.nv),
-    inputs=[d.nefc, d.qacc_warmstart, d.qacc_smooth],
+    inputs=[d.nefc, d.nf, d.solver_niter, d.qacc_warmstart, d.qacc_smooth, d.qacc_constraint],
     outputs=[d.qacc, d.qfrc_constraint],
   )
   if m.opt.integrator == types.IntegratorType.DISCRETE and (m.opt.enableflags & types.EnableBit.SLEEP):
@@ -5901,9 +5703,6 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
       inputs=[m.dof_treeid, d.tree_awake],
       outputs=[d.qacc],
     )
-  # TODO(team): extend _warmstart_best to non-discrete integrators and compact solve
-  if warmstart and run_qacc_smooth and m.opt.integrator == types.IntegratorType.DISCRETE and not compact:
-    _warmstart_best(m, d, ctx)
   if m.opt.skip_unconstrained_trees and m.opt.solver == types.SolverType.CG:
     if compact:
       raise ValueError("skip_unconstrained_trees does not support compact sleeping solves")

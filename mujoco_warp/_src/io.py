@@ -2946,6 +2946,7 @@ def make_data(
     "nvmax_pad": sizes["nvmax_pad"],
     "njmax_pad": sizes["njmax_pad"],
     "njmax_nnz": njmax_nnz,
+    "qacc_constraint": wp.zeros((nworld, mjm.nv), dtype=float),
     # world body
     "xquat": wp.array(np.tile(mjd.xquat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.quat),
     "xiquat": wp.array(np.tile(mjd.xiquat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.quat),
@@ -3277,6 +3278,7 @@ def put_data(
     # compact arrays (populated by _allocate_compact_arrays; skip eager allocation)
     **{name: None for name in _COMPACT_DATA_FIELDS},
     **_sleep_arrays(mjm, tree_asleep_init, nworld),
+    "qacc_constraint": wp.zeros((nworld, mjm.nv), dtype=float),
     # plastic
     "plastic": (
       wp.array(np.tile(mjd.plastic, (nworld, 1)), shape=(nworld, mjm.nplastic), dtype=float)
@@ -3716,6 +3718,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     flex_hessian_valid_out: wp.array2d[bool],
     nacon_out: wp.array[int],
     overflow_out: wp.array[int],
+    qacc_constraint_out: wp.array2d[float],
   ):
     worldid = wp.tid()
 
@@ -3743,6 +3746,8 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
         qacc_warmstart_out[worldid, i] = 0.0
         qfrc_applied_out[worldid, i] = 0.0
         qacc_out[worldid, i] = 0.0
+    for i in range(nv):
+      qacc_constraint_out[worldid, i] = 0.0
     for i in range(nu):
       ctrl_out[worldid, i] = 0.0
     for i in range(na):
@@ -4046,6 +4051,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       d.flex_hessian_valid,
       d.nacon,
       d.overflow,
+      d.qacc_constraint,
     ],
   )
 
