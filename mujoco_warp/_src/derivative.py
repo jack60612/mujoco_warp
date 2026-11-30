@@ -1733,6 +1733,11 @@ def _free_body_block(
   block_out[worldid, freeid] = A
 
 
+def actuator_moment_records(m: Model, d: Data) -> int:
+  """Per-thread reservation for a launch emitting at most one record per moment nonzero."""
+  return (d.actuator_moment.shape[1] + m.nactuator - 1) // m.nactuator if m.nactuator else 0
+
+
 @cache_kernel
 def _crosstree_actuator_mul(max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -1833,7 +1838,7 @@ def crosstree_damping_mul(m: Model, d: Data, actuator_vel: wp.array, vec: wp.arr
   deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   if m.nactuator and not (m.opt.disableflags & DisableBit.ACTUATION):
     wp.launch(
-      _crosstree_actuator_mul((m.nJmom + m.nactuator - 1) // m.nactuator if deterministic else 0, deterministic),
+      _crosstree_actuator_mul(actuator_moment_records(m, d) if deterministic else 0, deterministic),
       dim=(d.nworld, m.nactuator),
       inputs=[m.opt.timestep, m.dof_bodyid, m.body_is_free, m.M_elemid,
               d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment,
@@ -2633,11 +2638,11 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
 
 
 @cache_kernel
-def _eff_actuator_actuation(nv: int, deterministic: bool = False):
+def _eff_actuator_actuation(max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = nv
+    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
@@ -2968,11 +2973,11 @@ def _eff_add_tendon_qH_diag(max_ten_J_rownnz: int, deterministic: bool = False):
 
 
 @cache_kernel
-def _eff_add_actuator_qH_diag(nv: int, deterministic: bool = False):
+def _eff_add_actuator_qH_diag(max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = nv
+    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
@@ -3149,11 +3154,11 @@ def _eff_mul_add_tendon(check_skip: bool, max_ten_J_rownnz: int, deterministic: 
 
 
 @cache_kernel
-def _eff_mul_add_actuator(check_skip: bool, nv: int, deterministic: bool = False):
+def _eff_mul_add_actuator(check_skip: bool, max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = nv
+    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -5013,7 +5018,7 @@ def eff_actuation(m: Model, d: Data):
   d.efm_ca.zero_()
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
-    _eff_actuator_actuation(m.nv if det_atomics else 0, det_atomics),
+    _eff_actuator_actuation(actuator_moment_records(m, d) if det_atomics else 0, det_atomics),
     dim=(d.nworld, m.nactuator),
     inputs=[
       m.opt.timestep,
@@ -5086,7 +5091,7 @@ def eff_actuation(m: Model, d: Data):
     outputs=[d.qH],
   )
   wp.launch(
-    _eff_add_actuator_qH_diag(m.nv if det_atomics else 0, det_atomics),
+    _eff_add_actuator_qH_diag(actuator_moment_records(m, d) if det_atomics else 0, det_atomics),
     dim=(d.nworld, m.nactuator),
     inputs=[
       m.M_rownnz,
@@ -5268,7 +5273,7 @@ def eff_mul_m(
       outputs=[res],
     )
     wp.launch(
-      _eff_mul_add_actuator(check_skip, m.nv if det_atomics else 0, det_atomics),
+      _eff_mul_add_actuator(check_skip, actuator_moment_records(m, d) if det_atomics else 0, det_atomics),
       dim=(d.nworld, m.nactuator),
       inputs=[
         d.moment_rownnz,

@@ -39,6 +39,14 @@ def _assert_eq(a, b, name):
 
 
 class DerivativeTest(parameterized.TestCase):
+  def test_actuator_moment_scatter_pool(self):
+    _, _, m, d = test_data.fixture("humanoid/humanoid.xml", nworld=2)
+    mjw.forward(m, d)
+    records = derivative.actuator_moment_records(m, d)
+    self.assertGreaterEqual(m.nactuator * records, d.actuator_moment.shape[1])
+    self.assertGreaterEqual(m.nactuator * records, int(d.moment_rownnz.numpy().sum(axis=1).max()))
+    self.assertLess(records, m.nv)
+
   @parameterized.product(nworld=(1, 2), control=(-2.0, 0.2, 2.0), disable_clamp=(False, True))
   def test_smooth_vel_mapped_clamped_control(self, nworld, control, disable_clamp):
     """Affine velocity gains use their mapped control and its limits, matching C."""
