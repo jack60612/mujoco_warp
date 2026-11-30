@@ -545,6 +545,151 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
   }
 
 
+_EFQ_EQUALITY_ROWS = {int(types.EqType.CONNECT): 3, int(types.EqType.WELD): 6, int(types.EqType.JOINT): 1}
+_EFQ_BIAS = {int(x) for x in (mujoco.mjtBias.mjBIAS_AFFINE, mujoco.mjtBias.mjBIAS_SO3, mujoco.mjtBias.mjBIAS_DCMOTOR, mujoco.mjtBias.mjBIAS_MUSCLE)}
+_EFQ_GAIN = {int(x) for x in (mujoco.mjtGain.mjGAIN_AFFINE, mujoco.mjtGain.mjGAIN_SO3, mujoco.mjtGain.mjGAIN_DCMOTOR, mujoco.mjtGain.mjGAIN_MUSCLE)}
+
+
+def _efq_chain(mjm: mujoco.MjModel, body: int) -> list[int]:
+  while body > 0 and not mjm.body_dofnum[body]:
+    body = int(mjm.body_parentid[body])
+  if not mjm.body_dofnum[body]:
+    return []
+  dof = int(mjm.body_dofadr[body] + mjm.body_dofnum[body] - 1)
+  result = []
+  while dof >= 0:
+    result.append(dof)
+    dof = int(mjm.dof_parentid[dof])
+  return result
+
+
+def _efq_layout(mjm: mujoco.MjModel) -> dict:
+  """Symbolic reverse-LDL layout for the metric and covered constraint rows."""
+  groups = []
+  for eq in range(mjm.neq):
+    rows = _EFQ_EQUALITY_ROWS.get(int(mjm.eq_type[eq]), 0)
+    if not rows:
+      continue
+    if mjm.eq_type[eq] == types.EqType.JOINT:
+      dofs = [int(mjm.jnt_dofadr[mjm.eq_obj1id[eq]])]
+      if mjm.eq_obj2id[eq] >= 0:
+        dofs.append(int(mjm.jnt_dofadr[mjm.eq_obj2id[eq]]))
+    else:
+      bodies = [int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])]
+      if mjm.eq_objtype[eq] == types.ObjType.SITE:
+        bodies = [int(mjm.site_bodyid[site]) for site in bodies]
+      dofs = [dof for body in bodies for dof in _efq_chain(mjm, int(mjm.body_weldid[body]))]
+    if dofs:
+      groups.append((eq, rows, np.unique(dofs)))
+
+  active = bool(groups) and is_sparse(mjm) and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and mjm.opt.solver == mujoco.mjtSolver.mjSOL_CG and not mjm.nflex
+  tendon_sources = []
+  actuator_sources = []
+  if active:
+    for t in range(mjm.ntendon):
+      adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
+      dofs = np.asarray(mjm.ten_J_colind[adr : adr + nnz], dtype=int)
+      if mjm.tendon_frictionloss[t] > 0 and len(dofs):
+        groups.append((mjm.neq + t, 1, np.unique(dofs)))
+      metric = mjm.tendon_stiffness[t] != 0 or np.any(mjm.tendon_stiffnesspoly[t] != 0)
+      metric |= mjm.tendon_damping[t] != 0 or np.any(mjm.tendon_dampingpoly[t] != 0)
+      metric |= any(mjm.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_TENDON and mjm.actuator_trnid[a, 0] == t and (mjm.actuator_damping[a] != 0 or np.any(mjm.actuator_dampingpoly[a] != 0)) for a in range(mjm.nu))
+      if metric:
+        tendon_sources.append((t, dofs, adr + np.arange(nnz)))
+    for dof in np.flatnonzero(mjm.dof_frictionloss > 0):
+      groups.append((mjm.neq + mjm.ntendon + int(dof), 1, np.array([dof], dtype=int)))
+    for a in range(mjm.nu):
+      if int(mjm.actuator_biastype[a]) not in _EFQ_BIAS and int(mjm.actuator_gaintype[a]) not in _EFQ_GAIN:
+        continue
+      trn = int(mjm.actuator_trntype[a])
+      id0, id1 = mjm.actuator_trnid[a]
+      if trn in (int(mujoco.mjtTrn.mjTRN_JOINT), int(mujoco.mjtTrn.mjTRN_JOINTINPARENT)):
+        n = {int(mujoco.mjtJoint.mjJNT_FREE): 6, int(mujoco.mjtJoint.mjJNT_BALL): 3}.get(int(mjm.jnt_type[id0]), 1)
+        dofs = np.arange(mjm.jnt_dofadr[id0], mjm.jnt_dofadr[id0] + n)
+      elif trn == int(mujoco.mjtTrn.mjTRN_TENDON):
+        adr, nnz = int(mjm.ten_J_rowadr[id0]), int(mjm.ten_J_rownnz[id0])
+        dofs = np.unique(mjm.ten_J_colind[adr : adr + nnz])
+      elif trn in (int(mujoco.mjtTrn.mjTRN_SITE), int(mujoco.mjtTrn.mjTRN_SLIDERCRANK)):
+        dofs = np.unique(_efq_chain(mjm, int(mjm.site_bodyid[id0])) + (_efq_chain(mjm, int(mjm.site_bodyid[id1])) if id1 >= 0 else []))
+      else:
+        active = False
+        break
+      actuator_sources.append((a, dofs, dofs))
+
+  nv = mjm.nv
+  rownnz = np.zeros(nv, dtype=int)
+  rowadr = np.zeros(nv, dtype=int)
+  colind = np.zeros(0, dtype=int)
+  madr = np.zeros(0, dtype=int)
+  updates = np.zeros((1, 3), dtype=int)
+  elements = np.zeros((1, 4), dtype=int)
+  level_offsets, factor_offsets = [0], [0]
+  keys = np.zeros(0, dtype=np.int64)
+  if active:
+    lower = [set(int(j) for j in mjm.M_colind[mjm.M_rowadr[i] : mjm.M_rowadr[i] + mjm.M_rownnz[i] - 1]) for i in range(nv)]
+    for dofs in [g[2] for g in groups] + [np.unique(s[1]) for s in tendon_sources + actuator_sources]:
+      for n in range(1, len(dofs)):
+        lower[dofs[n]].update(int(j) for j in dofs[:n])
+    parent = np.full(nv, -1, dtype=int)
+    for i in reversed(range(nv)):
+      if lower[i]:
+        parent[i] = max(lower[i])
+        lower[parent[i]].update(lower[i] - {parent[i]})
+    depth = np.zeros(nv, dtype=int)
+    for i in range(nv):
+      if parent[i] >= 0:
+        depth[i] = depth[parent[i]] + 1
+    rownnz = np.array([len(row) + 1 for row in lower], dtype=int)
+    rowadr = np.cumsum(rownnz) - rownnz
+    colind = np.concatenate([np.array(sorted(row) + [i], dtype=int) for i, row in enumerate(lower)])
+    rowid = np.repeat(np.arange(nv, dtype=np.int64), rownnz)
+    keys = rowid * nv + colind
+    mrow = np.repeat(np.arange(nv, dtype=np.int64), mjm.M_rownnz)
+    mkey = mrow * nv + mjm.M_colind[: len(mrow)]
+    pos = np.searchsorted(keys, mkey)
+    madr = np.full(len(colind), -1, dtype=int)
+    madr[pos] = np.arange(len(mkey))
+    off = colind != rowid
+    ui, uk, uadr = colind[off], rowid[off], np.flatnonzero(off)
+    udepth = depth[ui]
+    order = np.lexsort((uk, udepth))
+    ui, uk, uadr, udepth = ui[order], uk[order], uadr[order], udepth[order]
+    levels = np.bincount(udepth) if len(ui) else np.zeros(0, dtype=int)
+    if len(ui):
+      updates = np.stack((ui, uk, uadr), axis=1)
+      n = uadr - rowadr[uk] + 1
+      j = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+      src = np.repeat(rowadr[uk], n) + j
+      dst = np.searchsorted(keys, np.repeat(ui, n).astype(np.int64) * nv + colind[src])
+      elements = np.stack((dst, src, np.repeat(uadr, n), np.repeat(rowadr[uk] + rownnz[uk] - 1, n)), axis=1)
+      counts = np.bincount(udepth, weights=n).astype(int)
+      factor_offsets = [0, *np.cumsum(counts[levels > 0])]
+    level_offsets = [0, *np.cumsum(levels[levels > 0])]
+
+  def pairs(sources, diagonal):
+    elems, triples = [], []
+    for source, dofs, labels in sources if active else []:
+      a, b = np.nonzero(dofs[None, :] <= dofs[:, None] if diagonal else dofs[None, :] < dofs[:, None])
+      elems.extend(np.searchsorted(keys, dofs[a].astype(np.int64) * nv + dofs[b]))
+      triples.extend(zip(np.full(len(a), source), labels[a], labels[b]))
+    elems = np.asarray(elems, dtype=int)
+    adr = np.concatenate(([0], np.cumsum(np.bincount(elems, minlength=len(colind)))))
+    pair = np.asarray(triples, dtype=int).reshape(-1, 3)
+    return adr, pair[np.argsort(elems, kind="stable")] if len(elems) else np.zeros((1, 3), dtype=int)
+
+  eq_adr, eq_pair = pairs([(g, dofs, dofs) for g, _, dofs in groups], True)
+  ten_adr, ten_pair = pairs(tendon_sources, False)
+  act_adr, act_pair = pairs(actuator_sources, False)
+  nrow = np.zeros(mjm.neq + mjm.ntendon + nv, dtype=int)
+  if active:
+    for group, rows, _ in groups:
+      nrow[group] = rows
+  return dict(active=active, rownnz=rownnz, rowadr=rowadr, colind=colind, madr=madr,
+              eq_adr=eq_adr, eq_pair=eq_pair, eq_nrow=nrow, ten_adr=ten_adr, ten_pair=ten_pair,
+              act_adr=act_adr, act_pair=act_pair, all_updates=updates, level_offsets=level_offsets,
+              factor_elem=elements, factor_elem_offsets=factor_offsets)
+
+
 def is_sparse(mjm: mujoco.MjModel) -> bool:
   if mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_AUTO:
     if mjm.nv > 32:
@@ -1412,6 +1557,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_block_total = _lay["total"]  # packed dense region length / offset of the LDL region
   m.qLD_block_adr = _lay["dof_adr"]
 
+  efq = _efq_layout(mjm)
+  for name, value in efq.items():
+    setattr(m, "efq_qH_" + name, value)
+  m.efq_qH_level_offsets_host = tuple(int(x) for x in efq["level_offsets"])
+  m.efq_qH_factor_elem_offsets_host = tuple(int(x) for x in efq["factor_elem_offsets"])
+
   # inv(M) is block diagonal per tree: one dense block per tree
   tree_area = mjm.tree_dofnum * mjm.tree_dofnum
   m.Minv_block_total = int(tree_area.sum())
@@ -1921,6 +2072,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nqLD_fused_pairs": len(m.qLD_fused_pairs),
       "nqLD_all_updates": len(m.qLD_all_updates),
       "nqLD_level_offsets": len(m.qLD_level_offsets),
+      "nefq_qH": len(m.efq_qH_madr),
+      "nefq_qH_plus_1": len(m.efq_qH_eq_adr),
+      "nefq_group": len(m.efq_qH_eq_nrow),
+      "nefq_qH_eq_pair": len(m.efq_qH_eq_pair),
+      "nefq_qH_ten_pair": len(m.efq_qH_ten_pair),
+      "nefq_qH_act_pair": len(m.efq_qH_act_pair),
+      "nefq_qH_all_updates": len(m.efq_qH_all_updates),
+      "nefq_qH_level_offsets": len(m.efq_qH_level_offsets),
+      "nefq_qH_factor_elem": len(m.efq_qH_factor_elem),
       "nv_tile": m.M_tile_colmask.shape[0],
       "nv_tile_word": m.M_tile_colmask.shape[1],
       "nqD_fullm": len(m.qD_fullm_i),

@@ -98,6 +98,11 @@ def create_solver_context(
   alloc_sparse_tiles = alloc_h and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
   alloc_mgrad = m.opt.solver == types.SolverType.CG
   alloc_incremental = _use_incremental(m)
+  alloc_efq = (
+    m.efq_qH_active and alloc_mgrad and m.opt.integrator == types.IntegratorType.DISCRETE
+    and m.is_sparse and not m.nflex and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and not (0 < d.nvmax < nv)
+  )
   alloc_cone_rows = alloc_h and m.opt.cone == types.ConeType.ELLIPTIC and not m.is_sparse and dense_hessian
   alloc_solve_ld_scratch = (
     alloc_mgrad and d.qLD.shape[1] > m.qLD_block_total and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
@@ -162,6 +167,10 @@ def create_solver_context(
     quad_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     solve_ld_scratch=wp.empty((nworld, nv_pad), dtype=float) if alloc_solve_ld_scratch else None,
+    efq_H=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=float) if alloc_efq else None,
+    efq_HLD=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=float) if alloc_efq else None,
+    efq_diag_inv=wp.empty((nworld, nv), dtype=float) if alloc_efq else None,
+    efq_row0=wp.empty((nworld, m.efq_qH_eq_nrow.shape[0]), dtype=int) if alloc_efq else None,
     tw_diag=wp.empty((nworld, nv), dtype=float) if alloc_tw_diag else None,
     h_tile_nz=h_tile_nz,
     h_row_mask=h_row_mask,
@@ -4877,7 +4886,9 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   if m.opt.solver == types.SolverType.CG:
     if is_discrete:
-      if m.nefmK > 0 or m.nflexrodhinge > 0 or m.efm0_active or (m.opt.enableflags & types.EnableBit.SLEEP):
+      if ctx.efq_HLD is not None:
+        derivative.eff_solve_equality_prec(m, d, ctx.Mgrad, ctx.grad, ctx.efq_HLD, ctx.efq_diag_inv, ctx.done)
+      elif m.nefmK > 0 or m.nflexrodhinge > 0 or m.efm0_active or (m.opt.enableflags & types.EnableBit.SLEEP):
         derivative.eff_prec(
           m,
           d,
@@ -5796,6 +5807,9 @@ def init_context(
   _mul_m_compact_aware(m, d, ctx, d.efc.Ma, d.qacc, ctx.done)
 
   _update_constraint(m, d, ctx)
+  if isinstance(ctx, SolverContext) and ctx.efq_HLD is not None:
+    derivative.eff_equality_prec(m, d, ctx.efq_H, ctx.efq_HLD, ctx.efq_diag_inv, ctx.efq_row0)
+
 
   if grad:
     _update_gradient(m, d, ctx, compact=compact)

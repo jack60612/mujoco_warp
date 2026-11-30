@@ -34,6 +34,8 @@ from mujoco_warp._src.support import next_act
 from mujoco_warp._src.types import FLEX_INTERP_MAX_NODES
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ROD_HINGE_SIZE
+from mujoco_warp._src.types import ConstraintState
+from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import CtrlInput
 from mujoco_warp._src.types import Data
@@ -3216,6 +3218,128 @@ def _find_csr_col(rowadr: int, rownnz: int, target_col: int, colind: wp.array[in
       hi = mid - 1
   return -1
 
+
+@wp.kernel
+def _eff_equality_rows(
+  neq: int, ntendon: int, nefc: wp.array[int], typ: wp.array2d[int], ids: wp.array2d[int], row0: wp.array2d[int]
+):
+  worldid, row = wp.tid()
+  if row >= nefc[worldid]:
+    return
+  t = typ[worldid, row]
+  obj = ids[worldid, row]
+  group = int(-1)
+  if t == ConstraintType.EQUALITY:
+    group = obj
+  elif t == ConstraintType.FRICTION_TENDON:
+    group = neq + obj
+  elif t == ConstraintType.FRICTION_DOF:
+    group = neq + ntendon + obj
+  if group >= 0:
+    if row == 0:
+      row0[worldid, group] = row
+    elif typ[worldid, row - 1] != t or ids[worldid, row - 1] != obj:
+      row0[worldid, group] = row
+
+
+@wp.kernel
+def _eff_equality_assemble(
+  rownnz: wp.array[int], rowadr: wp.array[int], colind: wp.array[int], madr: wp.array[int],
+  eq_adr: wp.array[int], eq_pair: wp.array[wp.vec3i], eq_nrow: wp.array[int],
+  ten_adr: wp.array[int], ten_pair: wp.array[wp.vec3i], ten_j: wp.array2d[float], ts: wp.array2d[float],
+  act_adr: wp.array[int], act_pair: wp.array[wp.vec3i], moment_nnz: wp.array2d[int],
+  moment_adr: wp.array2d[int], moment_col: wp.array2d[int],
+  moment: wp.array2d[float], act_s: wp.array2d[float],
+  j_nnz: wp.array2d[int], j_adr: wp.array2d[int], j_col: wp.array3d[int], jac: wp.array3d[float],
+  weight: wp.array2d[float], state: wp.array2d[int], metric: wp.array2d[float],
+  row0: wp.array2d[int], out: wp.array2d[float]
+):
+  worldid, i = wp.tid()
+  for adr in range(rowadr[i], rowadr[i] + rownnz[i]):
+    j = colind[adr]
+    value = float(0.0)
+    if madr[adr] >= 0:
+      value = metric[worldid, madr[adr]]
+    # qH already contains the rank-one diagonals.
+    for p in range(ten_adr[adr], ten_adr[adr + 1]):
+      pair = ten_pair[p]
+      value += ts[worldid, pair[0]] * ten_j[worldid, pair[1]] * ten_j[worldid, pair[2]]
+    for p in range(act_adr[adr], act_adr[adr + 1]):
+      pair = act_pair[p]
+      vi = float(0.0)
+      vj = float(0.0)
+      a = pair[0]
+      for k in range(moment_adr[worldid, a], moment_adr[worldid, a] + moment_nnz[worldid, a]):
+        if moment_col[worldid, k] == pair[1]:
+          vi = moment[worldid, k]
+        if moment_col[worldid, k] == pair[2]:
+          vj = moment[worldid, k]
+      value += act_s[worldid, a] * vi * vj
+    for p in range(eq_adr[adr], eq_adr[adr + 1]):
+      pair = eq_pair[p]
+      first = row0[worldid, pair[0]]
+      if first < 0:
+        continue
+      si = int(-1)
+      sj = int(-1)
+      for t in range(eq_nrow[pair[0]]):
+        r = first + t
+        if r >= j_nnz.shape[1]:
+          break
+        if state[worldid, r] != ConstraintState.QUADRATIC.value:
+          continue
+        base = j_adr[worldid, r]
+        count = j_nnz[worldid, r]
+        direct = int(0)
+        if si >= 0 and sj >= 0:
+          if si < count and sj < count:
+            if j_col[worldid, 0, base + si] == pair[1]:
+              if j_col[worldid, 0, base + sj] == pair[2]:
+                direct = 1
+        if direct == 0:
+          si = int(-1)
+          sj = int(-1)
+          for k in range(count):
+            if j_col[worldid, 0, base + k] == pair[1]:
+              si = k
+            if j_col[worldid, 0, base + k] == pair[2]:
+              sj = k
+        if si >= 0 and sj >= 0:
+          value += weight[worldid, r] * jac[worldid, 0, base + si] * jac[worldid, 0, base + sj]
+    out[worldid, adr] = value
+
+
+@event_scope
+def eff_equality_prec(m: Model, d: Data, H: wp.array, HLD: wp.array, diag_inv: wp.array, row0: wp.array):
+  """Assemble and factor the discrete metric plus quadratic equality and friction rows."""
+  row0.fill_(-1)
+  wp.launch(_eff_equality_rows, dim=(d.nworld, d.njmax),
+            inputs=[m.neq, m.ntendon, d.nefc, d.efc.type, d.efc.id, row0])
+  wp.launch(
+    _eff_equality_assemble, dim=(d.nworld, m.nv),
+    inputs=[m.efq_qH_rownnz, m.efq_qH_rowadr, m.efq_qH_colind, m.efq_qH_madr,
+            m.efq_qH_eq_adr, m.efq_qH_eq_pair, m.efq_qH_eq_nrow,
+            m.efq_qH_ten_adr, m.efq_qH_ten_pair, d.ten_J, d.efm_ts,
+            m.efq_qH_act_adr, m.efq_qH_act_pair, d.moment_rownnz, d.moment_rowadr,
+            d.moment_colind, d.actuator_moment, d.efm_as,
+            d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
+            d.efc.D, d.efc.state, d.qH, row0, H],
+  )
+  smooth._factor_equality_sparse(m, d, H, HLD, diag_inv)
+
+
+def eff_solve_equality_prec(m: Model, d: Data, res: wp.array, vec: wp.array, HLD: wp.array,
+                            diag_inv: wp.array, done: wp.array):
+  """Apply the equality/friction factor to unfinished worlds."""
+  if m.opt.deterministic & DeterminismType.ATOMICS:
+    wp.launch(smooth._efq_solve, dim=d.nworld,
+              inputs=[m.efq_qH_rownnz, m.efq_qH_rowadr, m.efq_qH_colind, HLD, diag_inv, vec, done, res])
+  else:
+    block = m.block_dim.solve_LD_sparse_fused if res.device.is_cuda else 1
+    wp.launch(smooth._efq_solve_fused(m.nv, len(m.efq_qH_level_offsets_host) - 1),
+              dim=(d.nworld, block),
+              inputs=[m.efq_qH_all_updates, m.efq_qH_level_offsets, HLD, diag_inv, vec, done, res],
+              block_dim=block)
 
 @cache_kernel
 def _eff_flex_stretch_stiff_vert(deterministic: bool = False):

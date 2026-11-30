@@ -1702,6 +1702,24 @@ class Model:
     efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
+    efq_qH_active: whether the discrete CG equality/friction preconditioner has a static layout
+    efq_qH_rownnz: factor CSR row lengths, including diagonal (nv,)
+    efq_qH_rowadr: factor CSR row addresses (nv,)
+    efq_qH_colind: factor CSR column indices (nefq_qH,)
+    efq_qH_madr: native qH address for each factor entry, or -1 for fill (nefq_qH,)
+    efq_qH_eq_adr: offsets into constraint row-group pairs (nefq_qH + 1,)
+    efq_qH_eq_pair: (group, dof i, dof j) triples, including diagonal
+    efq_qH_eq_nrow: row counts by equality, then tendon and dof friction group
+    efq_qH_ten_adr: offsets into tendon metric pairs (nefq_qH + 1,)
+    efq_qH_ten_pair: (tendon, ten_J address i, ten_J address j) off-diagonal triples
+    efq_qH_act_adr: offsets into actuator metric pairs (nefq_qH + 1,)
+    efq_qH_act_pair: (actuator, dof i, dof j) off-diagonal triples
+    efq_qH_all_updates: reverse-LDL (column, row, address) updates grouped by depth
+    efq_qH_level_offsets: offsets of update levels
+    efq_qH_factor_elem: (destination, source, pivot entry, pivot diagonal) factor updates
+    efq_qH_factor_elem_offsets: offsets of factor update levels
+    efq_qH_level_offsets_host: host copy of level offsets
+    efq_qH_factor_elem_offsets_host: host copy of factor update offsets
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
@@ -2397,6 +2415,24 @@ class Model:
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
   qLD_level_offsets: array("nqLD_level_offsets", int)
+  efq_qH_active: bool
+  efq_qH_rownnz: array("nv", int)
+  efq_qH_rowadr: array("nv", int)
+  efq_qH_colind: array("nefq_qH", int)
+  efq_qH_madr: array("nefq_qH", int)
+  efq_qH_eq_adr: array("nefq_qH_plus_1", int)
+  efq_qH_eq_pair: array("nefq_qH_eq_pair", wp.vec3i)
+  efq_qH_eq_nrow: array("nefq_group", int)
+  efq_qH_ten_adr: array("nefq_qH_plus_1", int)
+  efq_qH_ten_pair: array("nefq_qH_ten_pair", wp.vec3i)
+  efq_qH_act_adr: array("nefq_qH_plus_1", int)
+  efq_qH_act_pair: array("nefq_qH_act_pair", wp.vec3i)
+  efq_qH_all_updates: array("nefq_qH_all_updates", wp.vec3i)
+  efq_qH_level_offsets: array("nefq_qH_level_offsets", int)
+  efq_qH_factor_elem: array("nefq_qH_factor_elem", wp.vec4i)
+  efq_qH_factor_elem_offsets: array("nefq_qH_level_offsets", int)
+  efq_qH_level_offsets_host: tuple[int, ...]
+  efq_qH_factor_elem_offsets_host: tuple[int, ...]
   M_elemid: array("nv", "nv", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
@@ -2981,6 +3017,11 @@ class SolverContext:
   solve_ld_scratch: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
   tree_active: Optional[wp.array] = None
+  # Equality/friction-augmented discrete CG preconditioner workspace.
+  efq_H: Optional[wp.array] = None
+  efq_HLD: Optional[wp.array] = None
+  efq_diag_inv: Optional[wp.array] = None
+  efq_row0: Optional[wp.array] = None
   # dense elliptic Newton: virtual Hessian rows of cone-state rows (solver._cone_virtual_row)
   cone_coef: Optional[wp.array] = None
   cone_weight: Optional[wp.array] = None

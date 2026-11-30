@@ -1712,6 +1712,154 @@ def _factor_i_sparse(m: Model, d: Data, M: wp.array2d[float], L: wp.array2d[floa
   )
 
 
+
+@wp.kernel
+def _efq_factor_level_serial(
+  elems: wp.array[wp.vec4i], start: int, end: int, factor: wp.array2d[float]
+):
+  worldid = wp.tid()
+  for i in range(start, end):
+    e = elems[i]
+    factor[worldid, e[0]] -= factor[worldid, e[1]] * factor[worldid, e[2]] / factor[worldid, e[3]]
+
+
+@wp.kernel
+def _efq_factor_multipliers(
+  rownnz: wp.array[int], rowadr: wp.array[int], updates: wp.array[wp.vec3i], start: int, factor: wp.array2d[float]
+):
+  worldid, i = wp.tid()
+  u = updates[start + i]
+  factor[worldid, u[2]] /= factor[worldid, rowadr[u[1]] + rownnz[u[1]] - 1]
+
+
+@wp.kernel
+def _efq_factor_diagonal(
+  rownnz: wp.array[int], rowadr: wp.array[int], factor: wp.array2d[float], diag: wp.array2d[float]
+):
+  worldid, i = wp.tid()
+  diag[worldid, i] = 1.0 / factor[worldid, rowadr[i] + rownnz[i] - 1]
+
+
+@cache_kernel
+def _efq_factor_fused(nv: int, nlevels: int):
+  @wp.func_native(snippet="WP_TILE_SYNC();")
+  def sync():
+    pass
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    rownnz: wp.array[int], rowadr: wp.array[int], updates: wp.array[wp.vec3i],
+    offsets: wp.array[int], elems: wp.array[wp.vec4i], elem_offsets: wp.array[int],
+    matrix: wp.array2d[float], factor: wp.array2d[float], diag: wp.array2d[float]
+  ):
+    worldid, tid = wp.tid()
+    block = wp.block_dim()
+    for a in range(tid, matrix.shape[1], block):
+      factor[worldid, a] = matrix[worldid, a]
+    sync()
+    for level in range(wp.static(nlevels)):
+      idx = wp.static(nlevels) - 1 - level
+      for a in range(elem_offsets[idx] + tid, elem_offsets[idx + 1], block):
+        e = elems[a]
+        wp.atomic_sub(factor[worldid], e[0], factor[worldid, e[1]] * factor[worldid, e[2]] / factor[worldid, e[3]])
+      sync()
+      for a in range(offsets[idx] + tid, offsets[idx + 1], block):
+        u = updates[a]
+        factor[worldid, u[2]] /= factor[worldid, rowadr[u[1]] + rownnz[u[1]] - 1]
+      sync()
+    for i in range(tid, wp.static(nv), block):
+      diag[worldid, i] = 1.0 / factor[worldid, rowadr[i] + rownnz[i] - 1]
+
+  return kernel
+
+
+def _factor_equality_sparse(m: Model, d: Data, matrix: wp.array, factor: wp.array, diag: wp.array):
+  """Factor the symbolic equality layout, synchronizing between dependency levels."""
+  if not (m.opt.deterministic & DeterminismType.ATOMICS):
+    block = m.block_dim.solve_LD_sparse_fused if matrix.device.is_cuda else 1
+    wp.launch(
+      _efq_factor_fused(m.nv, len(m.efq_qH_level_offsets_host) - 1),
+      dim=(d.nworld, block),
+      inputs=[m.efq_qH_rownnz, m.efq_qH_rowadr, m.efq_qH_all_updates, m.efq_qH_level_offsets,
+              m.efq_qH_factor_elem, m.efq_qH_factor_elem_offsets, matrix, factor, diag],
+      block_dim=block,
+    )
+    return
+  wp.copy(factor, matrix)
+  levels = m.efq_qH_level_offsets_host
+  elems = m.efq_qH_factor_elem_offsets_host
+  for level in reversed(range(len(levels) - 1)):
+    if elems[level + 1] > elems[level]:
+      wp.launch(_efq_factor_level_serial, dim=d.nworld,
+                inputs=[m.efq_qH_factor_elem, elems[level], elems[level + 1], factor])
+    if levels[level + 1] > levels[level]:
+      wp.launch(_efq_factor_multipliers, dim=(d.nworld, levels[level + 1] - levels[level]),
+                inputs=[m.efq_qH_rownnz, m.efq_qH_rowadr, m.efq_qH_all_updates, levels[level], factor])
+  wp.launch(_efq_factor_diagonal, dim=(d.nworld, m.nv),
+            inputs=[m.efq_qH_rownnz, m.efq_qH_rowadr, factor, diag])
+
+
+@wp.kernel
+def _efq_solve(
+  rownnz: wp.array[int], rowadr: wp.array[int], colind: wp.array[int],
+  factor: wp.array2d[float], diag: wp.array2d[float], y: wp.array2d[float],
+  done: wp.array[bool], x: wp.array2d[float]
+):
+  worldid = wp.tid()
+  if done[worldid]:
+    return
+  n = rownnz.shape[0]
+  for i in range(n):
+    x[worldid, i] = y[worldid, i]
+  for k0 in range(n):
+    k = n - 1 - k0
+    for a in range(rowadr[k], rowadr[k] + rownnz[k] - 1):
+      i = colind[a]
+      x[worldid, i] -= factor[worldid, a] * x[worldid, k]
+  for i in range(n):
+    x[worldid, i] *= diag[worldid, i]
+  for k in range(n):
+    value = x[worldid, k]
+    for a in range(rowadr[k], rowadr[k] + rownnz[k] - 1):
+      value -= factor[worldid, a] * x[worldid, colind[a]]
+    x[worldid, k] = value
+
+
+@cache_kernel
+def _efq_solve_fused(nv: int, nlevels: int):
+  @wp.func_native(snippet="WP_TILE_SYNC();")
+  def sync():
+    pass
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    updates: wp.array[wp.vec3i], offsets: wp.array[int], factor: wp.array2d[float],
+    diag: wp.array2d[float], y: wp.array2d[float], done: wp.array[bool], x: wp.array2d[float]
+  ):
+    worldid, tid = wp.tid()
+    if done[worldid]:
+      return
+    block = wp.block_dim()
+    for i in range(tid, wp.static(nv), block):
+      x[worldid, i] = y[worldid, i]
+    sync()
+    for level in range(wp.static(nlevels)):
+      idx = wp.static(nlevels) - 1 - level
+      for a in range(offsets[idx] + tid, offsets[idx + 1], block):
+        u = updates[a]
+        wp.atomic_sub(x[worldid], u[0], factor[worldid, u[2]] * x[worldid, u[1]])
+      sync()
+    for i in range(tid, wp.static(nv), block):
+      x[worldid, i] *= diag[worldid, i]
+    sync()
+    for level in range(wp.static(nlevels)):
+      for a in range(offsets[level] + tid, offsets[level + 1], block):
+        u = updates[a]
+        wp.atomic_sub(x[worldid], u[1], factor[worldid, u[2]] * x[worldid, u[0]])
+      sync()
+
+  return kernel
+
 @cache_kernel
 def _small_cholesky_factorize_block(block_size: int, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
