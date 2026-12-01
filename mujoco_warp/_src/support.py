@@ -218,6 +218,65 @@ def mul_m_kernel(check_skip: bool, tree_masked: bool = False):
   return _mul_m
 
 
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+  int lane = threadIdx.x & 31;
+  int warp = threadIdx.x >> 5;
+  for (int offset = 16; offset > 0; offset >>= 1)
+    value += __shfl_down_sync(0xffffffffu, value, offset);
+  __shared__ float partial[8];
+  if (lane == 0)
+    partial[warp] = value;
+  __syncthreads();
+  if (lane == 0 && (warp & 1) == 0)
+    value = partial[warp] + partial[warp + 1];
+#endif
+  return value;
+"""
+)
+def _mul_m_warp_pair_sum(value: float) -> float:
+  ...
+
+
+@cache_kernel
+def _mul_m_warp_pair(check_skip: bool, tree_masked: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    dof_treeid: wp.array[int],
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_col: wp.array[int],
+    M_mulm_madr: wp.array[int],
+    M_in: wp.array2d[float],
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    tree_active_in: wp.array2d[int],
+    nv: int,
+    res: wp.array2d[float],
+  ):
+    worldid, threadid = wp.tid()
+    dofid = threadid // 64
+    lane = threadid % 64
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+    active = dofid < nv
+    if wp.static(tree_masked):
+      if active:
+        active = tree_active_in[worldid, dof_treeid[dofid]] != 0
+    acc = float(0.0)
+    if active:
+      start = M_mulm_rowadr[dofid]
+      end = M_mulm_rowadr[dofid + 1]
+      for k in range(start + lane, end, 64):
+        acc += M_in[worldid, M_mulm_madr[k]] * vec[worldid, M_mulm_col[k]]
+    acc = _mul_m_warp_pair_sum(acc)
+    if lane == 0 and dofid < nv:
+      res[worldid, dofid] = acc
+
+  return kernel
+
+
 @cache_kernel
 def mul_m_dense(nv: int, check_skip: bool):
   @wp.kernel(module="unique", grid_stride=False)
@@ -283,23 +342,34 @@ def mul_m(
       outputs=[res],
     )
   else:
-    lanes = 32 if M.device.is_cuda and d.nworld == 1 and m.nv >= 1024 else 1
-    wp.launch(
-      mul_m_kernel(check_skip, tree_masked),
-      dim=(d.nworld, m.nv * lanes),
-      inputs=[
-        m.dof_treeid,
-        m.M_mulm_rowadr,
-        m.M_mulm_col,
-        m.M_mulm_madr,
-        M,
-        vec,
-        skip,
-        tree_active if tree_masked else wp.empty((0, 0), dtype=int),
-        lanes,
-      ],
-      outputs=[res],
-    )
+    use_pairs = M.device.is_cuda and d.nworld == 1 and m.nv >= 1024 and not m.opt.deterministic
+    mul_inputs = [
+      m.dof_treeid,
+      m.M_mulm_rowadr,
+      m.M_mulm_col,
+      m.M_mulm_madr,
+      M,
+      vec,
+      skip,
+      tree_active if tree_masked else wp.empty((0, 0), dtype=int),
+    ]
+    if use_pairs:
+      threads = ((m.nv * 64 + 255) // 256) * 256
+      wp.launch(
+        _mul_m_warp_pair(check_skip, tree_masked),
+        dim=(d.nworld, threads),
+        inputs=[*mul_inputs, m.nv],
+        outputs=[res],
+        block_dim=256,
+      )
+    else:
+      lanes = 32 if M.device.is_cuda and d.nworld == 1 and m.nv >= 1024 else 1
+      wp.launch(
+        mul_m_kernel(check_skip, tree_masked),
+        dim=(d.nworld, m.nv * lanes),
+        inputs=[*mul_inputs, lanes],
+        outputs=[res],
+      )
 
 
 @wp.kernel
