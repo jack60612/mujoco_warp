@@ -1031,77 +1031,6 @@ def camlight(m: Model, d: Data):
   )
 
 
-@wp.kernel
-def _crb_accumulate(
-  # Model:
-  body_parentid: wp.array[int],
-  # Data in:
-  crb_in: wp.array2d[vec10],
-  # In:
-  body_tree_: wp.array[int],
-  # Data out:
-  crb_out: wp.array2d[vec10],
-):
-  worldid, nodeid = wp.tid()
-  bodyid = body_tree_[nodeid]
-  pid = body_parentid[bodyid]
-  if pid == 0:
-    return
-  # plain kernel: deterministic atomics take _crb_owned
-  wp.atomic_add(crb_out, worldid, pid, crb_in[worldid, bodyid])  # kernel_analyzer: ignore[atomic]
-
-
-@wp.kernel
-def _crb_owned(
-  # Model:
-  body_subtreenum: wp.array[int],
-  # Data in:
-  cinert_in: wp.array2d[vec10],
-  # Data out:
-  crb_out: wp.array2d[vec10],
-):
-  """Sums the inertias of a body's subtree, a contiguous body range, in body order.
-
-  The world body keeps its own inertia, as _crb_accumulate adds no body into it.
-  """
-  worldid, bodyid = wp.tid()
-  crb = cinert_in[worldid, bodyid]
-  if bodyid != 0:
-    for subtreeid in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
-      crb += cinert_in[worldid, subtreeid]
-  crb_out[worldid, bodyid] = crb
-
-
-@wp.kernel
-def _M(
-  # Model:
-  dof_bodyid: wp.array[int],
-  dof_parentid: wp.array[int],
-  dof_armature: wp.array2d[float],
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
-  # Data in:
-  cdof_in: wp.array2d[wp.spatial_vector],
-  crb_in: wp.array2d[vec10],
-  # Data out:
-  M_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  bodyid = dof_bodyid[dofid]
-  madr_ij = M_rowadr[dofid] + M_rownnz[dofid] - 1
-
-  # init M(i,i) with armature inertia
-  M_out[worldid, madr_ij] = dof_armature[worldid % dof_armature.shape[0], dofid]
-
-  # precompute buf = crb_body_i * cdof_i
-  buf = math.inert_vec(crb_in[worldid, bodyid], cdof_in[worldid, dofid])
-
-  # sparse backward pass over ancestors
-  while dofid >= 0:
-    M_out[worldid, madr_ij] += wp.dot(cdof_in[worldid, dofid], buf)
-    madr_ij -= 1
-    dofid = dof_parentid[dofid]
-
 
 @event_scope
 def crb(m: Model, d: Data):
@@ -1116,154 +1045,17 @@ def crb(m: Model, d: Data):
     m: The model containing kinematic and dynamic information (device).
     d: The data object containing the current state and output arrays (device).
   """
-  if m.opt.deterministic & DeterminismType.ATOMICS:
-    wp.launch(_crb_owned, dim=(d.nworld, m.nbody), inputs=[m.body_subtreenum, d.cinert], outputs=[d.crb])
-  else:
-    wp.copy(d.crb, d.cinert)
-    for body_tree in reversed(m.body_tree):
-      wp.launch(
-        _crb_accumulate,
-        dim=(d.nworld, body_tree.size),
-        inputs=[m.body_parentid, d.crb, body_tree],
-        outputs=[d.crb],
-      )
-
-  d.M.zero_()
-  wp.launch(
-    _M,
-    dim=(d.nworld, m.nv),
-    inputs=[m.dof_bodyid, m.dof_parentid, m.dof_armature, m.M_rownnz, m.M_rowadr, d.cdof, d.crb],
-    outputs=[d.M],
-  )
   mass_f64.assemble(m, d)
 
-
-@wp.kernel
-def _tendon_armature(
-  # Model:
-  dof_parentid: wp.array[int],
-  ten_J_rownnz: wp.array[int],
-  ten_J_rowadr: wp.array[int],
-  ten_J_colind: wp.array[int],
-  tendon_armature: wp.array2d[float],
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
-  # Data in:
-  ten_J_in: wp.array2d[float],
-  # Data out:
-  M_out: wp.array2d[float],
-):
-  worldid, tenid, dofid = wp.tid()
-
-  armature = tendon_armature[worldid % tendon_armature.shape[0], tenid]
-
-  if armature == 0.0:
-    return
-
-  rownnz = ten_J_rownnz[tenid]
-  if dofid >= rownnz:
-    return
-  rowadr = ten_J_rowadr[tenid]
-  dofid_sparse = dofid
-  sparseid = rowadr + dofid_sparse
-  dofid = ten_J_colind[sparseid]
-  ten_Ji = ten_J_in[worldid, sparseid]
-
-  if ten_Ji == 0.0:
-    return
-
-  # Walk the row's entries from the diagonal backward over ancestors.
-  madr_ij = M_rowadr[dofid] + M_rownnz[dofid] - 1
-
-  # sparse backward pass over ancestors
-  dofidi = dofid
-  ptr = dofid_sparse
-  while dofid >= 0:
-    if dofid == dofidi:
-      ten_Jj = ten_Ji
-    else:
-      # scan pointer backward to find matching colind entry
-      while ptr >= 0:
-        sparseid = rowadr + ptr
-        if ten_J_colind[sparseid] <= dofid:
-          break
-        ptr -= 1
-      if ptr >= 0 and ten_J_colind[sparseid] == dofid:
-        ten_Jj = ten_J_in[worldid, sparseid]
-      else:
-        ten_Jj = float(0.0)
-
-    Mij = armature * ten_Jj * ten_Ji
-
-    # plain kernel: deterministic atomics take _tendon_armature_owned
-    wp.atomic_add(M_out[worldid], madr_ij, Mij)  # kernel_analyzer: ignore[atomic]
-    madr_ij -= 1
-
-    dofid = dof_parentid[dofid]
-
-
-@wp.kernel
-def _tendon_armature_owned(
-  # Model:
-  tendon_armature: wp.array2d[float],
-  ten_J_pair: wp.array[wp.vec3i],
-  ten_J_pair_adr: wp.array[int],
-  ten_J_pair_madr: wp.array[int],
-  # Data in:
-  ten_J_in: wp.array2d[float],
-  # Data out:
-  M_out: wp.array2d[float],
-):
-  """_tendon_armature with one thread per M address, adding its pairs in (tendon, i, j) order."""
-  worldid, targetid = wp.tid()
-  madr = ten_J_pair_madr[targetid]
-  Mij = M_out[worldid, madr]
-  for adr in range(ten_J_pair_adr[targetid], ten_J_pair_adr[targetid + 1]):
-    pair = ten_J_pair[adr]
-    armature = tendon_armature[worldid % tendon_armature.shape[0], pair[0]]
-    if armature == 0.0:
-      continue
-    ten_Ji = ten_J_in[worldid, pair[1]]
-    ten_Jj = ten_J_in[worldid, pair[2]]
-    if ten_Ji == 0.0 or ten_Jj == 0.0:
-      continue
-    Mij += armature * ten_Jj * ten_Ji
-  M_out[worldid, madr] = Mij
 
 
 @event_scope
 def tendon_armature(m: Model, d: Data):
   """Add tendon armature to M.
 
-  Deterministic atomics take one thread per M address, which adds its tendon pairs in order: the
-  pair atomics would reserve deterministic scatter records, which captured graphs sort in full on
-  every replay.
+  The float32 matrix used elsewhere is the rounded result of this double-precision assembly.
   """
   mass_f64.tendon_armature(m, d)
-  if bool(m.opt.deterministic & DeterminismType.ATOMICS) or _deterministic_launch(_tendon_armature):
-    if m.ten_J_pair_madr.size:
-      wp.launch(
-        _tendon_armature_owned,
-        dim=(d.nworld, m.ten_J_pair_madr.size),
-        inputs=[m.tendon_armature, m.ten_J_pair, m.ten_J_pair_adr, m.ten_J_pair_madr, d.ten_J],
-        outputs=[d.M],
-      )
-    return
-  wp.launch(
-    _tendon_armature,
-    dim=(d.nworld, m.ntendon, m.max_ten_J_rownnz),
-    inputs=[
-      m.dof_parentid,
-      m.ten_J_rownnz,
-      m.ten_J_rowadr,
-      m.ten_J_colind,
-      m.tendon_armature,
-      m.M_rownnz,
-      m.M_rowadr,
-      d.ten_J,
-    ],
-    outputs=[d.M],
-  )
 
 
 @wp.kernel

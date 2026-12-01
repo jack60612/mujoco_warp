@@ -259,9 +259,9 @@ _TREE_CASES = (
     ),
     owned=(
       "smooth._cfrc_backward_owned",
-      "smooth._crb_owned",
+      "mass_f64._owned_crb",
       "smooth._subtree_com_owned",
-      "smooth._tendon_armature_owned",
+      "mass_f64._tendon",
     ),
   ),
   dict(
