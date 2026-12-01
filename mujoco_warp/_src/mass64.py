@@ -18,6 +18,7 @@
 import warp as wp
 
 from mujoco_warp._src.types import Q_LD_BLOCK_COMPACT, Q_LD_BLOCK_SPARSE
+from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.warp_util import cache_kernel
 
 
@@ -237,6 +238,92 @@ def _solve_sparse(nv: int, nlevels: int, masked: bool, tree_masked: bool):
   return kernel
 
 
+@cache_kernel
+def _subtree_init(masked: bool, tree_masked: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(blockadr: wp.array[int], y: wp.array2d[wp.float64], done: wp.array[bool],
+             active: wp.array[int], x: wp.array2d[wp.float64]):
+    w, i = wp.tid()
+    if wp.static(masked):
+      if done[w]:
+        return
+    if blockadr[i] == Q_LD_BLOCK_SPARSE:
+      if wp.static(tree_masked):
+        if active[w] == 0:
+          x[w, i] = wp.float64(0.0)
+          return
+      x[w, i] = y[w, i]
+  return kernel
+
+
+@cache_kernel
+def _subtree_phase(nv: int, nlevels: int, phase: int, masked: bool, tree_masked: bool):
+  @wp.func_native(snippet="WP_TILE_SYNC();")
+  def sync():
+    pass
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(updates: wp.array[wp.vec3i], offsets: wp.array[int], blockadr: wp.array[int],
+             L: wp.array2d[wp.float64], D: wp.array2d[wp.float64], done: wp.array[bool],
+             active: wp.array[int], trunk: int, x: wp.array2d[wp.float64]):
+    w, block, tid = wp.tid()
+    width = wp.block_dim()
+    if wp.static(masked):
+      if done[w]:
+        return
+    if wp.static(tree_masked):
+      if active[w] == 0:
+        return
+    if wp.static(phase == 1):
+      block = trunk
+    if wp.static(phase != 2):
+      for n in range(wp.static(nlevels)):
+        level = wp.static(nlevels) - 1 - n
+        start = offsets[block * (wp.static(nlevels) + 1) + level]
+        end = offsets[block * (wp.static(nlevels) + 1) + level + 1]
+        if start != end:
+          for j in range(start + tid, end, width):
+            u = updates[j]
+            wp.atomic_sub(x[w], u[0], L[w, u[2]] * x[w, u[1]])
+          sync()
+    if wp.static(phase == 1):
+      for i in range(tid, wp.static(nv), width):
+        if blockadr[i] == Q_LD_BLOCK_SPARSE:
+          x[w, i] *= D[w, i]
+      sync()
+    if wp.static(phase != 0):
+      for level in range(wp.static(nlevels)):
+        start = offsets[block * (wp.static(nlevels) + 1) + level]
+        end = offsets[block * (wp.static(nlevels) + 1) + level + 1]
+        if start != end:
+          for j in range(start + tid, end, width):
+            u = updates[j]
+            wp.atomic_sub(x[w], u[1], L[w, u[2]] * x[w, u[0]])
+          sync()
+  return kernel
+
+
+def _launch_sparse(m, d, factor, diag, rhs, out, layout, done, sparse_active):
+  masked, tree_masked = done is not None, sparse_active is not None
+  phase = _subtree_phase(m.nv, layout.nlevels, 0, masked, tree_masked)
+  owned = bool(m.opt.deterministic & DeterminismType.ATOMICS) or (
+    phase.module.options["deterministic"] != wp.DeterministicMode.NOT_GUARANTEED
+  )
+  if wp.get_device().is_cuda and layout.subtree_count and not owned:
+    wp.launch(_subtree_init(masked, tree_masked), dim=(d.nworld, m.nv),
+              inputs=[layout.block_adr, rhs, done, sparse_active], outputs=[out])
+    for phase_id, blocks, width in ((0, layout.subtree_count, 256), (1, 1, 1024), (2, layout.subtree_count, 256)):
+      wp.launch(_subtree_phase(m.nv, layout.nlevels, phase_id, masked, tree_masked),
+                dim=(d.nworld, blocks, width),
+                inputs=[layout.subtree_updates, layout.subtree_offsets, layout.block_adr, factor, diag,
+                        done, sparse_active, layout.subtree_count], outputs=[out], block_dim=width)
+  else:
+    width = m.block_dim.solve_LD_sparse_fused if wp.get_device().is_cuda else 1
+    wp.launch(_solve_sparse(m.nv, layout.nlevels, masked, tree_masked), dim=(d.nworld, width),
+              inputs=[layout.block_adr, factor, diag, layout.all_updates, layout.solve_target_update,
+                      layout.solve_target_adr, layout.solve_target_offsets, rhs, done, sparse_active],
+              outputs=[out], block_dim=width)
+
+
 def solve_m(m, d, x, y, done=None, tree_active=None, sparse_active=None):
   from mujoco_warp._src import smooth
 
@@ -377,20 +464,15 @@ def factor_blocks(m, d, matrix, factor, diag):
 
 
 def solve_sparse(m, d, factor, diag, x, y, layout, done=None, sparse_active=None):
-  masked, sparse_masked = done is not None, sparse_active is not None
+  masked = done is not None
   rhs, out = d.solve_m64_rhs, d.solve_m64_x
   wp.launch(_promote, dim=(d.nworld, m.nv), inputs=[y], outputs=[rhs])
-  width = m.block_dim.solve_LD_sparse_fused if wp.get_device().is_cuda else 1
-  wp.launch(_solve_sparse(m.nv, layout.nlevels, masked, sparse_masked), dim=(d.nworld, width),
-            inputs=[layout.block_adr, factor, diag, layout.all_updates, layout.solve_target_update,
-                    layout.solve_target_adr, layout.solve_target_offsets, rhs, done, sparse_active],
-            outputs=[out], block_dim=width)
+  _launch_sparse(m, d, factor, diag, rhs, out, layout, done, sparse_active)
   wp.launch(_demote(masked), dim=(d.nworld, m.nv), inputs=[done, out], outputs=[x])
 
 
 def solve_blocks_and_sparse(m, d, factor, diag, x, y, layout, done=None, tree_active=None, sparse_active=None):
   masked, tree_masked = done is not None, tree_active is not None
-  sparse_masked = sparse_active is not None
   rhs, out = d.solve_m64_rhs, d.solve_m64_x
   wp.launch(_promote, dim=(d.nworld, m.nv), inputs=[y], outputs=[rhs])
   for tile in m.M_tiles:
@@ -404,9 +486,5 @@ def solve_blocks_and_sparse(m, d, factor, diag, x, y, layout, done=None, tree_ac
       wp.launch_tiled(_solve_tile(tile, masked, tree_masked), dim=(d.nworld, tile.adr.size),
                       inputs=args + [factor, rhs, done, tree_active], outputs=[out], block_dim=width)
   if factor.shape[1] > m.qLD_block_total:
-    width = m.block_dim.solve_LD_sparse_fused if wp.get_device().is_cuda else 1
-    wp.launch(_solve_sparse(m.nv, layout.nlevels, masked, sparse_masked), dim=(d.nworld, width),
-              inputs=[layout.block_adr, factor[:, m.qLD_block_total:], diag, layout.all_updates,
-                      layout.solve_target_update, layout.solve_target_adr, layout.solve_target_offsets,
-                      rhs, done, sparse_active], outputs=[out], block_dim=width)
+    _launch_sparse(m, d, factor[:, m.qLD_block_total:], diag, rhs, out, layout, done, sparse_active)
   wp.launch(_demote(masked), dim=(d.nworld, m.nv), inputs=[done, out], outputs=[x])
