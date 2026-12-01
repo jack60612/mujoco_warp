@@ -198,6 +198,53 @@ class SparseLDLTest(parameterized.TestCase):
     np.testing.assert_array_equal(x.numpy()[0, sparse], np.zeros(np.count_nonzero(sparse)))
 
 
+  def test_subtree_solve_multiworld(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("multi-block sparse solve requires CUDA")
+    branch = '<body pos="0 0 .02"><joint/><geom size=".01" mass=".01"/>' * 44 + "</body>" * 44
+    xml = (
+      '<mujoco><default><joint armature=".1"/><geom contype="0" conaffinity="0"/></default><worldbody>'
+      '<body><freejoint/><geom size=".1" mass="1"/>' + branch * 24 + "</body></worldbody></mujoco>"
+    )
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=4)
+    _, _, _, single = test_data.fixture(xml=xml, nworld=1)
+    self.assertGreater(m.qLD_subtree_count, 1)
+    rng = np.random.default_rng(42)
+    qpos = np.tile(mjm.qpos0, (4, 1))
+    qpos[:, 7:] += rng.uniform(-0.5, 0.5, size=(4, mjm.nq - 7))
+    wp.copy(d.qpos, wp.array(qpos.astype(np.float32), dtype=float))
+    mjw.fwd_position(m, d, factorize=False)
+    mjw.factor_m(m, d)
+    y = wp.array(rng.normal(size=(4, m.nv)).astype(np.float32), dtype=float)
+    x = wp.zeros_like(y)
+    L = d.qLD[:, m.qLD_block_total :]
+    def solve_single():
+      results = []
+      for w in range(4):
+        out = wp.zeros((1, m.nv), dtype=float)
+        smooth._solve_LD_sparse(m, single, L[w:w + 1], d.qLDiagInv[w:w + 1], out, y[w:w + 1])
+        results.append(out.numpy()[0])
+      return np.stack(results)
+
+    reference = solve_single()
+    repeat = solve_single()
+    smooth._solve_LD_sparse(m, d, L, d.qLDiagInv, x, y)
+    actual = x.numpy()
+    noise = np.max(np.abs(reference - repeat))
+    np.testing.assert_allclose(actual, reference, rtol=1e-5, atol=max(4 * noise, 1e-6))
+    _assert_solves(mjm, d.M.numpy(), actual, y.numpy())
+
+    done = wp.array([False, True, False, False], dtype=bool)
+    active = wp.array([1, 1, 0, 1], dtype=int)
+    x.fill_(3.0)
+    smooth._solve_LD_sparse(m, d, L, d.qLDiagInv, x, y, done=done, sparse_active=active)
+    masked = x.numpy()
+    sparse = m.qLD_block_adr.numpy() == types.Q_LD_BLOCK_SPARSE
+    np.testing.assert_array_equal(masked[1], np.full(m.nv, 3.0))
+    np.testing.assert_array_equal(masked[2, sparse], np.zeros(np.count_nonzero(sparse)))
+    np.testing.assert_allclose(masked[[0, 3]], reference[[0, 3]], rtol=1e-5, atol=max(4 * noise, 1e-6))
+
+
   @parameterized.parameters(0, 1, 2)
   def test_factor_element_serial_oracle(self, shape):
     """The vectorized schedule is identical to the former serial expansion."""
