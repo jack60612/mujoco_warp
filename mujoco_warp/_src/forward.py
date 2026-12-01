@@ -2375,7 +2375,8 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
     island.update_active_dofs(m, d)
     solver.smooth_solve_compact(m, d)
   elif factorize:
-    smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, d.qacc_smooth, d.qfrc_smooth)
+    smooth.factor_m(m, d)
+    smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
   else:
     smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
 
