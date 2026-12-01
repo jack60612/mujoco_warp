@@ -34,6 +34,8 @@ def add_tendon(ten_nnz: wp.array[int], ten_adr: wp.array[int], ten_col: wp.array
                scale: wp.array2d[float], matrix: wp.array2d[wp.float64]):
   w, t = wp.tid()
   s = wp.float64(scale[w, t])
+  if s == wp.float64(0.0):
+    return
   for j in range(ten_nnz[t]):
     adr = ten_adr[t] + j
     v = wp.float64(J[w, adr])
@@ -48,6 +50,8 @@ def add_tendon_owned(ten_nnz: wp.array[int], ten_adr: wp.array[int], ten_col: wp
   w, dof = wp.tid()
   total = wp.float64(0.0)
   for t in range(ten_nnz.shape[0]):
+    if scale[w, t] == 0.0:
+      continue
     for j in range(ten_nnz[t]):
       adr = ten_adr[t] + j
       if ten_col[adr] == dof:
@@ -64,6 +68,8 @@ def add_actuator_owned(rownnz: wp.array[int], rowadr: wp.array[int], Jnnz: wp.ar
   w, dof = wp.tid()
   total = wp.float64(0.0)
   for a in range(Jnnz.shape[1]):
+    if scale[w, a] == 0.0:
+      continue
     for j in range(Jnnz[w, a]):
       adr = Jadr[w, a] + j
       if Jcol[w, adr] == dof:
@@ -79,6 +85,8 @@ def add_actuator(rownnz: wp.array[int], rowadr: wp.array[int], Jnnz: wp.array2d[
                  scale: wp.array2d[float], matrix: wp.array2d[wp.float64]):
   w, a = wp.tid()
   s = wp.float64(scale[w, a])
+  if s == wp.float64(0.0):
+    return
   for j in range(Jnnz[w, a]):
     adr = Jadr[w, a] + j
     v = wp.float64(J[w, adr])
@@ -112,9 +120,13 @@ def coupled(madr: wp.array[int], ten_adr: wp.array[int], ten_pair: wp.array[wp.v
     value = backbone[w, madr[adr]]
   for p in range(ten_adr[adr], ten_adr[adr + 1]):
     pair = ten_pair[p]
+    if ts[w, pair[0]] == 0.0:
+      continue
     value += wp.float64(ts[w, pair[0]]) * wp.float64(ten_J[w, pair[1]]) * wp.float64(ten_J[w, pair[2]])
   for p in range(act_adr[adr], act_adr[adr + 1]):
     pair = act_pair[p]
+    if acts[w, pair[0]] == 0.0:
+      continue
     row = _find(moment_adr[w, pair[0]], moment_nnz[w, pair[0]], pair[1], moment_col[w])
     col = _find(moment_adr[w, pair[0]], moment_nnz[w, pair[0]], pair[2], moment_col[w])
     if row >= 0 and col >= 0:
