@@ -118,9 +118,9 @@ def _create_solver_context(
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     inertia_scale=wp.empty((nworld,), dtype=float),
     qacc_start=wp.empty((nworld, nv_pad), dtype=float) if alloc_qacc_start else wp.empty((nworld, 0), dtype=float),
-    efq_H=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=float) if alloc_efq else None,
-    efq_HLD=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=float) if alloc_efq else None,
-    efq_diag_inv=wp.empty((nworld, nv), dtype=float) if alloc_efq else None,
+    efq_H=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=wp.float64) if alloc_efq else None,
+    efq_HLD=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=wp.float64) if alloc_efq else None,
+    efq_diag_inv=wp.empty((nworld, nv), dtype=wp.float64) if alloc_efq else None,
     efq_row0=wp.empty((nworld, m.efq_qH_eq_nrow.shape[0]), dtype=int) if alloc_efq else None,
   )
 

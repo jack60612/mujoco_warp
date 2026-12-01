@@ -225,6 +225,30 @@ def _arm_xml() -> str:
 
 
 class DiscreteCoupledFactorTest(parameterized.TestCase):
+  def test_small_parent_inertia_survives_effective_factor(self):
+    """The effective metric must retain inertia below float32's relative precision."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" gravity="0 0 0"/>
+      <worldbody>
+        <body>
+          <inertial pos="0 0 0" mass="1" diaginertia="1e-9 1e-9 1e-9"/>
+          <joint type="hinge" axis="0 0 1"/>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint type="hinge" axis="0 0 1"/>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mjd.qfrc_applied[:] = [1.0, 0.0]
+    mujoco.mj_forward(mjm, mjd)
+    d.qfrc_applied.assign(np.array([[1.0, 0.0]], dtype=np.float32))
+    mjw.forward(m, d)
+    np.testing.assert_allclose(d.qacc_smooth.numpy()[0], mjd.qacc_smooth, rtol=1e-5)
+
   @parameterized.product(fruit_first=[False, True], nworld=[1, 2])
   def test_qacc_smooth_matches_mujoco_and_pcg(self, fruit_first, nworld):
     """The coupled factor solves the full metric: MuJoCo's PCG solution, without iterating."""
