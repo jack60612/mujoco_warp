@@ -2205,25 +2205,50 @@ def _calculate_max_contact_nnz(mjm: mujoco.MjModel) -> int:
     b1, b2 = mjm.geom_bodyid[g1], mjm.geom_bodyid[g2]
     max_contact_nnz = max(max_contact_nnz, _body_pair_nnz(mjm, b1, b2))
 
-  # filter geom-geom pairs (unique body pairs, filtered)
-  body_pair_seen = set()
-  for i in range(mjm.ngeom):
-    bi = mjm.geom_bodyid[i]
-    cti, cai = mjm.geom_contype[i], mjm.geom_conaffinity[i]
-    for j in range(i + 1, mjm.ngeom):
-      bj = mjm.geom_bodyid[j]
-      if bi == bj:
-        continue
-      if mjm.body_weldid[bi] == 0 and mjm.body_weldid[bj] == 0:
-        continue
-      bp = (min(bi, bj), max(bi, bj))
-      if bp in body_pair_seen:
-        continue
-      ctj, caj = mjm.geom_contype[j], mjm.geom_conaffinity[j]
-      if not ((cti & caj) or (ctj & cai)):
-        continue
-      body_pair_seen.add(bp)
-      max_contact_nnz = max(max_contact_nnz, _body_pair_nnz(mjm, bi, bj))
+  # A body pair is enabled if any of its geom pairs passes the bitmask test.
+  # OR-reducing each body's masks is exact by distributivity, and avoids
+  # visiting the same body pair for every pair of its geoms.
+  contype = np.zeros(mjm.nbody, dtype=mjm.geom_contype.dtype)
+  conaffinity = np.zeros(mjm.nbody, dtype=mjm.geom_conaffinity.dtype)
+  np.bitwise_or.at(contype, mjm.geom_bodyid, mjm.geom_contype)
+  np.bitwise_or.at(conaffinity, mjm.geom_bodyid, mjm.geom_conaffinity)
+  bodies = np.unique(mjm.geom_bodyid)
+
+  # DOF ancestors form a forest. For two terminal DOFs, the cardinality of
+  # their union is depth(a) + depth(b) - depth(LCA(a, b)). Index zero is a
+  # sentinel parent shared by the roots; other indices are DOF indices + 1.
+  parents = np.zeros(mjm.nv + 1, dtype=np.int32)
+  parents[1:] = mjm.dof_parentid + 1
+  depth = np.zeros(mjm.nv + 1, dtype=np.int32)
+  for dof in range(1, mjm.nv + 1):
+    depth[dof] = depth[parents[dof]] + 1
+  ancestors = [parents]
+  for _ in range(mjm.nv.bit_length()):
+    ancestors.append(ancestors[-1][ancestors[-1]])
+  welded = mjm.body_weldid[bodies]
+  tips = np.maximum(mjm.body_dofadr[welded] + mjm.body_dofnum[welded], 0)
+  for i, body in enumerate(bodies[:-1]):
+    others = bodies[i + 1 :]
+    eligible = ((contype[body] & conaffinity[others]) != 0) | ((contype[others] & conaffinity[body]) != 0)
+    if welded[i] == 0:
+      eligible &= welded[i + 1 :] != 0
+    if not np.any(eligible):
+      continue
+    b = tips[i + 1 :][eligible].copy()
+    a = np.full_like(b, tips[i])
+    da, db = depth[a], depth[b]
+    union = da + db
+    delta = np.abs(da - db)
+    for level, ancestor in enumerate(ancestors):
+      lift = (delta & (1 << level)) != 0
+      a = np.where(lift & (da > db), ancestor[a], a)
+      b = np.where(lift & (db > da), ancestor[b], b)
+    for ancestor in reversed(ancestors):
+      lift = (a != b) & (ancestor[a] != ancestor[b])
+      a = np.where(lift, ancestor[a], a)
+      b = np.where(lift, ancestor[b], b)
+    common = np.where(a == b, a, parents[a])
+    max_contact_nnz = max(max_contact_nnz, int(np.max(union - depth[common])))
 
   if mjm.nflex == 0:
     return max_contact_nnz

@@ -541,6 +541,36 @@ class IOTest(parameterized.TestCase):
 
     self.assertEqual(io._default_njmax_nnz(mjm, nconmax=0, njmax=2), 2)
 
+  def test_contact_nnz_matches_geom_pair_oracle(self):
+    """The body-level reduction preserves every original mask and ancestor case."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco><worldbody>
+        <geom size=".1" contype="2" conaffinity="0"/>
+        <body><freejoint/><geom size=".1" contype="1" conaffinity="2"/>
+          <geom size=".1" contype="4" conaffinity="0"/>
+          <body pos="0 0 1"><joint/><geom size=".1" contype="2" conaffinity="1"/>
+            <body pos="0 0 1"><joint/><geom size=".1" contype="4" conaffinity="4"/></body>
+          </body>
+          <body pos="0 1 0"><joint/><geom size=".1" contype="0" conaffinity="4"/></body>
+          <body pos="1 0 0"><geom size=".1" contype="8" conaffinity="8"/></body>
+        </body>
+        <body pos="2 0 0"><joint/><geom size=".1" contype="8" conaffinity="8"/></body>
+      </worldbody></mujoco>
+    """)
+    rng = np.random.default_rng(17)
+    for _ in range(40):
+      mjm.geom_contype[:] = rng.integers(0, 16, size=mjm.ngeom)
+      mjm.geom_conaffinity[:] = rng.integers(0, 16, size=mjm.ngeom)
+      expected = 0
+      for i in range(mjm.ngeom):
+        for j in range(i + 1, mjm.ngeom):
+          bi, bj = mjm.geom_bodyid[i], mjm.geom_bodyid[j]
+          if bi == bj or (mjm.body_weldid[bi] == 0 and mjm.body_weldid[bj] == 0):
+            continue
+          if (mjm.geom_contype[i] & mjm.geom_conaffinity[j]) or (mjm.geom_contype[j] & mjm.geom_conaffinity[i]):
+            expected = max(expected, io._body_pair_nnz(mjm, bi, bj))
+      self.assertEqual(io._calculate_max_contact_nnz(mjm), expected)
+
   def test_make_put_data(self):
     """Tests that make_data and put_data are producing the same shapes for all arrays."""
     mjm, _, _, d = test_data.fixture("pendula.xml", nvmax=None)
