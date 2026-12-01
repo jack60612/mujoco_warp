@@ -21,19 +21,46 @@ from mujoco_warp._src.types import Q_LD_BLOCK_COMPACT, Q_LD_BLOCK_SPARSE
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.warp_util import cache_kernel
 
+@wp.func_native(snippet="""
+  double sum = value;
+#if defined(__CUDA_ARCH__)
+  if (lanes == 32) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+  }
+#endif
+  return sum;
+""")
+def _warp_sum64(value: wp.float64, lanes: int) -> wp.float64:
+  ...
+
+
 
 @wp.kernel
 def _factor_owned(elems: wp.array[wp.vec4i], target_elem: wp.array[int], target_adr: wp.array[int],
-                  offset: int, L: wp.array2d[wp.float64]):
-  world, i = wp.tid()
-  segment = offset + i
+                  offset: int, long_start: int, serial_threads: int, lanes: int, L: wp.array2d[wp.float64]):
+  world, thread = wp.tid()
+  segment = offset + thread
+  lane = int(0)
+  stride = int(1)
+  if thread < serial_threads:
+    if segment >= long_start:
+      return
+  else:
+    segment = long_start + (thread - serial_threads) // lanes
+    lane = (thread - serial_threads) % lanes
+    stride = lanes
   start = target_adr[segment]
   total = wp.float64(0.0)
-  for j in range(start, target_adr[segment + 1]):
+  for j in range(start + lane, target_adr[segment + 1], stride):
     e = elems[target_elem[j]]
     total += L[world, e[1]] * (L[world, e[2]] / L[world, e[3]])
-  adr = elems[target_elem[start]][0]
-  L[world, adr] = L[world, adr] - total
+  if thread >= serial_threads:
+    total = _warp_sum64(total, lanes)
+  if lane == 0:
+    adr = elems[target_elem[start]][0]
+    L[world, adr] = L[world, adr] - total
 
 
 @wp.kernel
@@ -442,10 +469,14 @@ def factor_sparse(m, d, matrix, factor, diag, layout):
   wp.copy(factor, matrix)
   levels = layout.levels_host
   targets = layout.targets_host
+  targets_long = layout.targets_long_host
+  lanes = 32 if wp.get_device().is_cuda else 1
   for level in reversed(range(len(levels) - 1)):
-    wp.launch(_factor_owned, dim=(d.nworld, targets[level + 1] - targets[level]),
-              inputs=[layout.factor_elem, layout.factor_target_elem, layout.factor_target_adr, targets[level]],
-              outputs=[factor])
+    serial = -(-(targets_long[level] - targets[level]) // lanes) * lanes
+    threads = serial + lanes * (targets[level + 1] - targets_long[level])
+    wp.launch(_factor_owned, dim=(d.nworld, threads),
+              inputs=[layout.factor_elem, layout.factor_target_elem, layout.factor_target_adr, targets[level],
+                      targets_long[level], serial, lanes], outputs=[factor])
     wp.launch(_factor_multipliers, dim=(d.nworld, levels[level + 1] - levels[level]),
               inputs=[layout.rownnz, layout.rowadr, layout.all_updates, levels[level]], outputs=[factor])
   wp.launch(_factor_diag, dim=(d.nworld, m.nv), inputs=[layout.rownnz, layout.rowadr, factor], outputs=[diag])
