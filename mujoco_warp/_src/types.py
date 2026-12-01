@@ -2790,6 +2790,8 @@ class Data:
   subtree_angmom: array("nworld", "nbody", wp.vec3)
   qH: array("nworld", "nC", float)
   qHDiagInv: array("nworld", "nv", float)
+  qH64: array("nworld", "nC", wp.float64)
+  qHDiagInv64: array("nworld", "nv", wp.float64)
   qLU: array("nworld", "nD", float)
   actuator_force: array("nworld", "nactuator", float)
   qfrc_actuator: array("nworld", "nv", float)
@@ -2809,6 +2811,9 @@ class Data:
   qHLD: array("nworld", "qld_total", float)
   efm_qH: array("nworld", "nefm_qH", float)
   efm_qHLD: array("nworld", "nefm_qH", float)
+  qHLD64: array("nworld", "qld_total", wp.float64)
+  efm_qH64: array("nworld", "nefm_qH", wp.float64)
+  efm_qHLD64: array("nworld", "nefm_qH", wp.float64)
   efm_ts: array("nworld", "ntendon", float)
   efm_as: array("nworld", "nactuator", float)
   contact: Contact

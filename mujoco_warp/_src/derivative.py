@@ -19,6 +19,8 @@ import warp as wp
 
 from mujoco_warp._src import history
 from mujoco_warp._src import math
+from mujoco_warp._src import mass64
+from mujoco_warp._src import metric64
 from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
@@ -4326,6 +4328,21 @@ def eff_actuation(m: Model, d: Data):
       outputs=[d.qH],
     )
 
+  wp.copy(d.qH64, d.M64)
+  wp.launch(metric64.add_diagonal, dim=(d.nworld, m.nv),
+            inputs=[m.M_rownnz, m.M_rowadr, d.efm_diag], outputs=[d.qH64])
+  owned = det_atomics or smooth._deterministic_launch(metric64.add_tendon)
+  wp.launch(metric64.add_tendon_owned if owned else metric64.add_tendon,
+            dim=(d.nworld, m.nv if owned else m.ntendon),
+            inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, m.M_rownnz, m.M_rowadr, d.ten_J, d.efm_ts],
+            outputs=[d.qH64])
+  wp.launch(metric64.add_actuator_owned if owned else metric64.add_actuator,
+            dim=(d.nworld, m.nv if owned else m.nactuator),
+            inputs=[m.M_rownnz, m.M_rowadr, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
+                    d.actuator_moment, d.efm_as], outputs=[d.qH64])
+  if m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
+    wp.launch(metric64.add_fluid, dim=(d.nworld, m.nC), inputs=[d.efm_fluid], outputs=[d.qH64])
+
   if m.efm_qH_coupled:
     # the metric with its tendon and actuator couplings (d.qH keeps the backbone, which the
     # constraint regularization and the Newton Hessian read)
@@ -4349,14 +4366,21 @@ def eff_actuation(m: Model, d: Data):
       ],
       outputs=[d.efm_qH],
     )
-    smooth._factor_i_sparse(m, d, d.efm_qH, d.efm_qHLD, d.qHDiagInv, coupled=True)
+    wp.launch(metric64.coupled, dim=(d.nworld, d.efm_qH64.shape[1]),
+              inputs=[m.efm_qH_madr, m.efm_qH_ten_adr, m.efm_qH_ten_pair, m.efm_qH_act_adr,
+                      m.efm_qH_act_pair, d.ten_J, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
+                      d.actuator_moment, d.qH64, d.efm_ts, d.efm_as], outputs=[d.efm_qH64])
+    mass64.factor_sparse(m, d, d.efm_qH64, d.efm_qHLD64, d.qHDiagInv64, smooth._sparse_layout(m, True))
+    wp.launch(mass64._demote(False), dim=d.efm_qHLD.shape, inputs=[None, d.efm_qHLD64], outputs=[d.efm_qHLD])
+    wp.launch(mass64._demote(False), dim=d.qHDiagInv.shape, inputs=[None, d.qHDiagInv64], outputs=[d.qHDiagInv])
     return
 
-  # Factor qH into qHLD and qHDiagInv
-  if m.M_tiles:
-    smooth._factor_blocks(m, d, d.qH, d.qHLD, d.qHDiagInv)
-  if d.qHLD.shape[1] > m.qLD_block_total:
-    smooth._factor_i_sparse(m, d, d.qH, d.qHLD[:, m.qLD_block_total :], d.qHDiagInv)
+  mass64.factor_blocks(m, d, d.qH64, d.qHLD64, d.qHDiagInv64)
+  if d.qHLD64.shape[1] > m.qLD_block_total:
+    mass64.factor_sparse(m, d, d.qH64, d.qHLD64[:, m.qLD_block_total:], d.qHDiagInv64,
+                         smooth._sparse_layout(m, False))
+  wp.launch(mass64._demote(False), dim=d.qHLD.shape, inputs=[None, d.qHLD64], outputs=[d.qHLD])
+  wp.launch(mass64._demote(False), dim=d.qHDiagInv.shape, inputs=[None, d.qHDiagInv64], outputs=[d.qHDiagInv])
 
 
 def eff_solve_qH(
@@ -4375,9 +4399,12 @@ def eff_solve_qH(
   coupled factor, whose dofs all take the sparse path, `sparse_active` flags the worlds with any.
   """
   if m.efm_qH_coupled:
-    smooth._solve_LD_sparse(m, d, d.efm_qHLD, d.qHDiagInv, res, vec, done=done, sparse_active=sparse_active, coupled=True)
+    mass64.solve_sparse(m, d, d.efm_qHLD64, d.qHDiagInv64, res, vec, smooth._sparse_layout(m, True),
+                        done=done, sparse_active=sparse_active)
   else:
-    smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, vec, done=done, tree_active=tree_active, sparse_active=sparse_active)
+    mass64.solve_blocks_and_sparse(m, d, d.qHLD64, d.qHDiagInv64, res, vec,
+                                   smooth._sparse_layout(m, False), done=done,
+                                   tree_active=tree_active, sparse_active=sparse_active)
 
 
 @event_scope
@@ -4410,7 +4437,7 @@ def eff_equality_prec(
     outputs=[row0],
   )
   wp.launch(
-    _eff_equality_assemble,
+    metric64.equality,
     dim=(d.nworld, H.shape[1]),
     inputs=[
       m.efq_qH_madr,
@@ -4423,12 +4450,12 @@ def eff_equality_prec(
       d.efc.J,
       d.efc.D,
       d.efc.state,
-      d.efm_qH if m.efm_qH_coupled else d.qH,
+      d.efm_qH64 if m.efm_qH_coupled else d.qH64,
       row0,
     ],
     outputs=[H],
   )
-  smooth._factor_i_sparse(m, d, H, HLD, diag_inv, layout=smooth._equality_layout(m))
+  mass64.factor_sparse(m, d, H, HLD, diag_inv, smooth._equality_layout(m))
 
 
 def eff_solve_equality_prec(
@@ -4441,7 +4468,7 @@ def eff_solve_equality_prec(
   done: Optional[wp.array] = None,
 ):
   """Solves with the factor of eff_equality_prec, leaving the rows of `done` worlds unchanged."""
-  smooth._solve_LD_sparse(m, d, HLD, diag_inv, res, vec, done=done, layout=smooth._equality_layout(m))
+  mass64.solve_sparse(m, d, HLD, diag_inv, res, vec, smooth._equality_layout(m), done=done)
 
 
 def eff_mul_m_scratch(m: Model, d: Data) -> tuple[Optional[tuple], Optional[tuple]]:
