@@ -121,6 +121,8 @@ def _create_solver_context(
     efq_H=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=wp.float64) if alloc_efq else None,
     efq_HLD=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=wp.float64) if alloc_efq else None,
     efq_diag_inv=wp.empty((nworld, nv), dtype=wp.float64) if alloc_efq else None,
+    efq_HLD32=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=float) if alloc_efq else None,
+    efq_diag_inv32=wp.empty((nworld, nv), dtype=float) if alloc_efq else None,
     efq_row0=wp.empty((nworld, m.efq_qH_eq_nrow.shape[0]), dtype=int) if alloc_efq else None,
   )
 
@@ -3796,7 +3798,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
         derivative.eff_prec(m, d, ctx.Mgrad, ctx.grad)
       elif ctx.efq_HLD is not None:
         # the metric plus its quadratic equality and friction rows, factored once by init_context
-        derivative.eff_solve_equality_prec(m, d, ctx.Mgrad, ctx.grad, ctx.efq_HLD, ctx.efq_diag_inv, done=ctx.done)
+        derivative.eff_solve_equality_prec(m, d, ctx.Mgrad, ctx.grad, ctx.efq_HLD32, ctx.efq_diag_inv32, done=ctx.done)
       else:
         derivative.eff_solve_qH(
           m, d, ctx.Mgrad, ctx.grad, done=ctx.done, tree_active=ctx.tree_active, sparse_active=ctx.sparse_active
@@ -4461,6 +4463,8 @@ def init_context(m: types.Model, d: types.Data, ctx: SolverContext | InverseCont
 
   if isinstance(ctx, SolverContext) and ctx.efq_HLD is not None:
     derivative.eff_equality_prec(m, d, ctx.efq_H, ctx.efq_HLD, ctx.efq_diag_inv, ctx.efq_row0)
+    wp.launch(smooth.mass64._demote(False), dim=ctx.efq_HLD.shape, inputs=[None, ctx.efq_HLD], outputs=[ctx.efq_HLD32])
+    wp.launch(smooth.mass64._demote(False), dim=ctx.efq_diag_inv.shape, inputs=[None, ctx.efq_diag_inv], outputs=[ctx.efq_diag_inv32])
 
   if grad:
     _update_gradient(m, d, ctx, compact=compact)

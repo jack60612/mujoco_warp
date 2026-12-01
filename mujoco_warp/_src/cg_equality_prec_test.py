@@ -146,6 +146,8 @@ def _prec(m, d):
   """Builds the preconditioner of the data's current rows; returns the solver context holding it."""
   ctx = solver._create_solver_context(m, d)
   derivative.eff_equality_prec(m, d, ctx.efq_H, ctx.efq_HLD, ctx.efq_diag_inv, ctx.efq_row0)
+  wp.launch(smooth.mass64._demote(False), dim=ctx.efq_HLD.shape, inputs=[None, ctx.efq_HLD], outputs=[ctx.efq_HLD32])
+  wp.launch(smooth.mass64._demote(False), dim=ctx.efq_diag_inv.shape, inputs=[None, ctx.efq_diag_inv], outputs=[ctx.efq_diag_inv32])
   return ctx
 
 
@@ -201,7 +203,7 @@ class CgEqualityPrecTest(parameterized.TestCase):
     ctx = _prec(m, d)
     g = np.random.default_rng(1).normal(size=(nworld, m.nv)).astype(np.float32)
     z = wp.zeros((nworld, m.nv), dtype=float)
-    derivative.eff_solve_equality_prec(m, d, z, wp.array(g, dtype=float), ctx.efq_HLD, ctx.efq_diag_inv)
+    derivative.eff_solve_equality_prec(m, d, z, wp.array(g, dtype=float), ctx.efq_HLD32, ctx.efq_diag_inv32)
     for worldid in range(nworld):
       expected = np.linalg.solve(_reference(m, d, worldid), g[worldid].astype(np.float64))
       np.testing.assert_allclose(z.numpy()[worldid], expected, rtol=1e-3, atol=1e-4 * np.max(np.abs(expected)))

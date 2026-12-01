@@ -2938,6 +2938,8 @@ class SolverContext:
   efq_H: Optional[wp.array] = None
   efq_HLD: Optional[wp.array] = None
   efq_diag_inv: Optional[wp.array] = None
+  efq_HLD32: Optional[wp.array] = None
+  efq_diag_inv32: Optional[wp.array] = None
   efq_row0: Optional[wp.array] = None
 
 

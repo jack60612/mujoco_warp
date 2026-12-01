@@ -697,7 +697,6 @@ class Const0Workspace:
     self.nacon_saved = wp.empty_like(d.nacon)
     self.rhs = wp.empty((d.nworld, self.rhs_chunk, m.nv), dtype=float, device=device)
     self.result = wp.empty_like(self.rhs)
-    self.result64 = wp.empty(self.rhs.shape, dtype=wp.float64, device=device)
     self.dof_A_diag = wp.empty((d.nworld, m.nv), dtype=float, device=device)
     self.body_A_diag = wp.zeros((d.nworld, m.nbody, 6), dtype=float, device=device)
     self.moment_nnz = wp.empty((d.nworld,), dtype=int, device=device)
@@ -797,7 +796,7 @@ def set_const_0(
 
     for dofadr in range(0, m.nv, chunk):
       wp.launch(_set_unit_vectors, dim=(d.nworld, chunk, m.nv), inputs=[mask, dofadr], outputs=[rhs])
-      smooth.solve_m_batched(m, d, result, rhs, world_mask, workspace.result64)
+      smooth.solve_m_batched(m, d, result, rhs, world_mask)
       wp.launch(_extract_dof_A_diag, dim=(d.nworld, chunk), inputs=[mask, m.nv, dofadr, result], outputs=[dof_A_diag])
 
     wp.launch(
@@ -833,7 +832,7 @@ def set_const_0(
         ],
         outputs=[rhs],
       )
-      smooth.solve_m_batched(m, d, result, rhs, world_mask, workspace.result64)
+      smooth.solve_m_batched(m, d, result, rhs, world_mask)
       wp.launch(
         _compute_body_A_diag_entries,
         dim=(d.nworld, chunk),
@@ -860,7 +859,7 @@ def set_const_0(
         inputs=[mask, m.ntendon, tenadr, m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J],
         outputs=[rhs],
       )
-      smooth.solve_m_batched(m, d, result, rhs, world_mask, workspace.result64)
+      smooth.solve_m_batched(m, d, result, rhs, world_mask)
       wp.launch(
         _compute_tendon_dot_products,
         dim=(m.tendon_invweight0.shape[0], chunk),
@@ -894,7 +893,7 @@ def set_const_0(
         inputs=[mask, m.nactuator, actadr, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
         outputs=[rhs],
       )
-      smooth.solve_m_batched(m, d, result, rhs, world_mask, workspace.result64)
+      smooth.solve_m_batched(m, d, result, rhs, world_mask)
       wp.launch(
         _compute_actuator_acc0,
         dim=(m.actuator_acc0.shape[0], chunk),

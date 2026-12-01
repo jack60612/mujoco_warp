@@ -4399,17 +4399,15 @@ def eff_solve_qH(
   coupled factor, whose dofs all take the sparse path, `sparse_active` flags the worlds with any.
   """
   if m.efm_qH_coupled:
-    mass64.solve_sparse(m, d, d.efm_qHLD64, d.qHDiagInv64, res, vec, smooth._sparse_layout(m, True),
-                        done=done, sparse_active=sparse_active)
+    smooth._solve_LD_sparse(m, d, d.efm_qHLD, d.qHDiagInv, res, vec, done=done, sparse_active=sparse_active, coupled=True)
   else:
-    mass64.solve_blocks_and_sparse(m, d, d.qHLD64, d.qHDiagInv64, res, vec,
-                                   smooth._sparse_layout(m, False), done=done,
-                                   tree_active=tree_active, sparse_active=sparse_active)
+    smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, vec, done=done, tree_active=tree_active, sparse_active=sparse_active)
 
 
 @event_scope
 def eff_equality_prec(
-  m: Model, d: Data, H: wp.array2d[float], HLD: wp.array2d[float], diag_inv: wp.array2d[float], row0: wp.array2d[int]
+  m: Model, d: Data, H: wp.array2d[wp.float64], HLD: wp.array2d[wp.float64],
+  diag_inv: wp.array2d[wp.float64], row0: wp.array2d[int]
 ):
   """Assembles and factors the metric plus the stiffness of its equality and friction rows.
 
@@ -4468,7 +4466,7 @@ def eff_solve_equality_prec(
   done: Optional[wp.array] = None,
 ):
   """Solves with the factor of eff_equality_prec, leaving the rows of `done` worlds unchanged."""
-  mass64.solve_sparse(m, d, HLD, diag_inv, res, vec, smooth._equality_layout(m), done=done)
+  smooth._solve_LD_sparse(m, d, HLD, diag_inv, res, vec, done=done, layout=smooth._equality_layout(m))
 
 
 def eff_mul_m_scratch(m: Model, d: Data) -> tuple[Optional[tuple], Optional[tuple]]:
