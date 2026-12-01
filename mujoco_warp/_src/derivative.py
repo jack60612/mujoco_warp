@@ -4409,7 +4409,8 @@ def eff_solve_qH(
 
 @event_scope
 def eff_equality_prec(
-  m: Model, d: Data, H: wp.array2d[float], HLD: wp.array2d[float], diag_inv: wp.array2d[float], row0: wp.array2d[int]
+  m: Model, d: Data, H: wp.array2d[wp.float64], HLD: wp.array2d[wp.float64],
+  diag_inv: wp.array2d[wp.float64], row0: wp.array2d[int]
 ):
   """Assembles and factors the metric plus the stiffness of its equality and friction rows.
 
@@ -4463,8 +4464,8 @@ def eff_solve_equality_prec(
   d: Data,
   res: wp.array2d[float],
   vec: wp.array2d[float],
-  HLD: wp.array2d[float],
-  diag_inv: wp.array2d[float],
+  HLD: wp.array2d[wp.float64],
+  diag_inv: wp.array2d[wp.float64],
   done: Optional[wp.array] = None,
 ):
   """Solves with the factor of eff_equality_prec, leaving the rows of `done` worlds unchanged."""

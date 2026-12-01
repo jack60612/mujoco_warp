@@ -244,6 +244,18 @@ class SparseLDLTest(parameterized.TestCase):
     np.testing.assert_array_equal(masked[2, sparse], np.zeros(np.count_nonzero(sparse)))
     np.testing.assert_allclose(masked[[0, 3]], reference[[0, 3]], rtol=1e-5, atol=max(4 * noise, 1e-6))
 
+    # The public mass solve uses the double factor and double subtree workspace.
+    with wp.ScopedCapture() as capture:
+      mjw.solve_m(m, d, x, y)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_allclose(x.numpy(), reference, rtol=1e-5, atol=max(4 * noise, 1e-6))
+    x.fill_(3.0)
+    mjw.solve_m(m, d, x, y, done=done, sparse_active=active)
+    masked = x.numpy()
+    np.testing.assert_array_equal(masked[1], np.full(m.nv, 3.0))
+    np.testing.assert_array_equal(masked[2, sparse], np.zeros(np.count_nonzero(sparse)))
+    np.testing.assert_allclose(masked[[0, 3]], reference[[0, 3]], rtol=1e-5, atol=max(4 * noise, 1e-6))
+
 
   @parameterized.parameters(0, 1, 2)
   def test_factor_element_serial_oracle(self, shape):
