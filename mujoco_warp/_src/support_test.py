@@ -90,6 +90,32 @@ class SupportTest(parameterized.TestCase):
       ], outputs=[result])
     np.testing.assert_allclose(warp.numpy(), serial.numpy(), rtol=2e-5, atol=2e-5)
 
+  @parameterized.parameters(False, True)
+  def test_mul_m_warp_pairs_match_warp_rows(self, tree_masked):
+    if not wp.get_device().is_cuda:
+      self.skipTest("warp pair reduction requires CUDA")
+    rng = np.random.default_rng(25)
+    nv, width = 129, 113
+    rowadr = wp.array(np.arange(nv + 1, dtype=np.int32) * width, dtype=int)
+    cols = wp.array(rng.integers(0, nv, size=nv * width, dtype=np.int32), dtype=int)
+    addresses = wp.array(np.arange(nv * width, dtype=np.int32), dtype=int)
+    matrix = wp.array(rng.standard_normal((1, nv * width)).astype(np.float32), dtype=float)
+    vec = wp.array(rng.standard_normal((1, nv)).astype(np.float32), dtype=float)
+    tree = wp.array(np.arange(nv, dtype=np.int32) % 2, dtype=int)
+    active = wp.array([[1, 0]], dtype=int)
+    skip = wp.zeros(1, dtype=bool)
+    reference = wp.zeros((1, nv), dtype=float)
+    actual = wp.zeros_like(reference)
+    inputs = [tree, rowadr, cols, addresses, matrix, vec, skip, active]
+    wp.launch(support.mul_m_kernel(True, tree_masked), dim=(1, nv * 32), inputs=[*inputs, 32], outputs=[reference])
+    threads = ((nv * 64 + 255) // 256) * 256
+    wp.launch(support._mul_m_warp_pair(True, tree_masked), dim=(1, threads), inputs=[*inputs, nv], outputs=[actual], block_dim=256)
+    np.testing.assert_allclose(actual.numpy(), reference.numpy(), rtol=2e-5, atol=2e-5)
+    actual.fill_(3.0)
+    skip.fill_(True)
+    wp.launch(support._mul_m_warp_pair(True, tree_masked), dim=(1, threads), inputs=[*inputs, nv], outputs=[actual], block_dim=256)
+    np.testing.assert_array_equal(actual.numpy(), np.full((1, nv), 3.0))
+
   def test_xfrc_accumulated(self):
     """Tests that xfrc_accumulate output matches mj_xfrcAccumulate."""
     mjm, mjd, m, d = test_data.fixture("pendula.xml")
