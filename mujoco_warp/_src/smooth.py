@@ -18,6 +18,7 @@ from typing import NamedTuple, Optional
 
 import warp as wp
 
+from mujoco_warp._src import mass64
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
@@ -1804,10 +1805,7 @@ def factor_m(m: Model, d: Data):
     m: The model containing kinematic and dynamic information (device).
     d: The data object containing the current state and output arrays (device).
   """
-  if m.M_tiles:
-    _factor_blocks(m, d, d.M, d.qLD, d.qLDiagInv)
-  if d.qLD.shape[1] > m.qLD_block_total:
-    _factor_i_sparse(m, d, d.M, d.qLD[:, m.qLD_block_total :], d.qLDiagInv)
+  mass64.factor_m(m, d)
 
 
 @wp.kernel
@@ -4588,7 +4586,7 @@ def solve_m(
     tree_active: Optional per-(world, tree) flags; see `solve_LD`.
     sparse_active: Optional per-world sparse-region flags; see `solve_LD`.
   """
-  solve_LD(m, d, d.qLD, d.qLDiagInv, x, y, done=done, tree_active=tree_active, sparse_active=sparse_active)
+  mass64.solve_m(m, d, x, y, done=done, tree_active=tree_active, sparse_active=sparse_active)
 
 
 @cache_kernel
@@ -4823,6 +4821,7 @@ def solve_m_batched(
   x: wp.array3d[float],
   y: wp.array3d[float],
   world_mask: Optional[wp.array] = None,
+  workspace: Optional[wp.array] = None,
 ):
   """Computes x[w, r] = inv(M[w]) * y[w, r] for every right-hand side r of every world w.
 
@@ -4840,62 +4839,9 @@ def solve_m_batched(
     world_mask: Optional per-world bool mask. Worlds whose entry is False are skipped and their x
       is left unspecified.
   """
-  nrhs = y.shape[1]
-  masked = world_mask is not None
-  for tile in m.M_tiles:
-    if tile.elemid.size == 0:
-      wp.launch(
-        _small_cholesky_solve_block_batched(tile.size, masked),
-        dim=(d.nworld, nrhs, tile.adr.size),
-        inputs=[m.qLD_block_adr, world_mask, tile.adr, d.qLDiagInv, d.qLD, y],
-        outputs=[x],
-        block_dim=m.block_dim.small_cholesky,
-      )
-    else:
-      block_dim = m.block_dim.cholesky_solve if tile.size <= 40 else 32
-      wp.launch_tiled(
-        _tile_cholesky_solve_block_batched(tile, masked),
-        dim=(d.nworld, nrhs, tile.adr.size),
-        inputs=[m.qLD_block_adr, world_mask, tile.adr, d.qLD, y],
-        outputs=[x],
-        block_dim=block_dim,
-      )
-  if d.qLD.shape[1] <= m.qLD_block_total:
-    return
-
-  L = d.qLD[:, m.qLD_block_total :]
-  nlevels = len(m.qLD_updates)
-  dim_block = m.block_dim.solve_LD_sparse_fused if wp.get_device().is_cuda else 1
-  if bool(m.opt.deterministic & DeterminismType.ATOMICS) or _deterministic_launch(
-    _solve_LD_sparse_fused_batched(m.nv, nlevels, masked)
-  ):
-    wp.launch(
-      _solve_LD_sparse_fused_batched_owned(m.nv, nlevels, masked),
-      dim=(d.nworld, nrhs, dim_block),
-      inputs=[
-        m.qLD_block_adr,
-        m.qLD_all_updates,
-        m.qLD_solve_target_update,
-        m.qLD_solve_target_adr,
-        m.qLD_solve_target_offsets,
-        m.qLD_solve_target_long,
-        _segment_lanes(dim_block),
-        world_mask,
-        L,
-        d.qLDiagInv,
-        y,
-      ],
-      outputs=[x],
-      block_dim=dim_block,
-    )
-    return
-  wp.launch(
-    _solve_LD_sparse_fused_batched(m.nv, nlevels, masked),
-    dim=(d.nworld, nrhs, dim_block),
-    inputs=[m.qLD_block_adr, world_mask, L, d.qLDiagInv, m.qLD_all_updates, m.qLD_level_offsets, y],
-    outputs=[x],
-    block_dim=dim_block,
-  )
+  if workspace is None:
+    workspace = wp.empty(y.shape, dtype=wp.float64, device=y.device)
+  mass64.solve_m_batched(m, d, x, y, workspace, world_mask)
 
 
 @cache_kernel

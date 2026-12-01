@@ -1,0 +1,385 @@
+# Copyright 2026 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+"""Double precision factorization and backsubstitution of the inertia matrix."""
+
+import warp as wp
+
+from mujoco_warp._src.types import Q_LD_BLOCK_COMPACT, Q_LD_BLOCK_SPARSE
+from mujoco_warp._src.warp_util import cache_kernel
+
+
+@wp.kernel
+def _factor_owned(elems: wp.array[wp.vec4i], target_elem: wp.array[int], target_adr: wp.array[int],
+                  offset: int, L: wp.array2d[wp.float64]):
+  world, i = wp.tid()
+  segment = offset + i
+  start = target_adr[segment]
+  total = wp.float64(0.0)
+  for j in range(start, target_adr[segment + 1]):
+    e = elems[target_elem[j]]
+    total += L[world, e[1]] * (L[world, e[2]] / L[world, e[3]])
+  adr = elems[target_elem[start]][0]
+  L[world, adr] = L[world, adr] - total
+
+
+@wp.kernel
+def _factor_multipliers(rownnz: wp.array[int], rowadr: wp.array[int], updates: wp.array[wp.vec3i],
+                        offset: int, L: wp.array2d[wp.float64]):
+  world, i = wp.tid()
+  update = updates[offset + i]
+  k, adr = update[1], update[2]
+  L[world, adr] = L[world, adr] / L[world, rowadr[k] + rownnz[k] - 1]
+
+
+@wp.kernel
+def _factor_diag(rownnz: wp.array[int], rowadr: wp.array[int], L: wp.array2d[wp.float64],
+                 D: wp.array2d[wp.float64]):
+  world, i = wp.tid()
+  D[world, i] = wp.float64(1.0) / L[world, rowadr[i] + rownnz[i] - 1]
+
+
+@cache_kernel
+def _factor_small(size: int):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(rowadr: wp.array[int], blockadr: wp.array[int], M: wp.array2d[wp.float64],
+             blocks: wp.array[int], D: wp.array2d[wp.float64], L: wp.array2d[wp.float64]):
+    world, block = wp.tid()
+    start = blocks[block]
+    madr = rowadr[start]
+    ladr = blockadr[start]
+    if ladr == Q_LD_BLOCK_COMPACT:
+      for i in range(wp.static(size)):
+        D[world, start + i] = wp.float64(1.0) / M[world, madr + i]
+    else:
+      for i in range(wp.static(size)):
+        value = M[world, madr + i * (i + 1) // 2 + i]
+        for k in range(i):
+          factor = L[world, ladr + k * size + i]
+          value -= factor * factor
+        diag = wp.sqrt(value)
+        L[world, ladr + i * size + i] = diag
+        inv = wp.float64(1.0) / diag
+        for j in range(i + 1, size):
+          value = M[world, madr + j * (j + 1) // 2 + i]
+          for k in range(i):
+            value -= L[world, ladr + k * size + i] * L[world, ladr + k * size + j]
+          L[world, ladr + i * size + j] = value * inv
+  return kernel
+
+
+@cache_kernel
+def _factor_tile(tile):
+  size = tile.size
+  area = size * size
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(blockadr: wp.array[int], M: wp.array2d[wp.float64], elem: wp.array[int],
+             blocks: wp.array[int], L: wp.array2d[wp.float64]):
+    world, block = wp.tid()
+    idx = wp.tile_load(elem, shape=(area,), offset=(block * area,), storage="shared")
+    value = wp.tile_load_indexed(M[world], idx, shape=(area,), storage="shared")
+    factor = wp.tile_reshape(value, (size, size))
+    wp.tile_cholesky_inplace(factor, fill_mode="upper")
+    wp.tile_store(L[world], wp.tile_reshape(factor, (area,)), offset=(blockadr[blocks[block]],))
+  return kernel
+
+
+def factor_m(m, d):
+  for tile in m.M_tiles:
+    if tile.elemid.size == 0:
+      wp.launch(_factor_small(tile.size), dim=(d.nworld, tile.adr.size),
+                inputs=[m.M_rowadr, m.qLD_block_adr, d.M64, tile.adr],
+                outputs=[d.qLDiagInv64, d.qLD64], block_dim=m.block_dim.small_cholesky)
+    else:
+      wp.launch_tiled(_factor_tile(tile), dim=(d.nworld, tile.adr.size),
+                      inputs=[m.qLD_block_adr, d.M64, tile.elemid, tile.adr], outputs=[d.qLD64],
+                      block_dim=m.block_dim.cholesky_factorize)
+  if d.qLD64.shape[1] <= m.qLD_block_total:
+    return
+  L = d.qLD64[:, m.qLD_block_total:]
+  wp.copy(L, d.M64)
+  levels = m.qLD_level_offsets_host
+  targets = m.qLD_factor_target_offsets_host
+  for level in reversed(range(len(levels) - 1)):
+    wp.launch(_factor_owned, dim=(d.nworld, targets[level + 1] - targets[level]),
+              inputs=[m.qLD_factor_elem, m.qLD_factor_target_elem, m.qLD_factor_target_adr, targets[level]],
+              outputs=[L])
+    wp.launch(_factor_multipliers, dim=(d.nworld, levels[level + 1] - levels[level]),
+              inputs=[m.M_rownnz, m.M_rowadr, m.qLD_all_updates, levels[level]], outputs=[L])
+  wp.launch(_factor_diag, dim=(d.nworld, m.nv), inputs=[m.M_rownnz, m.M_rowadr, L], outputs=[d.qLDiagInv64])
+
+
+@wp.kernel
+def _promote(y: wp.array2d[float], out: wp.array2d[wp.float64]):
+  w, i = wp.tid()
+  out[w, i] = wp.float64(y[w, i])
+
+
+@cache_kernel
+def _demote(masked: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(done: wp.array[bool], x: wp.array2d[wp.float64], out: wp.array2d[float]):
+    w, i = wp.tid()
+    if wp.static(masked):
+      if done[w]:
+        return
+    out[w, i] = float(x[w, i])
+  return kernel
+
+
+@cache_kernel
+def _solve_small(size: int, masked: bool, tree_masked: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(treeid: wp.array[int], blockadr: wp.array[int], blocks: wp.array[int],
+             D: wp.array2d[wp.float64], L: wp.array2d[wp.float64], y: wp.array2d[wp.float64],
+             done: wp.array[bool], active: wp.array2d[int], x: wp.array2d[wp.float64]):
+    w, block = wp.tid()
+    if wp.static(masked):
+      if done[w]:
+        return
+    start = blocks[block]
+    if wp.static(tree_masked):
+      if active[w, treeid[start]] == 0:
+        for i in range(wp.static(size)):
+          x[w, start + i] = wp.float64(0.0)
+        return
+    adr = blockadr[start]
+    if adr == Q_LD_BLOCK_COMPACT:
+      for i in range(wp.static(size)):
+        x[w, start + i] = D[w, start + i] * y[w, start + i]
+    else:
+      for i in range(wp.static(size)):
+        value = y[w, start + i]
+        for k in range(i):
+          value -= L[w, adr + k * size + i] * x[w, start + k]
+        x[w, start + i] = value / L[w, adr + i * size + i]
+      for n in range(wp.static(size)):
+        i = size - n - 1
+        value = x[w, start + i]
+        for k in range(i + 1, size):
+          value -= L[w, adr + i * size + k] * x[w, start + k]
+        x[w, start + i] = value / L[w, adr + i * size + i]
+  return kernel
+
+
+@cache_kernel
+def _solve_tile(tile, masked: bool, tree_masked: bool):
+  size = tile.size
+  area = size * size
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(treeid: wp.array[int], blockadr: wp.array[int], blocks: wp.array[int],
+             L: wp.array2d[wp.float64], y: wp.array2d[wp.float64], done: wp.array[bool],
+             active: wp.array2d[int], x: wp.array2d[wp.float64]):
+    w, block = wp.tid()
+    if wp.static(masked):
+      if done[w]:
+        return
+    start = blocks[block]
+    if wp.static(tree_masked):
+      if active[w, treeid[start]] == 0:
+        wp.tile_store(x[w], wp.tile_zeros(shape=(size,), dtype=wp.float64), offset=(start,))
+        return
+    factor = wp.tile_reshape(wp.tile_load(L[w], shape=(area,), offset=(blockadr[start],)), (size, size))
+    rhs = wp.tile_load(y[w], shape=(size,), offset=(start,))
+    sol = wp.tile_cholesky_solve(factor, rhs, fill_mode="upper")
+    wp.tile_store(x[w], sol, offset=(start,))
+  return kernel
+
+
+@cache_kernel
+def _solve_sparse(nv: int, nlevels: int, masked: bool, tree_masked: bool):
+  @wp.func_native(snippet="WP_TILE_SYNC();")
+  def sync():
+    pass
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(blockadr: wp.array[int], L: wp.array2d[wp.float64], D: wp.array2d[wp.float64],
+             updates: wp.array[wp.vec3i], target_update: wp.array[int], target_adr: wp.array[int],
+             offsets: wp.array[int], y: wp.array2d[wp.float64], done: wp.array[bool],
+             active: wp.array[int], x: wp.array2d[wp.float64]):
+    w, tid = wp.tid()
+    width = wp.block_dim()
+    if wp.static(masked):
+      if done[w]:
+        return
+    if wp.static(tree_masked):
+      if active[w] == 0:
+        for i in range(tid, wp.static(nv), width):
+          if blockadr[i] == Q_LD_BLOCK_SPARSE:
+            x[w, i] = wp.float64(0.0)
+        return
+    for i in range(tid, wp.static(nv), width):
+      if blockadr[i] == Q_LD_BLOCK_SPARSE:
+        x[w, i] = y[w, i]
+    sync()
+    for n in range(wp.static(nlevels)):
+      level = wp.static(nlevels) - 1 - n
+      for segment in range(offsets[level] + tid, offsets[level + 1], width):
+        begin = target_adr[segment]
+        target = updates[target_update[begin]][0]
+        total = wp.float64(0.0)
+        for j in range(begin, target_adr[segment + 1]):
+          update = updates[target_update[j]]
+          total += L[w, update[2]] * x[w, update[1]]
+        x[w, target] = x[w, target] - total
+      sync()
+    for i in range(tid, wp.static(nv), width):
+      if blockadr[i] == Q_LD_BLOCK_SPARSE:
+        x[w, i] = x[w, i] * D[w, i]
+    sync()
+    for level in range(wp.static(nlevels)):
+      group = wp.static(nlevels) + level
+      for segment in range(offsets[group] + tid, offsets[group + 1], width):
+        begin = target_adr[segment]
+        target = updates[target_update[begin]][1]
+        total = wp.float64(0.0)
+        for j in range(begin, target_adr[segment + 1]):
+          update = updates[target_update[j]]
+          total += L[w, update[2]] * x[w, update[0]]
+        x[w, target] = x[w, target] - total
+      sync()
+  return kernel
+
+
+def solve_m(m, d, x, y, done=None, tree_active=None, sparse_active=None):
+  masked, tree_masked = done is not None, tree_active is not None
+  sparse_masked = sparse_active is not None
+  wp.launch(_promote, dim=(d.nworld, m.nv), inputs=[y], outputs=[d.solve_m64_rhs])
+  rhs, out = d.solve_m64_rhs, d.solve_m64_x
+  for tile in m.M_tiles:
+    args = [m.dof_treeid, m.qLD_block_adr, tile.adr]
+    if tile.elemid.size == 0:
+      wp.launch(_solve_small(tile.size, masked, tree_masked), dim=(d.nworld, tile.adr.size),
+                inputs=args + [d.qLDiagInv64, d.qLD64, rhs, done, tree_active], outputs=[out],
+                block_dim=m.block_dim.small_cholesky)
+    else:
+      width = m.block_dim.cholesky_solve if tile.size <= 40 else 32
+      wp.launch_tiled(_solve_tile(tile, masked, tree_masked), dim=(d.nworld, tile.adr.size),
+                      inputs=args + [d.qLD64, rhs, done, tree_active], outputs=[out], block_dim=width)
+  if d.qLD64.shape[1] > m.qLD_block_total:
+    width = m.block_dim.solve_LD_sparse_fused if wp.get_device().is_cuda else 1
+    wp.launch(_solve_sparse(m.nv, len(m.qLD_updates), masked, sparse_masked),
+              dim=(d.nworld, width),
+              inputs=[m.qLD_block_adr, d.qLD64[:, m.qLD_block_total:], d.qLDiagInv64,
+                      m.qLD_all_updates, m.qLD_solve_target_update, m.qLD_solve_target_adr,
+                      m.qLD_solve_target_offsets, rhs, done, sparse_active],
+              outputs=[out], block_dim=width)
+  wp.launch(_demote(masked), dim=(d.nworld, m.nv), inputs=[done, out], outputs=[x])
+
+
+@cache_kernel
+def _solve_batched_block(size: int, masked: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(blockadr: wp.array[int], blocks: wp.array[int], D: wp.array2d[wp.float64],
+             L: wp.array2d[wp.float64], y: wp.array3d[float], mask: wp.array[bool],
+             x: wp.array3d[wp.float64]):
+    w, r, block = wp.tid()
+    if wp.static(masked):
+      if not mask[w]:
+        return
+    start = blocks[block]
+    adr = blockadr[start]
+    if adr == Q_LD_BLOCK_COMPACT:
+      for i in range(wp.static(size)):
+        x[w, r, start + i] = D[w, start + i] * wp.float64(y[w, r, start + i])
+    else:
+      for i in range(wp.static(size)):
+        value = wp.float64(y[w, r, start + i])
+        for k in range(i):
+          value -= L[w, adr + k * size + i] * x[w, r, start + k]
+        x[w, r, start + i] = value / L[w, adr + i * size + i]
+      for n in range(wp.static(size)):
+        i = size - n - 1
+        value = x[w, r, start + i]
+        for k in range(i + 1, size):
+          value -= L[w, adr + i * size + k] * x[w, r, start + k]
+        x[w, r, start + i] = value / L[w, adr + i * size + i]
+  return kernel
+
+
+@cache_kernel
+def _solve_batched_sparse(nv: int, nlevels: int, masked: bool):
+  @wp.func_native(snippet="WP_TILE_SYNC();")
+  def sync():
+    pass
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(blockadr: wp.array[int], L: wp.array2d[wp.float64], D: wp.array2d[wp.float64],
+             updates: wp.array[wp.vec3i], target_update: wp.array[int], target_adr: wp.array[int],
+             offsets: wp.array[int], y: wp.array3d[float], mask: wp.array[bool],
+             x: wp.array3d[wp.float64]):
+    w, r, tid = wp.tid()
+    width = wp.block_dim()
+    if wp.static(masked):
+      if not mask[w]:
+        return
+    for i in range(tid, wp.static(nv), width):
+      if blockadr[i] == Q_LD_BLOCK_SPARSE:
+        x[w, r, i] = wp.float64(y[w, r, i])
+    sync()
+    for n in range(wp.static(nlevels)):
+      level = wp.static(nlevels) - 1 - n
+      for segment in range(offsets[level] + tid, offsets[level + 1], width):
+        begin = target_adr[segment]
+        target = updates[target_update[begin]][0]
+        total = wp.float64(0.0)
+        for j in range(begin, target_adr[segment + 1]):
+          update = updates[target_update[j]]
+          total += L[w, update[2]] * x[w, r, update[1]]
+        x[w, r, target] = x[w, r, target] - total
+      sync()
+    for i in range(tid, wp.static(nv), width):
+      if blockadr[i] == Q_LD_BLOCK_SPARSE:
+        x[w, r, i] = x[w, r, i] * D[w, i]
+    sync()
+    for level in range(wp.static(nlevels)):
+      group = wp.static(nlevels) + level
+      for segment in range(offsets[group] + tid, offsets[group + 1], width):
+        begin = target_adr[segment]
+        target = updates[target_update[begin]][1]
+        total = wp.float64(0.0)
+        for j in range(begin, target_adr[segment + 1]):
+          update = updates[target_update[j]]
+          total += L[w, update[2]] * x[w, r, update[0]]
+        x[w, r, target] = x[w, r, target] - total
+      sync()
+  return kernel
+
+
+@cache_kernel
+def _demote_batched(masked: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(mask: wp.array[bool], x: wp.array3d[wp.float64], out: wp.array3d[float]):
+    w, r, i = wp.tid()
+    if wp.static(masked):
+      if not mask[w]:
+        return
+    out[w, r, i] = float(x[w, r, i])
+  return kernel
+
+
+def solve_m_batched(m, d, x, y, workspace, world_mask=None):
+  masked = world_mask is not None
+  nrhs = y.shape[1]
+  for tile in m.M_tiles:
+    wp.launch(_solve_batched_block(tile.size, masked), dim=(d.nworld, nrhs, tile.adr.size),
+              inputs=[m.qLD_block_adr, tile.adr, d.qLDiagInv64, d.qLD64, y, world_mask],
+              outputs=[workspace], block_dim=m.block_dim.small_cholesky)
+  if d.qLD64.shape[1] > m.qLD_block_total:
+    width = m.block_dim.solve_LD_sparse_fused if wp.get_device().is_cuda else 1
+    wp.launch(_solve_batched_sparse(m.nv, len(m.qLD_updates), masked), dim=(d.nworld, nrhs, width),
+              inputs=[m.qLD_block_adr, d.qLD64[:, m.qLD_block_total:], d.qLDiagInv64,
+                      m.qLD_all_updates, m.qLD_solve_target_update, m.qLD_solve_target_adr,
+                      m.qLD_solve_target_offsets, y, world_mask], outputs=[workspace], block_dim=width)
+  wp.launch(_demote_batched(masked), dim=(d.nworld, nrhs, m.nv),
+            inputs=[world_mask, workspace], outputs=[x])
