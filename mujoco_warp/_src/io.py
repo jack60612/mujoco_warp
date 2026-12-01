@@ -3122,7 +3122,7 @@ def put_data(
   # qLD = [packed block Cholesky | nC LDL region]. Block factors store their upper Cholesky
   # packed; the LDL region (present iff some block is sparse) holds MuJoCo's full L'DL factor (only
   # its sparse-block entries are read by the solve).
-  qLD = np.zeros(qld_total, dtype=np.float32)
+  qLD = np.zeros(qld_total, dtype=np.float64)
   if lay["total"]:
     Mfull = np.zeros((mjm.nv, mjm.nv))
     mujoco.mju_sym2dense(Mfull, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
@@ -3137,6 +3137,9 @@ def put_data(
   if lay["has_sparse"]:
     qLD[lay["total"] :] = mjd.qLD
   d.qLD = wp.array(np.full((nworld, qld_total), qLD), dtype=float)
+  d.M64 = wp.array(np.tile(mjd.M, (nworld, 1)), dtype=wp.float64)
+  d.qLD64 = wp.array(np.full((nworld, qld_total), qLD, dtype=np.float64), dtype=wp.float64)
+  d.qLDiagInv64 = wp.array(np.tile(mjd.qLDiagInv, (nworld, 1)), dtype=wp.float64)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
   _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc)

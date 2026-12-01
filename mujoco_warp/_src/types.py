@@ -955,6 +955,7 @@ vec5 = vec5f
 vec6 = vec6f
 vec8 = vec8f
 vec10 = vec10f
+vec10d = wp.types.vector(length=10, dtype=wp.float64)
 vec11 = vec11f
 vec12 = vec12f
 vec16 = vec16f
@@ -2770,6 +2771,12 @@ class Data:
   M: array("nworld", "nC", float)
   qLD: array("nworld", "qld_total", float)
   qLDiagInv: array("nworld", "nv", float)
+  crb64: array("nworld", "nbody", vec10d)
+  M64: array("nworld", "nC", wp.float64)
+  qLD64: array("nworld", "qld_total", wp.float64)
+  qLDiagInv64: array("nworld", "nv", wp.float64)
+  solve_m64_rhs: array("nworld", "nv", wp.float64)
+  solve_m64_x: array("nworld", "nv", wp.float64)
   tree_awake: array("nworld", "ntree", int)
   body_awake: array("nworld", "nbody", int)
   body_awake_ind: array("nworld", "nbody", int)

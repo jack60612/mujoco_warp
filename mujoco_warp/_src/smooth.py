@@ -19,6 +19,7 @@ from typing import NamedTuple, Optional
 import warp as wp
 
 from mujoco_warp._src import math
+from mujoco_warp._src import mass_f64
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.types import M_SPARSE_LEVEL_WIDTH_MIN
@@ -1133,6 +1134,7 @@ def crb(m: Model, d: Data):
     inputs=[m.dof_bodyid, m.dof_parentid, m.dof_armature, m.M_rownnz, m.M_rowadr, d.cdof, d.crb],
     outputs=[d.M],
   )
+  mass_f64.assemble(m, d)
 
 
 @wp.kernel
@@ -1236,6 +1238,7 @@ def tendon_armature(m: Model, d: Data):
   pair atomics would reserve deterministic scatter records, which captured graphs sort in full on
   every replay.
   """
+  mass_f64.tendon_armature(m, d)
   if bool(m.opt.deterministic & DeterminismType.ATOMICS) or _deterministic_launch(_tendon_armature):
     if m.ten_J_pair_madr.size:
       wp.launch(
