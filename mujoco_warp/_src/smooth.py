@@ -4235,16 +4235,16 @@ def _solve_LD_subtree_init(masked: bool, tree_masked: bool):
     sparse_active: wp.array[int],
     x: wp.array2d[float],
   ):
-    i = wp.tid()
+    worldid, i = wp.tid()
     if wp.static(masked):
-      if done[0]:
+      if done[worldid]:
         return
     if block_adr[i] == Q_LD_BLOCK_SPARSE:
       if wp.static(tree_masked):
-        if sparse_active[0] == 0:
-          x[0, i] = 0.0
+        if sparse_active[worldid] == 0:
+          x[worldid, i] = 0.0
           return
-      x[0, i] = y[0, i]
+      x[worldid, i] = y[worldid, i]
 
   return kernel
 
@@ -4268,13 +4268,13 @@ def _solve_LD_subtree_phase(nv: int, nlevels: int, phase: int, masked: bool, tre
     trunk: int,
     x: wp.array2d[float],
   ):
-    block, tid = wp.tid()
+    worldid, block, tid = wp.tid()
     width = wp.block_dim()
     if wp.static(masked):
-      if done[0]:
+      if done[worldid]:
         return
     if wp.static(tree_masked):
-      if sparse_active[0] == 0:
+      if sparse_active[worldid] == 0:
         return
     if wp.static(phase == 1):
       block = trunk
@@ -4285,11 +4285,11 @@ def _solve_LD_subtree_phase(nv: int, nlevels: int, phase: int, masked: bool, tre
         end = offsets[block * (wp.static(nlevels) + 1) + level + 1]
         if start != end:
           for j in range(start + tid, end, width):
-            _solve_LD_sparse_update_fn(L, x, updates[j], 0, True, x)  # kernel_analyzer: ignore[atomic]
+            _solve_LD_sparse_update_fn(L, x, updates[j], worldid, True, x)  # kernel_analyzer: ignore[atomic]
           _syncthreads()
     if wp.static(phase == 1):
       for i in range(tid, wp.static(nv), width):
-        _solve_LD_sparse_diag_fn(block_adr, D, x, 0, i, x)
+        _solve_LD_sparse_diag_fn(block_adr, D, x, worldid, i, x)
       _syncthreads()
     if wp.static(phase != 0):
       for level in range(wp.static(nlevels)):
@@ -4297,7 +4297,7 @@ def _solve_LD_subtree_phase(nv: int, nlevels: int, phase: int, masked: bool, tre
         end = offsets[block * (wp.static(nlevels) + 1) + level + 1]
         if start != end:
           for j in range(start + tid, end, width):
-            _solve_LD_sparse_update_fn(L, x, updates[j], 0, False, x)  # kernel_analyzer: ignore[atomic]
+            _solve_LD_sparse_update_fn(L, x, updates[j], worldid, False, x)  # kernel_analyzer: ignore[atomic]
           _syncthreads()
 
   return kernel
@@ -4353,17 +4353,17 @@ def _solve_LD_sparse(
     )
     return
 
-  if wp.get_device().is_cuda and d.nworld == 1 and layout.subtree_count:
+  if wp.get_device().is_cuda and layout.subtree_count:
     wp.launch(
       _solve_LD_subtree_init(masked, tree_masked),
-      dim=m.nv,
+      dim=(d.nworld, m.nv),
       inputs=[layout.block_adr, y, done, sparse_active],
       outputs=[x],
     )
     for phase, blocks, width in ((0, layout.subtree_count, 256), (1, 1, 1024), (2, layout.subtree_count, 256)):
       wp.launch(
         _solve_LD_subtree_phase(m.nv, nlevels, phase, masked, tree_masked),
-        dim=(blocks, width),
+        dim=(d.nworld, blocks, width),
         inputs=[
           layout.subtree_updates, layout.subtree_offsets, layout.block_adr, L, D, done, sparse_active,
           layout.subtree_count,
