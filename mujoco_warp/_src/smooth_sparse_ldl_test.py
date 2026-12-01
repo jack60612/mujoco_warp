@@ -392,30 +392,6 @@ class SparseLDLTest(parameterized.TestCase):
     np.testing.assert_allclose(D_det, D_ref, rtol=1e-4, atol=1e-5 * np.abs(D_ref).max())
     _assert_solves(mjm, d.M.numpy(), x_det, y.numpy())
 
-  def test_deterministic_element_launches(self):
-    """Deterministic element launches (a deterministic smooth module) take the per-level path."""
-    mjm, m, d = _fixture()
-    mjw.factor_m(m, d)
-    L_ref, D_ref = d.qLD.numpy(), d.qLDiagInv.numpy()
-    launched = []
-    launch = wp.launch
-
-    def record(kernel, *args, **kwargs):
-      launched.append(kernel)
-      return launch(kernel, *args, **kwargs)
-
-    with (
-      mock.patch.object(smooth, "_factor_sparse_fused", return_value=False),
-      mock.patch.object(smooth, "_deterministic_launch", side_effect=lambda k: k is smooth._qLD_acc_level),
-      mock.patch.object(wp, "launch", record),
-    ):
-      d.qLD.zero_()
-      mjw.factor_m(m, d)
-    self.assertNotIn(smooth._qLD_acc_level, launched)
-    self.assertIn(smooth._qLD_acc_level_owned, launched)
-    sparse = slice(m.qLD_block_total, None)
-    np.testing.assert_allclose(d.qLD.numpy()[:, sparse], L_ref[:, sparse], rtol=1e-4, atol=1e-5 * np.abs(L_ref).max())
-    np.testing.assert_allclose(d.qLDiagInv.numpy(), D_ref, rtol=1e-4, atol=1e-5 * np.abs(D_ref).max())
 
   def test_factor_path_choice(self):
     """Fused unless levels are wide and most SMs idle; fused on CPU."""

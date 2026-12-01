@@ -216,6 +216,50 @@ class SmoothTest(parameterized.TestCase):
 
     _assert_eq(d.M.numpy()[0], mjd.M, "M")
 
+  def test_mass_solve_preserves_small_parent_inertia(self):
+    """A small parent inertia must not disappear into a heavy child during assembly."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body>
+          <inertial pos="0 0 0" mass="1" diaginertia="1e-9 1e-9 1e-9"/>
+          <joint type="hinge" axis="0 0 1"/>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint type="hinge" axis="0 0 1"/>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mjw.crb(m, d)
+    mjw.factor_m(m, d)
+    rhs = wp.array([[1.0, 0.0]], dtype=float)
+    result = wp.zeros_like(rhs)
+    mjw.solve_m(m, d, result, rhs)
+    expected = np.zeros((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, np.array([[1.0, 0.0]]))
+    np.testing.assert_allclose(result.numpy(), expected, rtol=1e-5)
+
+  def test_mass_solve_compact_free_body(self):
+    """The compact free-joint rows must each retain their own diagonal."""
+    xml = """
+    <mujoco><worldbody><body>
+      <freejoint/><geom type="sphere" size=".1" mass=".15"/>
+    </body></worldbody></mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mjw.crb(m, d)
+    mjw.factor_m(m, d)
+    values = np.array([[1., 2., 3., 4., 5., 6.]])
+    rhs = wp.array(values.astype(np.float32), dtype=float)
+    result = wp.zeros_like(rhs)
+    mjw.solve_m(m, d, result, rhs)
+    expected = np.zeros((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, values)
+    np.testing.assert_allclose(result.numpy(), expected, rtol=1e-5)
+
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_factor_m(self, jacobian):
     """Tests factor_m."""
