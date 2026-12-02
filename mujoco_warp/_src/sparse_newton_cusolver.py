@@ -207,7 +207,7 @@ class Solver:
           wp.launch(_reset_refinement, dim=1, inputs=[world], outputs=[self.refine_count])
           def update_state(advance):
             wp.launch(_residual, dim=size, inputs=[world, nefc, h, self.original, x],
-                      outputs=[self.rhs, self.residual64])
+                      outputs=[self.rhs, self.residual64], block_dim=32)
             wp.launch_tiled(_refinement_state, dim=1,
                             inputs=[world, advance, nefc, self.residual64, self.original, self.info],
                             outputs=[self.refine_count, self.refine_active, overflow], block_dim=256)
