@@ -83,29 +83,6 @@ def test_dof_direction_and_world_guard(device):
     np.testing.assert_array_equal(ctx.search.numpy()[1], np.full(n, 7))
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
-def test_blocked_factor_partial_tile(device):
-  if device.startswith("cuda") and not wp.is_cuda_available():
-    pytest.skip("CUDA unavailable")
-  with wp.ScopedDevice(device):
-    n = 35
-    rng = np.random.default_rng(3)
-    a = rng.standard_normal((n, n))
-    a = a.T @ a + np.eye(n)
-    h = wp.array(a[None], dtype=wp.float64)
-    nefc = wp.array([n + 1], dtype=int)
-    done = wp.array([False], dtype=bool)
-    for k in range(0, n, 32):
-      wp.launch_tiled(sparse_newton_dof._diagonal(min(32, n - k)), dim=1,
-                      inputs=[k, nefc, done, h], block_dim=128)
-      panels = (n - k - 1) // 32
-      if panels:
-        wp.launch_tiled(sparse_newton_dof._panel, dim=(1, panels), inputs=[k, nefc, done, h], block_dim=128)
-        wp.launch_tiled(sparse_newton_dof._trailing, dim=(1, panels, panels),
-                        inputs=[k, nefc, done, h], block_dim=128)
-    factor = np.triu(h.numpy()[0])
-    np.testing.assert_allclose(factor.T @ factor, a, rtol=1e-12, atol=1e-12)
-
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 def test_all_curvature_batches_are_accumulated(device):

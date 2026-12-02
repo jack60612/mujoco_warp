@@ -18,9 +18,9 @@ The Schur workspace is reused in-place for H and its upper Cholesky factor.
 Only worlds whose constraint count exceeds the workspace dimension are touched.
 """
 
-from functools import lru_cache
-
 import warp as wp
+
+from mujoco_warp._src import newton_cholesky64
 
 wp.set_module_options({"enable_backward": False})
 
@@ -99,65 +99,13 @@ def _accumulate(nefc: wp.array[int], done: wp.array[bool], cj: wp.array3d[wp.flo
   wp.tile_store(h[world], out, offset=(i, j))
 
 
-@lru_cache(maxsize=None)
-def _diagonal(block: int):
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(k: int, nefc: wp.array[int], done: wp.array[bool], h: wp.array3d[wp.float64]):
-    world = wp.tid()
-    if done[world] or nefc[world] <= h.shape[1]:
-      return
-    a = wp.tile_load(h[world], shape=(block, block), offset=(k, k), storage="shared")
-    wp.tile_cholesky_inplace(a, fill_mode="upper")
-    wp.tile_store(h[world], a, offset=(k, k))
-  return kernel
-
-
-@wp.kernel(module="unique", enable_backward=False, module_options={"enable_mathdx_gemm": False})
-def _panel(k: int, nefc: wp.array[int], done: wp.array[bool], h: wp.array3d[wp.float64]):
-  world, col = wp.tid()
-  if done[world] or nefc[world] <= h.shape[1]:
-    return
-  j = k + 32 * (col + 1)
-  diag = wp.tile_load(h[world], shape=(32, 32), offset=(k, k), storage="shared")
-  panel = wp.tile_load(h[world], shape=(32, 32), offset=(k, j), storage="shared")
-  wp.tile_lower_solve_inplace(wp.tile_transpose(diag), panel)
-  wp.tile_store(h[world], panel, offset=(k, j))
-
-
-@wp.kernel(module="unique", enable_backward=False, module_options={"enable_mathdx_gemm": False})
-def _trailing(k: int, nefc: wp.array[int], done: wp.array[bool], h: wp.array3d[wp.float64]):
-  world, row, col = wp.tid()
-  if done[world] or nefc[world] <= h.shape[1] or row > col:
-    return
-  i = k + 32 * (row + 1)
-  j = k + 32 * (col + 1)
-  left = wp.tile_load(h[world], shape=(32, 32), offset=(k, i), storage="shared")
-  right = wp.tile_load(h[world], shape=(32, 32), offset=(k, j), storage="shared")
-  out = wp.tile_load(h[world], shape=(32, 32), offset=(i, j), storage="shared")
-  wp.tile_matmul(wp.tile_transpose(left), right, out, alpha=-1.0)
-  wp.tile_store(h[world], out, offset=(i, j))
 
 
 @wp.kernel
-def _solve(
-  nefc: wp.array[int], done: wp.array[bool], h: wp.array3d[wp.float64],
-  grad: wp.array2d[float], x: wp.array2d[wp.float64],
-):
-  world = wp.tid()
-  n = h.shape[1]
-  if done[world] or nefc[world] <= n:
-    return
-  for i in range(n):
-    v = wp.float64(grad[world, i])
-    for j in range(i):
-      v -= h[world, j, i] * x[world, j]
-    x[world, i] = v / h[world, i, i]
-  for ii in range(n):
-    i = n - ii - 1
-    v = x[world, i]
-    for j in range(i + 1, n):
-      v -= h[world, i, j] * x[world, j]
-    x[world, i] = v / h[world, i, i]
+def _copy_grad(nefc: wp.array[int], done: wp.array[bool], grad: wp.array2d[float], rhs: wp.array2d[wp.float64]):
+  world, i = wp.tid()
+  if not done[world] and nefc[world] > rhs.shape[1]:
+    rhs[world, i] = wp.float64(grad[world, i])
 
 
 @wp.kernel
@@ -187,7 +135,6 @@ def update(m, d, ctx):
   n = ctx.sparse_schur.shape[1]
   if n != m.nv:
     return  # nefc cannot exceed njmax when the workspace is smaller than nv
-  args = [d.nefc, ctx.done, ctx.sparse_schur]
   wp.launch(
     _init_metric, dim=(d.nworld, n, n),
     inputs=[d.nefc, ctx.done, m.efm_qH_rowadr, m.efm_qH_rownnz, m.efm_qH_colind, d.efm_qH64],
@@ -213,14 +160,8 @@ def update(m, d, ctx):
   else:
     for _ in range(0, d.njmax, 128):
       accumulate_batch()
-  for k in range(0, n, 32):
-    block = min(32, n - k)
-    wp.launch_tiled(_diagonal(block), dim=d.nworld, inputs=[k, *args], block_dim=128)
-    panels = (n - k - 1) // 32
-    if panels:
-      wp.launch_tiled(_panel, dim=(d.nworld, panels), inputs=[k, *args], block_dim=128)
-      wp.launch_tiled(_trailing, dim=(d.nworld, panels, panels), inputs=[k, *args], block_dim=128)
-  wp.launch(_solve, dim=d.nworld, inputs=[d.nefc, ctx.done, ctx.sparse_schur, ctx.grad], outputs=[ctx.sparse_coeff])
+  wp.launch(_copy_grad, dim=(d.nworld, n), inputs=[d.nefc, ctx.done, ctx.grad], outputs=[ctx.sparse_coeff])
+  newton_cholesky64.factor_solve(d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, dof=True)
   wp.launch_tiled(
     _direction, dim=d.nworld,
     inputs=[d.nefc, ctx.done, ctx.sparse_coeff, ctx.grad],
