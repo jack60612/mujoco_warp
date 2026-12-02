@@ -521,22 +521,31 @@ def factor_blocks(m, d, matrix, factor, diag):
                       block_dim=m.block_dim.cholesky_factorize)
 
 
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _inverse_sync():
+  ...
+
+
 @wp.kernel
-def _inverse_build(start: int, tasks: wp.array[int], rows: wp.array[int], rowadr: wp.array[int],
+def _inverse_build(start: int, groups: wp.array[wp.vec3i], rowadr: wp.array[int],
                    rownnz: wp.array[int], colind: wp.array[int], factor: wp.array2d[wp.float64],
                    inverse: wp.array2d[wp.float64]):
-  tid = wp.tid()
-  p = tasks[start + tid]
-  i = rows[p]
-  j = colind[p]
-  if i == j:
-    inverse[0, p] = wp.float64(1.0)
-  else:
-    total = wp.float64(0.0)
-    for q in range(p, rowadr[i] + rownnz[i] - 1):
-      k = colind[q]
-      total += factor[0, q] * inverse[0, rowadr[k] + p - rowadr[i]]
-    inverse[0, p] = -total
+  group, tid = wp.tid()
+  nodes = groups[start + group]
+  for r in range(3):
+    i = nodes[r]
+    if i >= 0:
+      for j in range(tid, rownnz[i], wp.block_dim()):
+        p = rowadr[i] + j
+        if colind[p] == i:
+          inverse[0, p] = wp.float64(1.0)
+        else:
+          total = wp.float64(0.0)
+          for q in range(p, rowadr[i] + rownnz[i] - 1):
+            k = colind[q]
+            total += factor[0, q] * inverse[0, rowadr[k] + j]
+          inverse[0, p] = -total
+    _inverse_sync()
 
 
 @cache_kernel
@@ -583,13 +592,13 @@ def _inverse_forward(masked: bool):
 
 
 def factor_inverse(m, d):
-  # Chain-closed rows share their ancestors as prefixes. Each depth reads
-  # only inverse entries from completed shallower rows.
+  # Each group is a non-branching chain of up to three rows. A block
+  # completes the shallower row before its descendants read it.
   offsets = m.efm_inverse_offsets_host
   for start, end in zip(offsets[:-1], offsets[1:]):
-    wp.launch(_inverse_build, dim=end - start,
-              inputs=[start, m.efm_inverse_task, m.efm_inverse_row, m.efm_qH_rowadr, m.efm_qH_rownnz,
-                      m.efm_qH_colind, d.efm_qHLD64], outputs=[d.efm_inverse64])
+    wp.launch_tiled(_inverse_build, dim=end - start,
+                    inputs=[start, m.efm_inverse_groups, m.efm_qH_rowadr, m.efm_qH_rownnz,
+                            m.efm_qH_colind, d.efm_qHLD64], outputs=[d.efm_inverse64], block_dim=128)
 
 
 def solve_inverse(m, d, x, y, done, sparse_active):

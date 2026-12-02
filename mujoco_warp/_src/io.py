@@ -1800,14 +1800,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   # A chain-closed factor admits an inverse with the same pattern.  Check the
   # entire symbolic pattern, not a model name: arbitrary coupled graphs need
   # the ordinary sparse solve instead.
-  inv_row = inv_task = inv_colrow = inv_perm = np.zeros(0, dtype=np.int32)
+  inv_row = inv_colrow = inv_perm = np.zeros(0, dtype=np.int32)
+  inv_groups = np.zeros((0, 3), dtype=np.int32)
   inv_colptr = np.zeros(0, dtype=np.int32)
   m.efm_inverse_offsets_host = ()
   if m.efm_qH_coupled and mjm.nv >= 1024 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
     rn = np.asarray(efm_lay["rownnz"], dtype=np.int32)
     ra = np.asarray(efm_lay["rowadr"], dtype=np.int32)
     ci = np.asarray(efm_lay["colind"], dtype=np.int32)
-    depth = np.zeros(mjm.nv, dtype=np.int32)
+    parents = np.full(mjm.nv, -1, dtype=np.int32)
     chain = True
     for i in range(mjm.nv):
       row = ci[ra[i] : ra[i] + rn[i]]
@@ -1821,16 +1822,29 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         ):
           chain = False
           break
-        depth[i] = depth[parent] + 1
+        parents[i] = parent
     if chain:
       inv_row = np.repeat(np.arange(mjm.nv, dtype=np.int32), rn)
-      inv_task = np.argsort(depth[inv_row], kind="stable").astype(np.int32)
-      m.efm_inverse_offsets_host = tuple(int(x) for x in np.r_[0, np.cumsum(np.bincount(depth[inv_row]))])
+      children = np.bincount(parents[parents >= 0], minlength=mjm.nv)
+      group_for = np.empty(mjm.nv, dtype=np.int32)
+      groups, group_depth = [], []
+      for i, parent in enumerate(parents):
+        if parent >= 0 and children[parent] == 1 and len(groups[group_for[parent]]) < 3:
+          group_for[i] = group_for[parent]
+          groups[group_for[i]].append(i)
+        else:
+          group_for[i] = len(groups)
+          groups.append([i])
+          group_depth.append(0 if parent < 0 else group_depth[group_for[parent]] + 1)
+      order = np.argsort(group_depth, kind="stable")
+      inv_groups = np.full((len(groups), 3), -1, dtype=np.int32)
+      for j, group in enumerate(order):
+        inv_groups[j, :len(groups[group])] = groups[group]
+      m.efm_inverse_offsets_host = tuple(int(x) for x in np.r_[0, np.cumsum(np.bincount(group_depth))])
       inv_perm = np.argsort(ci, kind="stable").astype(np.int32)
       inv_colrow = inv_row[inv_perm]
       inv_colptr = np.r_[0, np.cumsum(np.bincount(ci, minlength=mjm.nv))].astype(np.int32)
-  m.efm_inverse_row = inv_row
-  m.efm_inverse_task = inv_task
+  m.efm_inverse_groups = inv_groups
   m.efm_inverse_colptr = inv_colptr
   m.efm_inverse_colrow = inv_colrow
   m.efm_inverse_perm = inv_perm
@@ -2139,7 +2153,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nten_J_pair_adr": len(m.ten_J_pair_adr),
       "nten_J_pair_madr": len(m.ten_J_pair_madr),
       "nefm_qH": len(m.efm_qH_colind),
-      "nefm_inverse": len(m.efm_inverse_row),
+      "nefm_inverse": len(m.efm_inverse_perm),
+      "nefm_inverse_groups": len(m.efm_inverse_groups),
       "nefm_inverse_colptr": len(m.efm_inverse_colptr),
       "nefm_qH_plus_1": len(m.efm_qH_ten_adr),
       "nefm_qH_ten_pair": len(m.efm_qH_ten_pair),
