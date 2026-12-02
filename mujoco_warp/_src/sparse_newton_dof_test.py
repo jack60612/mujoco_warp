@@ -113,6 +113,12 @@ def test_sparse_jtb_matches_original_with_duplicate_dofs(device):
               inputs=[nefc, done, rownnz, rowadr, colind, jac, beta, count, offset, entries], outputs=[actual])
     wp.launch(_reference_jtb, dim=(1, 4), inputs=[nefc, rownnz, rowadr, colind, jac, beta], outputs=[expected])
     np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+    # A captured update can see fewer rows than the cached transpose.
+    nefc.assign([2])
+    wp.launch(solver._sparse_newton_jtb, dim=(1, 4),
+              inputs=[nefc, done, rownnz, rowadr, colind, jac, beta, count, offset, entries], outputs=[actual])
+    wp.launch(_reference_jtb, dim=(1, 4), inputs=[nefc, rownnz, rowadr, colind, jac, beta], outputs=[expected])
+    np.testing.assert_array_equal(actual.numpy(), expected.numpy())
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
