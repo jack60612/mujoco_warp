@@ -4031,7 +4031,8 @@ def _sparse_newton_schur(
           value += wp.float64(weights[world, row, i]) * gram[world, r, c] * wp.float64(weights[world, col, j])
   if row == col:
     value += wp.float64(1.0)
-  schur[world, row, col] = value
+  # Store S transposed so residual threads read consecutive rows at each column.
+  schur[world, col, row] = value
   if col == 0:
     value = wp.float64(0.0)
     for i in range(6):
@@ -4053,7 +4054,7 @@ def _sparse_newton_factor(
   for j in range(n):
     diag = schur[world, j, j]
     for k in range(j):
-      v = schur[world, j, k]
+      v = schur[world, k, j]
       diag -= v * v
     if not wp.isfinite(diag) or diag <= wp.float64(0.0):
       wp.atomic_or(overflow, world, wp.static(OverflowType.NEWTON_REFINEMENT))
@@ -4062,19 +4063,19 @@ def _sparse_newton_factor(
     diag = wp.sqrt(diag)
     schur[world, j, j] = diag
     for i in range(j + 1, n):
-      value = schur[world, i, j]
+      value = schur[world, j, i]
       for k in range(j):
-        value -= schur[world, i, k] * schur[world, j, k]
-      schur[world, i, j] = value / diag
+        value -= schur[world, k, i] * schur[world, k, j]
+      schur[world, j, i] = value / diag
     value = coeff[world, j]
     for k in range(j):
-      value -= schur[world, j, k] * coeff[world, k]
+      value -= schur[world, k, j] * coeff[world, k]
     coeff[world, j] = value / diag
   for jj in range(n):
     j = n - 1 - jj
     value = coeff[world, j]
     for k in range(j + 1, n):
-      value -= schur[world, k, j] * coeff[world, k]
+      value -= schur[world, j, k] * coeff[world, k]
     coeff[world, j] = value / schur[world, j, j]
 
 

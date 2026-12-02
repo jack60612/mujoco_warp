@@ -20,6 +20,64 @@ from mujoco_warp._src import solver as newton_solver
 from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src.types import OverflowType
 
+@wp.kernel
+def _serial_residual(nefc: wp.array[int], h: wp.array3d[wp.float64], b: wp.array2d[wp.float64],
+                     x: wp.array2d[wp.float64], out: wp.array2d[wp.float64]):
+  row = wp.tid()
+  value = b[0, row]
+  for col in range(nefc[0]):
+    value -= h[0, row, col] * x[0, col]
+  out[0, row] = value
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
+def test_transposed_schur_and_serial_residual():
+  with wp.ScopedDevice("cuda:0"):
+    n = 65
+    rng = np.random.default_rng(12)
+    gram_host = rng.standard_normal((n, n))
+    indices_host = np.full((1, n, 6), -1, dtype=np.int32)
+    indices_host[0, :, 0] = np.arange(n)
+    weights_host = np.zeros((1, n, 6), dtype=np.float32)
+    weights_host[0, :, 0] = 1.0
+    nefc = wp.array([n], dtype=int)
+    done = wp.array([False], dtype=bool)
+    gram = wp.array(gram_host[None], dtype=wp.float64)
+    schur = wp.empty((1, n, n), dtype=wp.float64)
+    coeff = wp.empty((1, n), dtype=wp.float64)
+    jz = wp.array(np.ones((1, n), dtype=np.float32), dtype=float)
+    wp.launch(newton_solver._sparse_newton_schur, dim=(1, n, n),
+              inputs=[nefc, done, wp.array(indices_host, dtype=int), wp.array(weights_host, dtype=float), gram, jz],
+              outputs=[schur, coeff])
+    logical = gram_host.copy()
+    logical[np.diag_indices(n)] += 1.0
+    np.testing.assert_array_equal(schur.numpy()[0], logical.T)
+    original = wp.array(logical[None], dtype=wp.float64)
+    b = wp.array(rng.standard_normal((1, n)), dtype=wp.float64)
+    x = wp.array(rng.standard_normal((1, n)), dtype=wp.float64)
+    expected = wp.empty((1, n), dtype=wp.float64)
+    actual = wp.empty((1, n), dtype=wp.float64)
+    rhs = wp.empty((1, n), dtype=wp.float32)
+    wp.launch(_serial_residual, dim=n, inputs=[nefc, original, b, x], outputs=[expected])
+    wp.launch(sparse_newton_cusolver._residual, dim=n, inputs=[0, nefc, schur, b, x], outputs=[rhs, actual])
+    np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires cuSOLVER")
+def test_gpu_factor_uses_original_upper_triangle():
+  with wp.ScopedDevice("cuda:0"):
+    logical = np.array([[4., .2], [.2001, 3.]])
+    h = wp.array(logical.T[None].copy(), dtype=wp.float64)
+    x = wp.array([[1., 2.]], dtype=wp.float64)
+    nefc = wp.array([2], dtype=int)
+    done = wp.array([False], dtype=bool)
+    overflow = wp.zeros(1, dtype=int)
+    solver = sparse_newton_cusolver.Solver(1, 2)
+    solver.row_solve(nefc, done, h, x, overflow)
+    np.testing.assert_allclose(x.numpy()[0], np.linalg.solve(logical, [1., 2.]), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(solver.matrix.numpy().reshape(2, 2)[1, 0], .1, rtol=1e-6)
+    assert overflow.numpy()[0] == 0
+
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires cuSOLVER")
 def test_row_solve_graph_switch_and_failure():
@@ -83,7 +141,14 @@ def test_residual_failure_latches_flag():
     nefc = wp.array([2], dtype=int)
     info = wp.zeros((1, 4), dtype=int)
     overflow = wp.zeros(1, dtype=int)
-    wp.launch_tiled(sparse_newton_cusolver._check, dim=1, inputs=[0, nefc, h, b, x, info], outputs=[overflow], block_dim=256)
+    rhs = wp.empty((1, 2), dtype=wp.float32)
+    residual64 = wp.empty((1, 2), dtype=wp.float64)
+    count = wp.array([8], dtype=int)
+    active = wp.zeros(1, dtype=int)
+    wp.launch(sparse_newton_cusolver._residual, dim=2, inputs=[0, nefc, h, b, x],
+              outputs=[rhs, residual64])
+    wp.launch_tiled(sparse_newton_cusolver._refinement_state, dim=1,
+                    inputs=[0, False, nefc, residual64, b, info], outputs=[count, active, overflow], block_dim=256)
     assert overflow.numpy()[0] & OverflowType.NEWTON_REFINEMENT
 
 
@@ -122,3 +187,17 @@ def test_cpu_factor_failure_latches_flag():
     overflow = wp.zeros(1, dtype=int)
     wp.launch(newton_solver._sparse_newton_factor, dim=1, inputs=[nefc, done, h, x, overflow])
     assert overflow.numpy()[0] & OverflowType.NEWTON_REFINEMENT
+
+
+def test_cpu_factor_uses_original_lower_triangle():
+  with wp.ScopedDevice("cpu"):
+    # The logical matrix is nonsymmetric to distinguish its two triangles.
+    logical = np.array([[4., .9], [.2, 3.]])
+    h = wp.array(logical.T[None].copy(), dtype=wp.float64)
+    x = wp.array([[1., 2.]], dtype=wp.float64)
+    nefc = wp.array([2], dtype=int)
+    done = wp.array([False], dtype=bool)
+    overflow = wp.zeros(1, dtype=int)
+    wp.launch(newton_solver._sparse_newton_factor, dim=1, inputs=[nefc, done, h, x, overflow])
+    np.testing.assert_allclose(x.numpy()[0], np.linalg.solve([[4., .2], [.2, 3.]], [1., 2.]))
+    assert overflow.numpy()[0] == 0
