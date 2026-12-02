@@ -521,6 +521,86 @@ def factor_blocks(m, d, matrix, factor, diag):
                       block_dim=m.block_dim.cholesky_factorize)
 
 
+@wp.kernel
+def _inverse_build(start: int, tasks: wp.array[int], rows: wp.array[int], rowadr: wp.array[int],
+                   rownnz: wp.array[int], colind: wp.array[int], factor: wp.array2d[wp.float64],
+                   inverse: wp.array2d[wp.float64]):
+  tid = wp.tid()
+  p = tasks[start + tid]
+  i = rows[p]
+  j = colind[p]
+  if i == j:
+    inverse[0, p] = wp.float64(1.0)
+  else:
+    total = wp.float64(0.0)
+    for q in range(p, rowadr[i] + rownnz[i] - 1):
+      k = colind[q]
+      total += factor[0, q] * inverse[0, rowadr[k] + p - rowadr[i]]
+    inverse[0, p] = -total
+
+
+@cache_kernel
+def _inverse_transpose(masked: bool, tree_masked: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(colptr: wp.array[int], colrow: wp.array[int], perm: wp.array[int],
+             inverse: wp.array2d[wp.float64], y: wp.array2d[float], diag: wp.array2d[wp.float64],
+             done: wp.array[bool], active: wp.array[int], mid: wp.array2d[wp.float64]):
+    row, lane = wp.tid()
+    if wp.static(masked):
+      if done[0]:
+        return
+    if wp.static(tree_masked):
+      if active[0] == 0:
+        if lane == 0:
+          mid[0, row] = wp.float64(0.0)
+        return
+    total = wp.float64(0.0)
+    for j in range(colptr[row] + lane, colptr[row + 1], 32):
+      total += inverse[0, perm[j]] * wp.float64(y[0, colrow[j]])
+    total = _warp_sum64(total, 32)
+    if lane == 0:
+      mid[0, row] = total * diag[0, row]
+  return kernel
+
+
+@cache_kernel
+def _inverse_forward(masked: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(rowadr: wp.array[int], rownnz: wp.array[int], colind: wp.array[int],
+             inverse: wp.array2d[wp.float64], mid: wp.array2d[wp.float64], done: wp.array[bool],
+             out: wp.array2d[float]):
+    row, lane = wp.tid()
+    if wp.static(masked):
+      if done[0]:
+        return
+    total = wp.float64(0.0)
+    for j in range(rowadr[row] + lane, rowadr[row] + rownnz[row], 32):
+      total += inverse[0, j] * mid[0, colind[j]]
+    total = _warp_sum64(total, 32)
+    if lane == 0:
+      out[0, row] = wp.float32(total)
+  return kernel
+
+
+def factor_inverse(m, d):
+  # Chain-closed rows share their ancestors as prefixes. Each depth reads
+  # only inverse entries from completed shallower rows.
+  offsets = m.efm_inverse_offsets_host
+  for start, end in zip(offsets[:-1], offsets[1:]):
+    wp.launch(_inverse_build, dim=end - start,
+              inputs=[start, m.efm_inverse_task, m.efm_inverse_row, m.efm_qH_rowadr, m.efm_qH_rownnz,
+                      m.efm_qH_colind, d.efm_qHLD64], outputs=[d.efm_inverse64])
+
+
+def solve_inverse(m, d, x, y, done, sparse_active):
+  wp.launch(_inverse_transpose(done is not None, sparse_active is not None), dim=(m.nv, 32),
+            inputs=[m.efm_inverse_colptr, m.efm_inverse_colrow, m.efm_inverse_perm, d.efm_inverse64,
+                    y, d.qHDiagInv64, done, sparse_active], outputs=[d.solve_m64_rhs], block_dim=32)
+  wp.launch(_inverse_forward(done is not None), dim=(m.nv, 32),
+            inputs=[m.efm_qH_rowadr, m.efm_qH_rownnz, m.efm_qH_colind, d.efm_inverse64, d.solve_m64_rhs,
+                    done], outputs=[x], block_dim=32)
+
+
 def solve_sparse(m, d, factor, diag, x, y, layout, done=None, sparse_active=None):
   masked = done is not None
   rhs, out = d.solve_m64_rhs, d.solve_m64_x

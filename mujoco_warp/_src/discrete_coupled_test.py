@@ -27,6 +27,7 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import derivative
 from mujoco_warp._src import io
+from mujoco_warp._src import mass64
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
@@ -225,6 +226,51 @@ def _arm_xml() -> str:
 
 
 class DiscreteCoupledFactorTest(parameterized.TestCase):
+  def test_inverse_factor_captured_solve_and_masks(self):
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA inverse solve")
+    with wp.ScopedDevice("cuda:0"):
+      lower = np.array([[1, 0, 0, 0], [.2, 1, 0, 0], [-.3, .4, 1, 0], [.1, -.2, .3, 1]], dtype=np.float64)
+      diag = np.array([2., 3., 4., 5.], dtype=np.float64)
+      rows, cols = np.tril_indices(4)
+      colperm = np.argsort(cols, kind="stable")
+      def arr(a):
+        return wp.array(np.asarray(a, dtype=np.int32), dtype=int)
+
+      m = mock.Mock()
+      m.nv = 4
+      m.efm_qH_rowadr = arr([0, 1, 3, 6])
+      m.efm_qH_rownnz = arr([1, 2, 3, 4])
+      m.efm_qH_colind = arr(cols)
+      m.efm_inverse_row = arr(rows)
+      m.efm_inverse_task = arr(np.arange(10))
+      m.efm_inverse_offsets_host = (0, 1, 3, 6, 10)
+      m.efm_inverse_colptr = arr([0, 4, 7, 9, 10])
+      m.efm_inverse_colrow = arr(rows[colperm])
+      m.efm_inverse_perm = arr(colperm)
+      d = mock.Mock()
+      d.efm_qHLD64 = wp.array(lower[rows, cols][None, :], dtype=wp.float64)
+      d.qHDiagInv64 = wp.array((1 / diag)[None, :], dtype=wp.float64)
+      d.efm_inverse64 = wp.empty((1, 10), dtype=wp.float64)
+      d.solve_m64_rhs = wp.empty((1, 4), dtype=wp.float64)
+      y = wp.array(np.array([[2., -1., 3., .5]], dtype=np.float32), dtype=float)
+      out = wp.empty((1, 4), dtype=float)
+      done = wp.array([False], dtype=bool)
+      active = wp.array([1], dtype=int)
+      with wp.ScopedCapture() as capture:
+        mass64.factor_inverse(m, d)
+        mass64.solve_inverse(m, d, out, y, done, active)
+      wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(out.numpy()[0], np.linalg.solve(lower.T @ np.diag(diag) @ lower, y.numpy()[0]),
+                                 rtol=1e-6, atol=1e-6)
+      active.assign(np.array([0], dtype=np.int32))
+      wp.capture_launch(capture.graph)
+      np.testing.assert_array_equal(out.numpy(), np.zeros((1, 4)))
+      out.assign(np.ones((1, 4), dtype=np.float32))
+      done.assign(np.array([True]))
+      wp.capture_launch(capture.graph)
+      np.testing.assert_array_equal(out.numpy(), np.ones((1, 4)))
+
   def test_small_parent_inertia_survives_effective_factor(self):
     """The effective metric must retain inertia below float32's relative precision."""
     xml = """

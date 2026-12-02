@@ -1797,6 +1797,43 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     mjm.nv, efm_lay["all_updates"], efm_lay["level_offsets"]
   )
   m.efm_qH_block_adr = np.full(mjm.nv, types.Q_LD_BLOCK_SPARSE, dtype=int)
+  # A chain-closed factor admits an inverse with the same pattern.  Check the
+  # entire symbolic pattern, not a model name: arbitrary coupled graphs need
+  # the ordinary sparse solve instead.
+  inv_row = inv_task = inv_colrow = inv_perm = np.zeros(0, dtype=np.int32)
+  inv_colptr = np.zeros(0, dtype=np.int32)
+  m.efm_inverse_offsets_host = ()
+  if m.efm_qH_coupled and mjm.nv >= 1024 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
+    rn = np.asarray(efm_lay["rownnz"], dtype=np.int32)
+    ra = np.asarray(efm_lay["rowadr"], dtype=np.int32)
+    ci = np.asarray(efm_lay["colind"], dtype=np.int32)
+    depth = np.zeros(mjm.nv, dtype=np.int32)
+    chain = True
+    for i in range(mjm.nv):
+      row = ci[ra[i] : ra[i] + rn[i]]
+      if len(row) == 0 or row[-1] != i:
+        chain = False
+        break
+      if len(row) > 1:
+        parent = row[-2]
+        if parent >= i or rn[parent] != len(row) - 1 or not np.array_equal(
+          ci[ra[parent] : ra[parent] + rn[parent]], row[:-1]
+        ):
+          chain = False
+          break
+        depth[i] = depth[parent] + 1
+    if chain:
+      inv_row = np.repeat(np.arange(mjm.nv, dtype=np.int32), rn)
+      inv_task = np.argsort(depth[inv_row], kind="stable").astype(np.int32)
+      m.efm_inverse_offsets_host = tuple(int(x) for x in np.r_[0, np.cumsum(np.bincount(depth[inv_row]))])
+      inv_perm = np.argsort(ci, kind="stable").astype(np.int32)
+      inv_colrow = inv_row[inv_perm]
+      inv_colptr = np.r_[0, np.cumsum(np.bincount(ci, minlength=mjm.nv))].astype(np.int32)
+  m.efm_inverse_row = inv_row
+  m.efm_inverse_task = inv_task
+  m.efm_inverse_colptr = inv_colptr
+  m.efm_inverse_colrow = inv_colrow
+  m.efm_inverse_perm = inv_perm
 
   # Discrete CG: the metric factored with the stiffness of its CONNECT, WELD and JOINT rows and, on
   # a model that has such rows, of its quadratic tendon and dof friction rows too, the constraint
@@ -2102,6 +2139,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nten_J_pair_adr": len(m.ten_J_pair_adr),
       "nten_J_pair_madr": len(m.ten_J_pair_madr),
       "nefm_qH": len(m.efm_qH_colind),
+      "nefm_inverse": len(m.efm_inverse_row),
+      "nefm_inverse_colptr": len(m.efm_inverse_colptr),
       "nefm_qH_plus_1": len(m.efm_qH_ten_adr),
       "nefm_qH_ten_pair": len(m.efm_qH_ten_pair),
       "nefm_qH_act_pair": len(m.efm_qH_act_pair),
@@ -2749,6 +2788,7 @@ def make_data(
   qld_total = _lay["total"] + (mjm.nC if _lay["has_sparse"] else 0)
   sizes["qld_total"] = qld_total
   sizes["nefm_qH"] = efm_qH_nnz(mjm)
+  sizes["nefm_inverse_data"] = sizes["nefm_qH"] if nworld == 1 and mjm.nv >= 1024 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON else 0
 
   if njmax_nnz is None:
     if is_sparse(mjm):
@@ -2981,6 +3021,7 @@ def put_data(
   qld_total = lay["total"] + (mjm.nC if lay["has_sparse"] else 0)
   sizes["qld_total"] = qld_total
   sizes["nefm_qH"] = efm_qH_nnz(mjm)
+  sizes["nefm_inverse_data"] = sizes["nefm_qH"] if nworld == 1 and mjm.nv >= 1024 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON else 0
 
   if njmax_nnz is None:
     if is_sparse(mjm):

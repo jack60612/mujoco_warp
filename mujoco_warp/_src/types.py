@@ -2346,6 +2346,12 @@ class Model:
   efm_qH_rownnz: array("nv", int)
   efm_qH_rowadr: array("nv", int)
   efm_qH_colind: array("nefm_qH", int)
+  efm_inverse_row: array("nefm_inverse", int)
+  efm_inverse_task: array("nefm_inverse", int)
+  efm_inverse_colptr: array("nefm_inverse_colptr", int)
+  efm_inverse_colrow: array("nefm_inverse", int)
+  efm_inverse_perm: array("nefm_inverse", int)
+  efm_inverse_offsets_host: tuple[int, ...]
   efm_qH_madr: array("nefm_qH", int)
   efm_qH_ten_adr: array("nefm_qH_plus_1", int)
   efm_qH_ten_pair: array("nefm_qH_ten_pair", wp.vec3i)
@@ -2842,6 +2848,7 @@ class Data:
   qHLD64: array("nworld", "qld_total", wp.float64)
   efm_qH64: array("nworld", "nefm_qH", wp.float64)
   efm_qHLD64: array("nworld", "nefm_qH", wp.float64)
+  efm_inverse64: array("nworld", "nefm_inverse_data", wp.float64)
   efm_ts: array("nworld", "ntendon", float)
   efm_as: array("nworld", "nactuator", float)
   contact: Contact

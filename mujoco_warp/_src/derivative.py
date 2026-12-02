@@ -4371,6 +4371,8 @@ def eff_actuation(m: Model, d: Data):
                       m.efm_qH_act_pair, d.ten_J, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
                       d.actuator_moment, d.qH64, d.efm_ts, d.efm_as], outputs=[d.efm_qH64])
     mass64.factor_sparse(m, d, d.efm_qH64, d.efm_qHLD64, d.qHDiagInv64, smooth._sparse_layout(m, True))
+    if wp.get_device().is_cuda and m.efm_inverse_offsets_host and d.efm_inverse64.shape[1]:
+      mass64.factor_inverse(m, d)
     wp.launch(mass64._demote(False), dim=d.efm_qHLD.shape, inputs=[None, d.efm_qHLD64], outputs=[d.efm_qHLD])
     wp.launch(mass64._demote(False), dim=d.qHDiagInv.shape, inputs=[None, d.qHDiagInv64], outputs=[d.qHDiagInv])
     return
@@ -4399,6 +4401,9 @@ def eff_solve_qH(
   coupled factor, whose dofs all take the sparse path, `sparse_active` flags the worlds with any.
   """
   if m.efm_qH_coupled:
+    if wp.get_device().is_cuda and m.efm_inverse_offsets_host and d.efm_inverse64.shape[1]:
+      mass64.solve_inverse(m, d, res, vec, done, sparse_active)
+      return
     mass64.solve_sparse(m, d, d.efm_qHLD64, d.qHDiagInv64, res, vec, smooth._sparse_layout(m, True),
                         done=done, sparse_active=sparse_active)
   else:
