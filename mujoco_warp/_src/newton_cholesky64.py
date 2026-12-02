@@ -168,20 +168,20 @@ def factor_solve(nefc, done, h, rhs, pos, active, *, dof):
     wp.launch(_loop_state, dim=1, inputs=[False, backward, n, nefc, done, dof, pos, active])
 
   def factor():
-    wp.launch_tiled(_diagonal(64, False), dim=worlds, inputs=common, block_dim=128)
+    wp.launch_tiled(_diagonal(64, False), dim=worlds, inputs=common, block_dim=256)
     if tail:
-      wp.launch_tiled(_diagonal(tail, True), dim=worlds, inputs=common, block_dim=128)
-    wp.launch_tiled(_panel, dim=(worlds, 128), inputs=common, block_dim=128)
-    wp.launch_tiled(_trailing, dim=(worlds, 256), inputs=common, block_dim=128)
+      wp.launch_tiled(_diagonal(tail, True), dim=worlds, inputs=common, block_dim=256)
+    wp.launch_tiled(_panel, dim=(worlds, 128), inputs=common, block_dim=256)
+    wp.launch_tiled(_trailing, dim=(worlds, 256), inputs=common, block_dim=256)
     advance(False)
 
   def triangular(backward):
-    wp.launch_tiled(_diagonal_solve(64, False, backward), dim=worlds, inputs=[*common, rhs], block_dim=128)
+    wp.launch_tiled(_diagonal_solve(64, False, backward), dim=worlds, inputs=[*common, rhs], block_dim=256)
     if tail:
-      wp.launch_tiled(_diagonal_solve(tail, True, backward), dim=worlds, inputs=[*common, rhs], block_dim=128)
-    wp.launch_tiled(_rhs_update(64, False, backward), dim=(worlds, 128), inputs=[*common, rhs], block_dim=128)
+      wp.launch_tiled(_diagonal_solve(tail, True, backward), dim=worlds, inputs=[*common, rhs], block_dim=256)
+    wp.launch_tiled(_rhs_update(64, False, backward), dim=(worlds, 128), inputs=[*common, rhs], block_dim=256)
     if tail and backward:
-      wp.launch_tiled(_rhs_update(tail, True, backward), dim=(worlds, 128), inputs=[*common, rhs], block_dim=128)
+      wp.launch_tiled(_rhs_update(tail, True, backward), dim=(worlds, 128), inputs=[*common, rhs], block_dim=256)
     advance(backward)
 
   def run(body, backward):

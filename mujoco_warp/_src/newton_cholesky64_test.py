@@ -61,3 +61,22 @@ def test_factor_solve_variable_size(device, dof):
         np.testing.assert_allclose(actual[w, :n], expected, rtol=1e-11, atol=1e-11)
       else:
         np.testing.assert_array_equal(actual[w], vectors[w])
+
+
+def test_persistent_grid_covers_more_than_one_wave():
+  if not wp.is_cuda_available():
+    pytest.skip('CUDA unavailable')
+  with wp.ScopedDevice('cuda:0'):
+    n = 1601
+    rng = np.random.default_rng(21)
+    u = rng.normal(size=n) / n
+    b = rng.normal(size=n)
+    matrix = np.eye(n) + np.outer(u, u)
+    h = wp.array(matrix[None], dtype=wp.float64)
+    rhs = wp.array(b[None], dtype=wp.float64)
+    newton_cholesky64.factor_solve(
+      wp.array([n], dtype=int), wp.array([False], dtype=bool), h, rhs,
+      wp.empty(1, dtype=int), wp.empty(1, dtype=int), dof=False,
+    )
+    expected = b - u * (u @ b) / (1 + u @ u)
+    np.testing.assert_allclose(rhs.numpy()[0], expected, rtol=1e-10, atol=1e-10)
