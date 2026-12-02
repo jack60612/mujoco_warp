@@ -20,6 +20,11 @@ import warp as wp
 
 from mujoco_warp._src.types import OverflowType
 
+def use_row_space(nv: int, nworld: int, njmax: int) -> bool:
+  """Choose row-space Newton for large systems or underfilled small batches."""
+  return njmax > 0 and (nv >= 1024 or (nv >= 256 and nworld <= 4))
+
+
 
 @wp.kernel
 def _select(nefc: wp.array[int], done: wp.array[bool], capacity: int, lower: int, upper: int,

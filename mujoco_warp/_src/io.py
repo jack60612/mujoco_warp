@@ -2634,8 +2634,7 @@ def _prepare_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
     and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
     and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
     and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
-    and mjm.nv >= 1024
-    and d.njmax > 0
+    and sparse_newton_cusolver.use_row_space(mjm.nv, d.nworld, d.njmax)
     and is_sparse(mjm)
   ):
     d._sparse_newton_backend = sparse_newton_cusolver.Backend()

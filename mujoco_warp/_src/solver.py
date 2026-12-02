@@ -83,8 +83,8 @@ def _use_sparse_newton(m: types.Model, d: types.Data) -> bool:
     and not m.efm0_active
     and not m.has_flex_passive
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
-    and m.nv >= 1024
-    and d.njmax > 0
+    and (m.nv >= 1024 or d.qacc.device.is_cuda)
+    and sparse_newton_cusolver.use_row_space(m.nv, d.nworld, d.njmax)
   )
 
 
