@@ -44,15 +44,33 @@ def _init_metric(
 
 
 @wp.kernel
+def _batch_state(
+  n: int, reset: bool, nefc: wp.array[int], done: wp.array[bool],
+  batch: wp.array[int], active: wp.array[int],
+):
+  if wp.tid() != 0:
+    return
+  first = 0
+  if not reset:
+    first = batch[0] + 128
+  batch[0] = first
+  remaining = int(0)
+  for world in range(nefc.shape[0]):
+    if not done[world] and nefc[world] > n and nefc[world] > first:
+      remaining = 1
+  active[0] = remaining
+
+
+@wp.kernel
 def _curvature_jacobian(
-  first: int, nefc: wp.array[int], done: wp.array[bool],
+  first: wp.array[int], nefc: wp.array[int], done: wp.array[bool],
   j_adr: wp.array2d[int], j_nnz: wp.array2d[int], j_col: wp.array3d[int], jac: wp.array3d[float],
   indices: wp.array3d[int], weights: wp.array3d[float], cj: wp.array3d[wp.float64],
 ):
   world, local_row, dof = wp.tid()
   if done[world] or nefc[world] <= cj.shape[2]:
     return
-  row = first + local_row
+  row = first[0] + local_row
   value = wp.float64(0.0)
   if row < nefc[world]:
     for slot in range(6):
@@ -176,16 +194,25 @@ def update(m, d, ctx):
     outputs=[ctx.sparse_schur],
   )
   tiles = (n + 31) // 32
-  for first in range(0, d.njmax, 128):
+  wp.launch(_batch_state, dim=1, inputs=[n, True, d.nefc, ctx.done, ctx.dof_batch, ctx.dof_batch_active])
+
+  def accumulate_batch():
     wp.launch(
       _curvature_jacobian, dim=(d.nworld, 128, n),
-      inputs=[first, d.nefc, ctx.done, d.efc.J_rowadr, d.efc.J_rownnz, d.efc.J_colind, d.efc.J,
+      inputs=[ctx.dof_batch, d.nefc, ctx.done, d.efc.J_rowadr, d.efc.J_rownnz, d.efc.J_colind, d.efc.J,
               ctx.sparse_indices, ctx.sparse_weights], outputs=[ctx.dof_cj],
     )
     wp.launch_tiled(
       _accumulate, dim=(d.nworld, tiles, tiles),
       inputs=[d.nefc, ctx.done, ctx.dof_cj, ctx.sparse_schur], block_dim=128,
     )
+    wp.launch(_batch_state, dim=1, inputs=[n, False, d.nefc, ctx.done, ctx.dof_batch, ctx.dof_batch_active])
+
+  if wp.get_device().is_cuda:
+    wp.capture_while(ctx.dof_batch_active, while_body=accumulate_batch)
+  else:
+    for _ in range(0, d.njmax, 128):
+      accumulate_batch()
   for k in range(0, n, 32):
     block = min(32, n - k)
     wp.launch_tiled(_diagonal(block), dim=d.nworld, inputs=[k, *args], block_dim=128)
