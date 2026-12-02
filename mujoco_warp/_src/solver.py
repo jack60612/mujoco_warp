@@ -23,6 +23,7 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
+from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src import sparse_newton_dof
 from mujoco_warp._src import support
 from mujoco_warp._src import types
@@ -170,6 +171,10 @@ def _create_solver_context(
         "sparse_row_done": wp.empty((nworld,), dtype=bool),
         "dof_needed": wp.empty((1,), dtype=int),
       })
+      if d.qacc.device.is_cuda:
+        workspace[1]["cusolver"] = sparse_newton_cusolver.Solver(
+          nworld, capacity, getattr(d, "_sparse_newton_backend", None), need_dof=njmax > nv
+        )
       if njmax >= nv:
         workspace[1]["dof_cj"] = wp.empty((nworld, 128, nv), dtype=wp.float64)
         workspace[1]["dof_batch"] = wp.empty((1,), dtype=int)
@@ -4005,7 +4010,8 @@ def _sparse_newton_schur(
 
 @wp.kernel
 def _sparse_newton_factor(
-  nefc: wp.array[int], done: wp.array[bool], schur: wp.array3d[wp.float64], coeff: wp.array2d[wp.float64]
+  nefc: wp.array[int], done: wp.array[bool], schur: wp.array3d[wp.float64], coeff: wp.array2d[wp.float64],
+  overflow: wp.array[int],
 ):
   world = wp.tid()
   if done[world] or nefc[world] > schur.shape[1]:
@@ -4016,6 +4022,10 @@ def _sparse_newton_factor(
     for k in range(j):
       v = schur[world, j, k]
       diag -= v * v
+    if not wp.isfinite(diag) or diag <= wp.float64(0.0):
+      wp.atomic_or(overflow, world, wp.static(OverflowType.NEWTON_REFINEMENT))
+      wp.printf("Newton CPU Cholesky failed in world %d at diagonal %d\n", world, j)
+      return
     diag = wp.sqrt(diag)
     schur[world, j, j] = diag
     for i in range(j + 1, n):
@@ -4144,7 +4154,10 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
     inputs=[d.nefc, ctx.done, ctx.sparse_indices, ctx.sparse_weights, ctx.sparse_gram, ctx.jv],
     outputs=[ctx.sparse_schur, ctx.sparse_coeff],
   )
-  wp.launch(_sparse_newton_factor, dim=d.nworld, inputs=[d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff])
+  if d.qacc.device.is_cuda:
+    ctx.cusolver.row_solve(d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, d.overflow)
+  else:
+    wp.launch(_sparse_newton_factor, dim=d.nworld, inputs=[d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, d.overflow])
   wp.launch(
     _sparse_newton_beta, dim=(d.nworld, capacity),
     inputs=[d.nefc, ctx.done, ctx.sparse_indices, ctx.sparse_weights, ctx.sparse_coeff],

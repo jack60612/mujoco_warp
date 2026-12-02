@@ -22,6 +22,8 @@ from functools import lru_cache
 
 import warp as wp
 
+from mujoco_warp._src.types import OverflowType
+
 wp.set_module_options({"enable_backward": False})
 
 
@@ -141,13 +143,17 @@ def _trailing(k: int, nefc: wp.array[int], done: wp.array[bool], h: wp.array3d[w
 @wp.kernel
 def _solve(
   nefc: wp.array[int], done: wp.array[bool], h: wp.array3d[wp.float64],
-  grad: wp.array2d[float], x: wp.array2d[wp.float64],
+  grad: wp.array2d[float], x: wp.array2d[wp.float64], overflow: wp.array[int],
 ):
   world = wp.tid()
   n = h.shape[1]
   if done[world] or nefc[world] <= n:
     return
   for i in range(n):
+    if not wp.isfinite(h[world, i, i]) or h[world, i, i] <= wp.float64(0.0):
+      wp.atomic_or(overflow, world, wp.static(OverflowType.NEWTON_REFINEMENT))
+      wp.printf("Newton CPU DOF Cholesky failed in world %d at diagonal %d\n", world, i)
+      return
     v = wp.float64(grad[world, i])
     for j in range(i):
       v -= h[world, j, i] * x[world, j]
@@ -213,14 +219,17 @@ def update(m, d, ctx):
   else:
     for _ in range(0, d.njmax, 128):
       accumulate_batch()
-  for k in range(0, n, 32):
-    block = min(32, n - k)
-    wp.launch_tiled(_diagonal(block), dim=d.nworld, inputs=[k, *args], block_dim=128)
-    panels = (n - k - 1) // 32
-    if panels:
-      wp.launch_tiled(_panel, dim=(d.nworld, panels), inputs=[k, *args], block_dim=128)
-      wp.launch_tiled(_trailing, dim=(d.nworld, panels, panels), inputs=[k, *args], block_dim=128)
-  wp.launch(_solve, dim=d.nworld, inputs=[d.nefc, ctx.done, ctx.sparse_schur, ctx.grad], outputs=[ctx.sparse_coeff])
+  if ctx.sparse_schur.device.is_cuda:
+    ctx.cusolver.dof_solve(d.nefc, ctx.done, ctx.sparse_schur, ctx.grad, ctx.sparse_coeff, d.overflow)
+  else:
+    for k in range(0, n, 32):
+      block = min(32, n - k)
+      wp.launch_tiled(_diagonal(block), dim=d.nworld, inputs=[k, *args], block_dim=128)
+      panels = (n - k - 1) // 32
+      if panels:
+        wp.launch_tiled(_panel, dim=(d.nworld, panels), inputs=[k, *args], block_dim=128)
+        wp.launch_tiled(_trailing, dim=(d.nworld, panels, panels), inputs=[k, *args], block_dim=128)
+    wp.launch(_solve, dim=d.nworld, inputs=[d.nefc, ctx.done, ctx.sparse_schur, ctx.grad, ctx.sparse_coeff, d.overflow])
   wp.launch_tiled(
     _direction, dim=d.nworld,
     inputs=[d.nefc, ctx.done, ctx.sparse_coeff, ctx.grad],
