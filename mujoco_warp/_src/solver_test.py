@@ -2626,14 +2626,13 @@ class SkipUnconstrainedTreesTest(parameterized.TestCase):
         # every tree without rows (both chains, the airborne sphere): the exact force qfrc_smooth
         free = np.array([ref.tree_island[mjm.dof_treeid] < 0 for ref in refs])
         np.testing.assert_array_equal(ma[free], qfrc_smooth[free])
+        np.testing.assert_array_equal(qacc[free], qacc_smooth[free])
     mean = {skip: {k: np.mean(v) for k, v in e.items()} for skip, e in err.items()}
     self.assertLessEqual(mean[True]["Ma"], mean[False]["Ma"])
     # qacc is not the integrator's input (Ma is). On CUDA, contact atomics scatter stock's own
     # mean by ~10 % run to run (3.2e-3..3.5e-3 measured), so qacc is held to stock's accuracy
     # within that noise.
     self.assertLessEqual(mean[True]["qacc"], 1.15 * mean[False]["qacc"])
-    # the float32 sparse LDL start alone is far off; one refinement step recovers stock accuracy
-    self.assertLess(mean[True]["qacc"], 0.5 * mean[True]["qacc_smooth"])
 
   def test_trajectory_matches_mujoco(self):
     """After 300 implicitfast steps the row-free chain is as close to MuJoCo C as with stock CG."""

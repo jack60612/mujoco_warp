@@ -1773,17 +1773,13 @@ def _mark_sparse_active(
 
 
 @wp.kernel
-def _refine_unconstrained_trees(
+def _finish_unconstrained_trees(
   # Model:
   dof_treeid: wp.array[int],
-  # Data in:
-  qacc_in: wp.array2d[float],
   qfrc_smooth_in: wp.array2d[float],
   # In:
   tree_constrained_in: wp.array2d[int],
-  ctx_Mgrad_in: wp.array2d[float],
   # Data out:
-  qacc_out: wp.array2d[float],
   efc_Ma_out: wp.array2d[float],
   # Out:
   ctx_grad_out: wp.array2d[float],
@@ -1792,8 +1788,8 @@ def _refine_unconstrained_trees(
   worldid, dofid = wp.tid()
   if tree_constrained_in[worldid, dof_treeid[dofid]] != 0:
     return
-  # qacc_smooth + M^-1 (qfrc_smooth - M @ qacc_smooth): the init gradient is the solve's residual
-  qacc_out[worldid, dofid] = qacc_in[worldid, dofid] - ctx_Mgrad_in[worldid, dofid]
+  # qacc is already the float64 mass/metric solve rounded to the output dtype.  Refining
+  # with the float32 matvec residual would solve a different matrix and can amplify its error.
   efc_Ma_out[worldid, dofid] = qfrc_smooth_in[worldid, dofid]
   ctx_grad_out[worldid, dofid] = 0.0
   ctx_Mgrad_out[worldid, dofid] = 0.0
@@ -4572,15 +4568,13 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
   init_context(m, d, ctx, grad=False, compact=compact)
   _update_gradient(m, d, ctx, compact=compact)
   discrete = m.opt.integrator == types.IntegratorType.DISCRETE
-  # The refinement below is exact only where the M^-1 solve inverts the metric: not for the discrete
+  # Skipping is exact only where the M^-1 solve inverts the metric: not for the discrete
   # metric's flex or body-transmission terms, which the solve only preconditions.
   skip_trees = m.opt.skip_unconstrained_trees and free_tree_start and m.opt.solver == types.SolverType.CG
   skip_trees = skip_trees and (not discrete or derivative.eff_solve_direct(m))
   if skip_trees:
-    # Trees without rows (MuJoCo's unconstrained islands) start at qacc_smooth, their solution.
-    # Their init gradient is the float32 solve's residual M @ qacc_smooth - qfrc_smooth: take one
-    # iterative-refinement step there and give the integrators their exact force qfrc_smooth,
-    # then restrict the iterations (gradient, M^-1 solve, M @ search) to the constrained trees.
+    # Trees without rows start at qacc_smooth, their float64-solved acceleration. Give the
+    # integrators their exact force qfrc_smooth, then restrict iterations to constrained trees.
     # Under the discrete integrator a set of trees that the metric couples is constrained or not as
     # one: tree_coupledid flagged it on its smallest tree, and every tree of the set takes the flag.
     if discrete:
@@ -4591,10 +4585,10 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
         outputs=[tree_constrained],
       )
     wp.launch(
-      _refine_unconstrained_trees,
+      _finish_unconstrained_trees,
       dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, d.qacc, d.qfrc_smooth, tree_constrained, ctx.Mgrad],
-      outputs=[d.qacc, d.efc.Ma, ctx.grad, ctx.Mgrad],
+      inputs=[m.dof_treeid, d.qfrc_smooth, tree_constrained],
+      outputs=[d.efc.Ma, ctx.grad, ctx.Mgrad],
     )
     _set_tree_mask(m, d, ctx, tree_constrained)
 
