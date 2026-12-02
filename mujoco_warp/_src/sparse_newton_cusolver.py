@@ -37,7 +37,7 @@ def _pack(world: int, size: int, nefc: wp.array[int], h: wp.array3d[wp.float64],
   base = world * h.shape[1] * h.shape[1]
   value = wp.float32(0.0)
   if i < n and j < n:
-    value = wp.float32(h[world, i, j])
+    value = wp.float32(h[world, j, i])
   elif i == j:
     value = wp.float32(1.0)
   packed[base + i * size + j] = value
@@ -176,7 +176,7 @@ class Solver:
     sizes = []
     for n in self.buckets:
       size = i()
-      self._check_status(self.lib.cusolverDnSpotrf_bufferSize(self.handle, 1, n, p(self.matrix.ptr), n, ct.byref(size)))
+      self._check_status(self.lib.cusolverDnSpotrf_bufferSize(self.handle, 0, n, p(self.matrix.ptr), n, ct.byref(size)))
       sizes.append(size.value)
     self.work = wp.empty(max(sizes), dtype=wp.float32)
     if need_dof:
@@ -200,8 +200,8 @@ class Solver:
           mat = ct.c_void_p(self.matrix.ptr + world * self.capacity * self.capacity * 4)
           rhs = ct.c_void_p(self.rhs.ptr + world * self.capacity * 4)
           info = self.info.ptr + world * 16
-          self._check_status(self.lib.cusolverDnSpotrf(self.handle, 1, size, mat, size, ct.c_void_p(self.work.ptr), self.work.size, ct.c_void_p(info)))
-          self._check_status(self.lib.cusolverDnSpotrs(self.handle, 1, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
+          self._check_status(self.lib.cusolverDnSpotrf(self.handle, 0, size, mat, size, ct.c_void_p(self.work.ptr), self.work.size, ct.c_void_p(info)))
+          self._check_status(self.lib.cusolverDnSpotrs(self.handle, 0, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
           wp.launch(_add, dim=size, inputs=[world, nefc, self.rhs], outputs=[x])
           wp.launch(_reset_refinement, dim=1, inputs=[world], outputs=[self.refine_count])
           def update_state(advance):
@@ -212,7 +212,7 @@ class Solver:
                             outputs=[self.refine_count, self.refine_active, overflow], block_dim=256)
           update_state(False)
           def refine():
-            self._check_status(self.lib.cusolverDnSpotrs(self.handle, 1, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
+            self._check_status(self.lib.cusolverDnSpotrs(self.handle, 0, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
             wp.launch(_add, dim=size, inputs=[world, nefc, self.rhs], outputs=[x])
             update_state(True)
           wp.capture_while(self.refine_active[world:world + 1], while_body=refine)
