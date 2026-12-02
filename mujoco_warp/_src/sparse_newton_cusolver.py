@@ -128,29 +128,24 @@ class Backend:
       getattr(self.lib, f"cusolverDn{typ}potrf_bufferSize").argtypes = [p, i, i, p, i, ct.POINTER(i)]
       getattr(self.lib, f"cusolverDn{typ}potrf").argtypes = [p, i, i, p, i, p, i, p]
       getattr(self.lib, f"cusolverDn{typ}potrs").argtypes = [p, i, i, i, p, i, p, i, p]
-    self.handles = {}
-    self.prepare()
+    if wp.get_stream().is_capturing:
+      raise RuntimeError("cuSOLVER backend must be created before CUDA graph capture")
+    self.stream = wp.Stream()
+    self.handle = p()
+    self._check_status(self.lib.cusolverDnCreate(ct.byref(self.handle)))
+    self._check_status(self.lib.cusolverDnSetStream(self.handle, p(self.stream.cuda_stream)))
+    # Create the cached event before capture begins.
+    self.stream.cached_event
 
   def __del__(self):
-    for _, handle in getattr(self, "handles", {}).values():
-      self.lib.cusolverDnDestroy(handle)
+    if getattr(self, "handle", None):
+      self.lib.cusolverDnDestroy(self.handle)
 
   @staticmethod
   def _check_status(status):
     if status:
       raise RuntimeError(f"cuSOLVER failed with status {status}")
 
-  def prepare(self):
-    stream = wp.get_stream()
-    key = stream.cuda_stream
-    if key not in self.handles:
-      if stream.is_capturing:
-        raise RuntimeError(f"cuSOLVER handle not prepared for capture stream {key}; run an eager solve on this stream before capture")
-      handle = ct.c_void_p()
-      self._check_status(self.lib.cusolverDnCreate(ct.byref(handle)))
-      self._check_status(self.lib.cusolverDnSetStream(handle, ct.c_void_p(key)))
-      self.handles[key] = (stream, handle)
-    return self.handles[key][1]
 
 
 class Solver:
@@ -159,7 +154,7 @@ class Solver:
   def __init__(self, worlds, capacity, backend=None, need_dof=True):
     self.backend = backend if backend is not None else Backend()
     self.lib = self.backend.lib
-    self.handle = self.backend.prepare()
+    self.handle = self.backend.handle
     self.worlds = worlds
     self.capacity = capacity
     self.buckets = sorted({min(capacity, n) for n in (1024, 2048, 4096, capacity)})
@@ -171,7 +166,6 @@ class Solver:
     self.flags = [wp.empty((worlds,), dtype=int) for _ in self.buckets]
     self.refine_count = wp.empty((worlds,), dtype=int)
     self.refine_active = wp.empty((worlds,), dtype=int)
-    self._stream()
     p, i = ct.c_void_p, ct.c_int
     sizes = []
     for n in self.buckets:
@@ -186,11 +180,13 @@ class Solver:
 
   _check_status = staticmethod(Backend._check_status)
 
-  def _stream(self):
-    self.handle = self.backend.prepare()
+  def _call(self, function, *args):
+    current = wp.get_stream()
+    self.backend.stream.wait_stream(current)
+    self._check_status(function(*args))
+    current.wait_stream(self.backend.stream)
 
   def row_solve(self, nefc, done, h, x, overflow):
-    self._stream()
     lower = 0
     for size, flags in zip(self.buckets, self.flags):
       wp.launch(_select, dim=self.worlds, inputs=[nefc, done, self.capacity, lower, size], outputs=[flags])
@@ -200,8 +196,8 @@ class Solver:
           mat = ct.c_void_p(self.matrix.ptr + world * self.capacity * self.capacity * 4)
           rhs = ct.c_void_p(self.rhs.ptr + world * self.capacity * 4)
           info = self.info.ptr + world * 16
-          self._check_status(self.lib.cusolverDnSpotrf(self.handle, 0, size, mat, size, ct.c_void_p(self.work.ptr), self.work.size, ct.c_void_p(info)))
-          self._check_status(self.lib.cusolverDnSpotrs(self.handle, 0, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
+          self._call(self.lib.cusolverDnSpotrf, self.handle, 0, size, mat, size, ct.c_void_p(self.work.ptr), self.work.size, ct.c_void_p(info))
+          self._call(self.lib.cusolverDnSpotrs, self.handle, 0, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4))
           wp.launch(_add, dim=size, inputs=[world, nefc, self.rhs], outputs=[x])
           wp.launch(_reset_refinement, dim=1, inputs=[world], outputs=[self.refine_count])
           def update_state(advance):
@@ -212,7 +208,7 @@ class Solver:
                             outputs=[self.refine_count, self.refine_active, overflow], block_dim=256)
           update_state(False)
           def refine():
-            self._check_status(self.lib.cusolverDnSpotrs(self.handle, 0, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
+            self._call(self.lib.cusolverDnSpotrs, self.handle, 0, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4))
             wp.launch(_add, dim=size, inputs=[world, nefc, self.rhs], outputs=[x])
             update_state(True)
           wp.capture_while(self.refine_active[world:world + 1], while_body=refine)
@@ -220,7 +216,6 @@ class Solver:
       lower = size
 
   def dof_solve(self, nefc, done, h, grad, x, overflow):
-    self._stream()
     # The enclosing conditional selects the DOF branch, but each world still needs a mask.
     flags = self.flags[0]
     wp.launch(_select_dof, dim=self.worlds, inputs=[nefc, done, self.capacity], outputs=[flags])
@@ -230,8 +225,8 @@ class Solver:
         mat = ct.c_void_p(h.ptr + world * self.capacity * self.capacity * 8)
         rhs = ct.c_void_p(x.ptr + world * self.capacity * 8)
         info = self.info.ptr + world * 16
-        self._check_status(self.lib.cusolverDnDpotrf(self.handle, 0, self.capacity, mat, self.capacity, ct.c_void_p(self.dwork.ptr), self.dwork.size, ct.c_void_p(info)))
-        self._check_status(self.lib.cusolverDnDpotrs(self.handle, 0, self.capacity, 1, mat, self.capacity, rhs, self.capacity, ct.c_void_p(info + 4)))
+        self._call(self.lib.cusolverDnDpotrf, self.handle, 0, self.capacity, mat, self.capacity, ct.c_void_p(self.dwork.ptr), self.dwork.size, ct.c_void_p(info))
+        self._call(self.lib.cusolverDnDpotrs, self.handle, 0, self.capacity, 1, mat, self.capacity, rhs, self.capacity, ct.c_void_p(info + 4))
         wp.launch(_dof_check, dim=1, inputs=[world, self.info], outputs=[overflow])
       wp.capture_if(flags[world:world + 1], on_true=solve)
 
