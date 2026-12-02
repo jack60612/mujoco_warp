@@ -75,7 +75,7 @@ def test_gpu_factor_uses_original_upper_triangle():
     solver = sparse_newton_cusolver.Solver(1, 2)
     solver.row_solve(nefc, done, h, x, overflow)
     np.testing.assert_allclose(x.numpy()[0], np.linalg.solve(logical, [1., 2.]), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(solver.matrix.numpy().reshape(2, 2)[1, 0], .1, rtol=1e-6)
+    np.testing.assert_allclose(solver.matrix.numpy().reshape(2, 2)[0, 1], .1, rtol=1e-6)
     assert overflow.numpy()[0] == 0
 
 
