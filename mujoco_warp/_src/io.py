@@ -1747,6 +1747,23 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     efm_lay["factor_elem"], efm_lay["factor_elem_offsets"], efm_lay["all_updates"], efm_lay["level_offsets"]
   )
   m.efm_qH_coupled = efm_elimination is not None
+  if efm_elimination is not None:
+    parent = efm_elimination[0]
+    depth = _efm_qH_depth(parent) + 1
+    # Contact and body equality rows touch at most two body chains. Tendon
+    # equalities may join two tendon Jacobians; include their elimination closures.
+    max_support = 2 * int(depth.max(initial=0))
+    for t in range(mjm.ntendon):
+      closure = set()
+      for dof in _efm_tendon_dofs(mjm, t):
+        dof = int(dof)
+        while dof >= 0 and dof not in closure:
+          closure.add(dof)
+          dof = int(parent[dof])
+      max_support = max(max_support, 2 * len(closure))
+    m.efm_qH_maxrow = min(mjm.nv, max_support)
+  else:
+    m.efm_qH_maxrow = 0
   m.efm_qH_rownnz = efm_lay["rownnz"]
   m.efm_qH_rowadr = efm_lay["rowadr"]
   m.efm_qH_colind = efm_lay["colind"]

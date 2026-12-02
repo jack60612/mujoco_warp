@@ -768,6 +768,35 @@ class SparseNewtonTest(parameterized.TestCase):
       np.testing.assert_allclose(captured, eager, rtol=3e-3, atol=3e-4)
 
 
+  @parameterized.parameters(False, True)
+  def test_more_constraints_than_dofs_matches_dense(self, graph):
+    if graph and not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture needs a CUDA device")
+    geom = '<geom type="sphere" size=".035" mass=".15" contype="2"/>'
+    xml = _xml(False, floor=True).replace(geom, geom * 7)
+    results = []
+    for sparse in (False, True):
+      _, _, m, d = test_data.fixture(
+        xml=xml, keyframe=0, nworld=1, nconmax=64, njmax=128,
+        overrides={
+          "opt.solver": types.SolverType.NEWTON,
+          "opt.cone": types.ConeType.ELLIPTIC,
+          "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE,
+        },
+      )
+      with mock.patch.object(solver, "_use_sparse_newton", return_value=sparse):
+        if graph:
+          with wp.ScopedCapture() as capture:
+            mjw.forward(m, d)
+          wp.capture_launch(capture.graph)
+        else:
+          mjw.forward(m, d)
+      self.assertGreater(int(d.nefc.numpy()[0]), m.nv)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy()))
+    for dense, sparse in zip(*results):
+      np.testing.assert_allclose(sparse, dense, rtol=3e-3, atol=3e-4)
+
+
 class DiscreteCoupledRolloutTest(parameterized.TestCase):
   """Discrete rollouts of the branch with its floor contacts, deterministic, bitwise run to run."""
 

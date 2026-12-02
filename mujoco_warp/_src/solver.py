@@ -23,6 +23,7 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
+from mujoco_warp._src import sparse_newton_dof
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
@@ -67,8 +68,8 @@ def create_inverse_context(m: types.Model, d: types.Data) -> InverseContext:
 def _use_sparse_newton(m: types.Model, d: types.Data) -> bool:
   """Use row-space Newton only when the coupled discrete metric is an exact sparse factor.
 
-  The row capacity is never truncated: larger capacities and unsupported metrics keep the
-  native dense solver. Sleeping, flex and body-transmission terms require other metric paths.
+  The exact coupled discrete metric is required. Sleeping, flex and body-transmission
+  terms require other metric paths.
   """
   return (
     m.opt.solver == types.SolverType.NEWTON
@@ -81,9 +82,8 @@ def _use_sparse_newton(m: types.Model, d: types.Data) -> bool:
     and not m.efm0_active
     and not m.has_flex_passive
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
-    and d.nworld <= 2
     and m.nv >= 1024
-    and 0 < d.njmax <= min(1024, m.nv // 4)
+    and d.njmax > 0
   )
 
 
@@ -152,18 +152,26 @@ def _create_solver_context(
     # captured into a graph. Reuse their large scratch buffers instead of retaining
     # a separate workspace for each solve in the graph.
     workspace = getattr(d, "_sparse_newton_workspace", None)
-    key = (nworld, njmax, nv, str(d.qacc.device))
+    key = (nworld, njmax, nv, m.efm_qH_maxrow, str(d.qacc.device))
     if workspace is None or workspace[0] != key:
+      capacity = min(njmax, nv)
       workspace = (key, {
-        "sparse_rhs": wp.empty((nworld, njmax, nv), dtype=float),
-        "sparse_solution": wp.empty((nworld, njmax, nv), dtype=wp.float64),
-        "sparse_gram": wp.empty((nworld, njmax, njmax), dtype=wp.float64),
+        "sparse_columns": wp.empty((nworld, capacity, m.efm_qH_maxrow), dtype=int),
+        "sparse_values": wp.empty((nworld, capacity, m.efm_qH_maxrow), dtype=wp.float64),
+        "sparse_count": wp.empty((nworld, capacity), dtype=int),
+        "sparse_gram": wp.empty((nworld, capacity, capacity), dtype=wp.float64),
         "sparse_indices": wp.empty((nworld, njmax, 6), dtype=int),
         "sparse_weights": wp.empty((nworld, njmax, 6), dtype=float),
-        "sparse_schur": wp.empty((nworld, njmax, njmax), dtype=wp.float64),
-        "sparse_coeff": wp.empty((nworld, njmax), dtype=wp.float64),
-        "sparse_beta": wp.empty((nworld, njmax), dtype=wp.float64),
+        "sparse_schur": wp.empty((nworld, capacity, capacity), dtype=wp.float64),
+        "sparse_coeff": wp.empty((nworld, capacity), dtype=wp.float64),
+        "sparse_beta": wp.empty((nworld, capacity), dtype=wp.float64),
+        "sparse_jtb": wp.empty((nworld, nv), dtype=float),
+        "sparse_correction": wp.empty((nworld, nv), dtype=float),
+        "sparse_row_done": wp.empty((nworld,), dtype=bool),
+        "dof_needed": wp.empty((1,), dtype=int),
       })
+      if njmax >= nv:
+        workspace[1]["dof_cj"] = wp.empty((nworld, 128, nv), dtype=wp.float64)
       d._sparse_newton_workspace = workspace
     for name, value in workspace[1].items():
       setattr(ctx, name, value)
@@ -1887,7 +1895,7 @@ def _mark_constrained_trees(is_sparse: bool):
     efc_J_in: wp.array3d[float],
     # Out:
     tree_constrained_out: wp.array2d[int],
-  ):
+  ) -> None:
     worldid, efcid = wp.tid()
 
     if efcid >= nefc_in[worldid]:
@@ -3796,16 +3804,72 @@ def _jtdaj_inherited_records_per_thread(kernel: wp.Kernel, block_dim: int) -> in
 
 
 @wp.kernel
-def _sparse_newton_jacobian_rhs(
+def _sparse_newton_forward(
   nefc: wp.array[int], rownnz: wp.array2d[int], rowadr: wp.array2d[int],
-  colind: wp.array3d[int], jac: wp.array3d[float], rhs: wp.array3d[float],
+  colind: wp.array3d[int], jac: wp.array3d[float],
+  factor_nnz: wp.array[int], factor_adr: wp.array[int], factor_col: wp.array[int],
+  factor: wp.array2d[wp.float64], columns: wp.array3d[int],
+  values: wp.array3d[wp.float64], counts: wp.array2d[int], overflow: wp.array[int],
 ):
   world, row = wp.tid()
-  if row >= nefc[world]:
+  if row >= nefc[world] or nefc[world] > columns.shape[1]:
     return
+  count = int(0)
   adr = rowadr[world, row]
-  for k in range(rownnz[world, row]):
-    rhs[world, row, colind[world, 0, adr + k]] = jac[world, 0, adr + k]
+  # The elimination closure of each Jacobian dof is a path in the effective
+  # metric's elimination tree. Keep its union sorted for deterministic solves.
+  for j in range(rownnz[world, row]):
+    dof = colind[world, 0, adr + j]
+    while dof >= 0:
+      pos = int(0)
+      while pos < count and columns[world, row, pos] < dof:
+        pos += 1
+      if pos < count and columns[world, row, pos] == dof:
+        break
+      if count >= columns.shape[2]:
+        wp.printf("Sparse Newton forward support exceeds its model-derived bound in world %d row %d\n", world, row)
+        wp.atomic_or(overflow, world, wp.static(types.OverflowType.NJMAX_NNZ))
+        counts[world, row] = 0
+        return
+      for shift in range(count - pos):
+        i = count - shift
+        columns[world, row, i] = columns[world, row, i - 1]
+      columns[world, row, pos] = dof
+      count += 1
+      start = factor_adr[dof]
+      n = factor_nnz[dof]
+      dof = factor_col[start + n - 2] if n > 1 else -1
+  counts[world, row] = count
+  for i in range(count):
+    values[world, row, i] = wp.float64(0.0)
+  for j in range(rownnz[world, row]):
+    dof = colind[world, 0, adr + j]
+    lo = int(0)
+    hi = count
+    while lo < hi:
+      mid = (lo + hi) // 2
+      if columns[world, row, mid] < dof:
+        lo = mid + 1
+      else:
+        hi = mid
+    values[world, row, lo] = wp.float64(jac[world, 0, adr + j])
+  # qH = L' D L, so the forward phase eliminates high dofs first.
+  for j in range(count):
+    i = count - 1 - j
+    dof = columns[world, row, i]
+    x = values[world, row, i]
+    start = factor_adr[dof]
+    for k in range(factor_nnz[dof] - 1):
+      col = factor_col[start + k]
+      lo = int(0)
+      hi = i
+      while lo < hi:
+        mid = (lo + hi) // 2
+        if columns[world, row, mid] < col:
+          lo = mid + 1
+        else:
+          hi = mid
+      values[world, row, lo] -= factor[world, start + k] * x
 
 
 @wp.kernel
@@ -3867,72 +3931,29 @@ def _sparse_newton_curvature(
   weights[world, row, slot] = value
 
 
-@cache_kernel
-def _sparse_newton_solve_rhs(nv: int, nlevels: int):
-  @wp.func_native(snippet="WP_TILE_SYNC();")
-  def sync():
-    pass
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    nefc: wp.array[int], done: wp.array[bool], block_adr: wp.array[int],
-    updates: wp.array[wp.vec3i], target_update: wp.array[int], target_adr: wp.array[int],
-    target_offsets: wp.array[int], target_long: wp.array[int], lanes: int,
-    L: wp.array2d[wp.float64], D: wp.array2d[wp.float64], rhs: wp.array3d[float],
-    result: wp.array3d[wp.float64],
-  ):
-    world, row, tid = wp.tid()
-    if done[world] or row >= nefc[world]:
-      return
-    x = result[world, row]
-    for i in range(tid, wp.static(nv), wp.block_dim()):
-      if block_adr[i] == smooth.Q_LD_BLOCK_SPARSE:
-        x[i] = wp.float64(rhs[world, row, i])
-    sync()
-    for level in range(wp.static(nlevels)):
-      group = wp.static(nlevels) - 1 - level
-      for segment in range(target_offsets[group] + tid, target_offsets[group + 1], wp.block_dim()):
-        begin = target_adr[segment]
-        target = updates[target_update[begin]][0]
-        total = wp.float64(0.0)
-        for j in range(begin, target_adr[segment + 1]):
-          update = updates[target_update[j]]
-          total += L[world, update[2]] * x[update[1]]
-        x[target] -= total
-      sync()
-    for i in range(tid, wp.static(nv), wp.block_dim()):
-      if block_adr[i] == smooth.Q_LD_BLOCK_SPARSE:
-        x[i] *= D[world, i]
-    sync()
-    for level in range(wp.static(nlevels)):
-      group = wp.static(nlevels) + level
-      for segment in range(target_offsets[group] + tid, target_offsets[group + 1], wp.block_dim()):
-        begin = target_adr[segment]
-        target = updates[target_update[begin]][1]
-        total = wp.float64(0.0)
-        for j in range(begin, target_adr[segment + 1]):
-          update = updates[target_update[j]]
-          total += L[world, update[2]] * x[update[0]]
-        x[target] -= total
-      sync()
-  return kernel
-
-
 @wp.kernel
 def _sparse_newton_gram(
-  nefc: wp.array[int], rownnz: wp.array2d[int], rowadr: wp.array2d[int],
-  colind: wp.array3d[int], jac: wp.array3d[float], solution: wp.array3d[wp.float64],
-  gram: wp.array3d[wp.float64],
+  nefc: wp.array[int], columns: wp.array3d[int], values: wp.array3d[wp.float64],
+  counts: wp.array2d[int], diag: wp.array2d[wp.float64], gram: wp.array3d[wp.float64],
 ):
   world, row, col = wp.tid()
-  if row >= nefc[world] or col >= nefc[world]:
+  if nefc[world] > gram.shape[1] or row >= nefc[world] or col >= nefc[world]:
     return
-  value = wp.float64(0.0)
-  adr = rowadr[world, row]
-  for k in range(rownnz[world, row]):
-    p = adr + k
-    value += wp.float64(jac[world, 0, p]) * wp.float64(solution[world, col, colind[world, 0, p]])
-  gram[world, row, col] = value
+  i = int(0)
+  j = int(0)
+  total = wp.float64(0.0)
+  while i < counts[world, row] and j < counts[world, col]:
+    a = columns[world, row, i]
+    b = columns[world, col, j]
+    if a == b:
+      total += values[world, row, i] * diag[world, a] * values[world, col, j]
+      i += 1
+      j += 1
+    elif a < b:
+      i += 1
+    else:
+      j += 1
+  gram[world, row, col] = total
 
 
 @wp.kernel
@@ -3958,7 +3979,7 @@ def _sparse_newton_schur(
   schur: wp.array3d[wp.float64], coeff: wp.array2d[wp.float64],
 ):
   world, row, col = wp.tid()
-  if done[world] or row >= nefc[world] or col >= nefc[world]:
+  if done[world] or nefc[world] > schur.shape[1] or row >= nefc[world] or col >= nefc[world]:
     return
   value = wp.float64(0.0)
   for i in range(6):
@@ -3985,7 +4006,7 @@ def _sparse_newton_factor(
   nefc: wp.array[int], done: wp.array[bool], schur: wp.array3d[wp.float64], coeff: wp.array2d[wp.float64]
 ):
   world = wp.tid()
-  if done[world]:
+  if done[world] or nefc[world] > schur.shape[1]:
     return
   n = nefc[world]
   for j in range(n):
@@ -4018,7 +4039,7 @@ def _sparse_newton_beta(
   coeff: wp.array2d[wp.float64], beta: wp.array2d[wp.float64],
 ):
   world, col = wp.tid()
-  if done[world] or col >= nefc[world]:
+  if done[world] or nefc[world] > beta.shape[1] or col >= nefc[world]:
     return
   value = wp.float64(0.0)
   for row in range(nefc[world]):
@@ -4029,21 +4050,35 @@ def _sparse_newton_beta(
 
 
 @wp.kernel
+def _sparse_newton_jtb(
+  nefc: wp.array[int], done: wp.array[bool], rownnz: wp.array2d[int], rowadr: wp.array2d[int],
+  colind: wp.array3d[int], jac: wp.array3d[float], beta: wp.array2d[wp.float64], out: wp.array2d[float],
+):
+  world, dof = wp.tid()
+  if done[world] or nefc[world] > beta.shape[1]:
+    return
+  total = wp.float64(0.0)
+  for row in range(nefc[world]):
+    adr = rowadr[world, row]
+    for j in range(rownnz[world, row]):
+      if colind[world, 0, adr + j] == dof:
+        total += wp.float64(jac[world, 0, adr + j]) * beta[world, row]
+  out[world, dof] = float(total)
+
+
+@wp.kernel
 def _sparse_newton_direction(
-  nv: int, nefc: wp.array[int], done: wp.array[bool], solution: wp.array3d[wp.float64],
-  beta: wp.array2d[wp.float64], z: wp.array2d[float], grad: wp.array2d[float],
+  nv: int, nefc: wp.array[int], done: wp.array[bool], beta: wp.array2d[wp.float64],
+  correction: wp.array2d[float], z: wp.array2d[float], grad: wp.array2d[float],
   search: wp.array2d[float], search_dot: wp.array[float], decrement: wp.array[float],
 ):
   world, tid = wp.tid()
-  if done[world]:
+  if done[world] or nefc[world] > beta.shape[1]:
     return
   norm = float(0.0)
   dec = float(0.0)
   for i in range(tid, nv, wp.block_dim()):
-    value64 = wp.float64(z[world, i])
-    for row in range(nefc[world]):
-      value64 -= wp.float64(solution[world, row, i]) * beta[world, row]
-    value = float(value64)
+    value = z[world, i] - correction[world, i]
     search[world, i] = -value
     norm += value * value
     dec += value * grad[world, i]
@@ -4055,42 +4090,51 @@ def _sparse_newton_direction(
 
 
 def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
-  """Build M^-1 J' and J M^-1 J' once per solve, including every existing row."""
-  capacity = d.njmax
-  ctx.sparse_rhs.zero_()
+  """Build the chain-sparse forward solutions and their D-weighted Gram matrix."""
+  capacity = ctx.sparse_count.shape[1]
   wp.launch(
-    _sparse_newton_jacobian_rhs, dim=(d.nworld, capacity),
-    inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J],
-    outputs=[ctx.sparse_rhs],
-  )
-  layout = smooth._sparse_layout(m, True)
-  block = m.block_dim.solve_LD_sparse_fused if wp.get_device().is_cuda else 1
-  wp.launch(
-    _sparse_newton_solve_rhs(m.nv, layout.nlevels), dim=(d.nworld, capacity, block),
-    inputs=[d.nefc, ctx.done, layout.block_adr, layout.all_updates, layout.solve_target_update,
-            layout.solve_target_adr, layout.solve_target_offsets, layout.solve_target_long,
-            smooth._segment_lanes(block), d.efm_qHLD64, d.qHDiagInv64, ctx.sparse_rhs],
-    outputs=[ctx.sparse_solution], block_dim=block,
+    _sparse_newton_forward, dim=(d.nworld, capacity),
+    inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
+            m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, d.efm_qHLD64],
+    outputs=[ctx.sparse_columns, ctx.sparse_values, ctx.sparse_count, d.overflow],
   )
   wp.launch(
     _sparse_newton_gram, dim=(d.nworld, capacity, capacity),
-    inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.sparse_solution],
+    inputs=[d.nefc, ctx.sparse_columns, ctx.sparse_values, ctx.sparse_count, d.qHDiagInv64],
     outputs=[ctx.sparse_gram],
   )
 
 
+@wp.kernel
+def _sparse_newton_masks(
+  nefc: wp.array[int], done: wp.array[bool], capacity: int,
+  row_done: wp.array[bool], dof_needed: wp.array[int],
+):
+  needed = int(0)
+  for world in range(nefc.shape[0]):
+    use_dof = not done[world] and nefc[world] > capacity
+    row_done[world] = done[world] or use_dof
+    if use_dof:
+      needed = 1
+  dof_needed[0] = needed
+
+
 def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
-  capacity = d.njmax
-  derivative.eff_solve_qH(m, d, ctx.Mgrad, ctx.grad, done=ctx.done)
+  capacity = ctx.sparse_count.shape[1]
   wp.launch(
-    _sparse_newton_curvature, dim=(d.nworld, capacity, 6),
+    _sparse_newton_masks, dim=1, inputs=[d.nefc, ctx.done, capacity],
+    outputs=[ctx.sparse_row_done, ctx.dof_needed],
+  )
+  derivative.eff_solve_qH(m, d, ctx.Mgrad, ctx.grad, done=ctx.sparse_row_done)
+  wp.launch(
+    _sparse_newton_curvature, dim=(d.nworld, d.njmax, 6),
     inputs=[d.nefc, ctx.done, m.opt.impratio_invsqrt, d.contact.friction, d.contact.dim,
             d.contact.efc_address, d.efc.id, d.efc.state, d.efc.D, ctx.Jaref],
     outputs=[ctx.sparse_indices, ctx.sparse_weights],
   )
   wp.launch(
     _sparse_newton_jz, dim=(d.nworld, capacity),
-    inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.Mgrad],
+    inputs=[d.nefc, ctx.sparse_row_done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.Mgrad],
     outputs=[ctx.jv],
   )
   wp.launch(
@@ -4104,12 +4148,20 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
     inputs=[d.nefc, ctx.done, ctx.sparse_indices, ctx.sparse_weights, ctx.sparse_coeff],
     outputs=[ctx.sparse_beta],
   )
+  wp.launch(
+    _sparse_newton_jtb, dim=(d.nworld, m.nv),
+    inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.sparse_beta],
+    outputs=[ctx.sparse_jtb],
+  )
+  derivative.eff_solve_qH(m, d, ctx.sparse_correction, ctx.sparse_jtb, done=ctx.sparse_row_done)
   wp.launch_tiled(
     _sparse_newton_direction, dim=d.nworld,
-    inputs=[m.nv, d.nefc, ctx.done, ctx.sparse_solution, ctx.sparse_beta, ctx.Mgrad, ctx.grad],
+    inputs=[m.nv, d.nefc, ctx.done, ctx.sparse_beta, ctx.sparse_correction, ctx.Mgrad, ctx.grad],
     outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
     block_dim=m.block_dim.update_gradient_grad,
   )
+  if d.njmax > m.nv:
+    wp.capture_if(ctx.dof_needed, on_true=lambda: sparse_newton_dof.update(m, d, ctx))
 
 
 def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
@@ -4529,7 +4581,7 @@ def _solve_beta_finalize_tiled(warn_overflow: int):
     ctx_beta_out: wp.array[float],
     nsolving_out: wp.array[int],
     ctx_done_out: wp.array[bool],
-  ):
+  ) -> None:
     worldid, tid = wp.tid()
 
     if ctx_done_in[worldid]:
@@ -4598,7 +4650,7 @@ def _solve_done(warn_overflow: int):
     # Out:
     nsolving_out: wp.array[int],
     ctx_done_out: wp.array[bool],
-  ):
+  ) -> None:
     worldid = wp.tid()
 
     if ctx_done_in[worldid]:

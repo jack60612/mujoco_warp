@@ -1,0 +1,183 @@
+# Copyright 2025 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+import types
+
+import numpy as np
+import pytest
+import warp as wp
+
+from unittest import mock
+
+from mujoco_warp._src import discrete_coupled_test
+from mujoco_warp._src import solver
+from mujoco_warp._src import types as mjw_types
+from mujoco_warp._src import sparse_newton_dof
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_dof_direction_and_world_guard(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    n, rows = 3, 5
+    mass = np.array([[4.0, 0.2, 3.0, -0.1, 0.4, 2.0]])
+    jac = np.array([[1.0, 0.2, -0.3], [0.0, 1.0, 0.5], [0.4, -0.2, 1.0],
+                    [0.7, 0.1, 0.2], [-0.1, 0.5, 0.9]], dtype=np.float32)
+    # A non-diagonal curvature factor exercises the cone-block contraction.
+    c = np.array([[1, 0, 0, 0, 0], [0.2, 0.8, 0, 0, 0], [0, -0.3, 0.7, 0, 0],
+                  [0, 0, 0, 1.2, 0], [0, 0, 0, 0, 0.6]], dtype=np.float32)
+    ids = np.full((2, rows, 6), -1, dtype=np.int32)
+    weights = np.zeros((2, rows, 6), dtype=np.float32)
+    for row in range(rows):
+      ids[:, row, :rows] = np.arange(rows)
+      weights[:, row, :rows] = c[row]
+    arr = wp.array
+    d = types.SimpleNamespace(
+      nworld=2, njmax=rows, nefc=arr([rows, n], dtype=int), efm_qH64=arr(np.repeat(mass, 2, axis=0), dtype=wp.float64),
+      efc=types.SimpleNamespace(
+        J_rowadr=arr(np.tile(np.arange(rows, dtype=np.int32) * n, (2, 1)), dtype=int),
+        J_rownnz=arr(np.full((2, rows), n, dtype=np.int32), dtype=int),
+        J_colind=arr(np.tile(np.arange(n, dtype=np.int32), (2, 1, rows)), dtype=int),
+        J=arr(np.tile(jac.reshape(1, 1, -1), (2, 1, 1)), dtype=float),
+      ),
+    )
+    m = types.SimpleNamespace(
+      nv=n, efm_qH_rowadr=arr([0, 1, 3], dtype=int), efm_qH_rownnz=arr([1, 2, 3], dtype=int),
+      efm_qH_colind=arr([0, 0, 1, 0, 1, 2], dtype=int),
+      block_dim=types.SimpleNamespace(update_gradient_grad=32),
+    )
+    grad = np.array([[0.8, -1.1, 0.3], [1.0, 2.0, 3.0]], dtype=np.float32)
+    ctx = types.SimpleNamespace(
+      done=arr([False, False], dtype=bool), sparse_schur=wp.zeros((2, n, n), dtype=wp.float64),
+      dof_cj=wp.empty((2, 128, n), dtype=wp.float64),
+      sparse_indices=arr(ids, dtype=int), sparse_weights=arr(weights, dtype=float),
+      grad=arr(grad, dtype=float), sparse_coeff=wp.zeros((2, n), dtype=wp.float64),
+      search=arr(np.full((2, n), 7, dtype=np.float32), dtype=float),
+      search_dot=arr([7.0, 7.0], dtype=float), newton_decrement=arr([7.0, 7.0], dtype=float),
+    )
+    sparse_newton_dof.update(m, d, ctx)
+    if device.startswith("cuda"):
+      with wp.ScopedCapture() as capture:
+        sparse_newton_dof.update(m, d, ctx)
+      wp.capture_launch(capture.graph)
+      wp.capture_launch(capture.graph)
+    M = np.array([[4, .2, -.1], [.2, 3, .4], [-.1, .4, 2]])
+    H = M + (c.astype(np.float64) @ jac).T @ (c.astype(np.float64) @ jac)
+    x = np.linalg.solve(H, grad[0])
+    np.testing.assert_allclose(ctx.search.numpy()[0], -x, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(ctx.search_dot.numpy()[0], x @ x, rtol=1e-6)
+    np.testing.assert_allclose(ctx.newton_decrement.numpy()[0], x @ grad[0], rtol=1e-6)
+    np.testing.assert_array_equal(ctx.search.numpy()[1], np.full(n, 7))
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_blocked_factor_partial_tile(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    n = 35
+    rng = np.random.default_rng(3)
+    a = rng.standard_normal((n, n))
+    a = a.T @ a + np.eye(n)
+    h = wp.array(a[None], dtype=wp.float64)
+    nefc = wp.array([n + 1], dtype=int)
+    done = wp.array([False], dtype=bool)
+    for k in range(0, n, 32):
+      wp.launch_tiled(sparse_newton_dof._diagonal(min(32, n - k)), dim=1,
+                      inputs=[k, nefc, done, h], block_dim=128)
+      panels = (n - k - 1) // 32
+      if panels:
+        wp.launch_tiled(sparse_newton_dof._panel, dim=(1, panels), inputs=[k, nefc, done, h], block_dim=128)
+        wp.launch_tiled(sparse_newton_dof._trailing, dim=(1, panels, panels),
+                        inputs=[k, nefc, done, h], block_dim=128)
+    factor = np.triu(h.numpy()[0])
+    np.testing.assert_allclose(factor.T @ factor, a, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_all_curvature_batches_are_accumulated(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    n, rows = 2, 129
+    arr = wp.array
+    ids = np.full((1, rows, 6), -1, dtype=np.int32)
+    ids[0, :, 0] = np.arange(rows)
+    weights = np.zeros((1, rows, 6), dtype=np.float32)
+    weights[0, :, 0] = 1
+    jac = np.zeros((1, 1, rows * n), dtype=np.float32)
+    jac[0, 0, ::2] = 1
+    jac[0, 0, -1] = 2
+    d = types.SimpleNamespace(
+      nworld=1, njmax=rows, nefc=arr([rows], dtype=int), efm_qH64=arr([[2., 0., 3.]], dtype=wp.float64),
+      efc=types.SimpleNamespace(
+        J_rowadr=arr([np.arange(rows, dtype=np.int32) * n], dtype=int),
+        J_rownnz=arr(np.full((1, rows), n, dtype=np.int32), dtype=int),
+        J_colind=arr(np.tile(np.arange(n, dtype=np.int32), (1, 1, rows)), dtype=int), J=arr(jac, dtype=float),
+      ),
+    )
+    m = types.SimpleNamespace(
+      nv=n, efm_qH_rowadr=arr([0, 1], dtype=int), efm_qH_rownnz=arr([1, 2], dtype=int),
+      efm_qH_colind=arr([0, 0, 1], dtype=int), block_dim=types.SimpleNamespace(update_gradient_grad=32),
+    )
+    ctx = types.SimpleNamespace(
+      done=arr([False], dtype=bool), sparse_schur=wp.zeros((1, n, n), dtype=wp.float64),
+      dof_cj=wp.empty((1, 128, n), dtype=wp.float64), sparse_indices=arr(ids, dtype=int),
+      sparse_weights=arr(weights, dtype=float), grad=arr([[1., 2.]], dtype=float),
+      sparse_coeff=wp.zeros((1, n), dtype=wp.float64), search=wp.zeros((1, n), dtype=float),
+      search_dot=wp.zeros(1, dtype=float), newton_decrement=wp.zeros(1, dtype=float),
+    )
+    sparse_newton_dof.update(m, d, ctx)
+    expected = -np.linalg.solve(np.array([[131., 2.], [2., 7.]]), [1., 2.])
+    np.testing.assert_allclose(ctx.search.numpy()[0], expected, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("state", [
+  mjw_types.ConstraintState.CONE, mjw_types.ConstraintState.QUADRATIC, mjw_types.ConstraintState.SATISFIED,
+])
+def test_real_contact_direction_matches_dense_and_row_space(device, state):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    helper = discrete_coupled_test.SparseNewtonTest()
+    m, d, dense, row, active = helper._contexts()
+    helper._set_contact_state(d, dense, row, state)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=False):
+      solver._update_gradient(m, d, dense)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      solver._update_gradient(m, d, row)
+    dense_search = dense.search.numpy().copy()
+    row_search = row.search.numpy().copy()
+    indices = wp.full((1, d.njmax, 6), -1, dtype=int)
+    weights = wp.zeros((1, d.njmax, 6), dtype=float)
+    wp.launch(
+      solver._sparse_newton_curvature, dim=(1, d.njmax, 6),
+      inputs=[d.nefc, dense.done, m.opt.impratio_invsqrt, d.contact.friction, d.contact.dim,
+              d.contact.efc_address, d.efc.id, d.efc.state, d.efc.D, dense.Jaref],
+      outputs=[indices, weights],
+    )
+    # Additional zero-curvature rows trigger DOF space without changing the Hessian.
+    assert active <= m.nv < d.njmax
+    d.nefc = wp.array([m.nv + 1], dtype=int)
+    ctx = types.SimpleNamespace(
+      done=dense.done, grad=dense.grad, sparse_schur=wp.empty((1, m.nv, m.nv), dtype=wp.float64),
+      dof_cj=wp.empty((1, 128, m.nv), dtype=wp.float64), sparse_indices=indices, sparse_weights=weights,
+      sparse_coeff=wp.empty((1, m.nv), dtype=wp.float64), search=wp.empty((1, m.nv), dtype=float),
+      search_dot=wp.empty(1, dtype=float), newton_decrement=wp.empty(1, dtype=float),
+    )
+    sparse_newton_dof.update(m, d, ctx)
+    np.testing.assert_allclose(ctx.search.numpy(), dense_search, rtol=3e-3, atol=3e-4)
+    np.testing.assert_allclose(ctx.search.numpy(), row_search, rtol=3e-3, atol=3e-4)
