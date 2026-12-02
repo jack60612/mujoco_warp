@@ -172,6 +172,8 @@ def _create_solver_context(
       })
       if njmax >= nv:
         workspace[1]["dof_cj"] = wp.empty((nworld, 128, nv), dtype=wp.float64)
+        workspace[1]["dof_batch"] = wp.empty((1,), dtype=int)
+        workspace[1]["dof_batch_active"] = wp.empty((1,), dtype=int)
       d._sparse_newton_workspace = workspace
     for name, value in workspace[1].items():
       setattr(ctx, name, value)
