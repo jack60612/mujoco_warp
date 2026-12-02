@@ -57,23 +57,19 @@ def _add(world: int, nefc: wp.array[int], rhs: wp.array2d[wp.float32], x: wp.arr
     x[world, i] += wp.float64(rhs[world, i])
 
 
-@wp.func
-def _residual_value(world: int, i: int, n: int, h: wp.array3d[wp.float64],
-                    b: wp.array2d[wp.float64], x: wp.array2d[wp.float64]) -> wp.float64:
-  value = b[world, i]
-  for j in range(n):
-    value -= h[world, i, j] * x[world, j]
-  return value
-
-
 @wp.kernel
-def _residual(world: int, size: int, nefc: wp.array[int], h: wp.array3d[wp.float64],
-              b: wp.array2d[wp.float64], x: wp.array2d[wp.float64], rhs: wp.array2d[wp.float32]):
-  i = wp.tid()
+def _residual(world: int, nefc: wp.array[int], h: wp.array3d[wp.float64],
+              b: wp.array2d[wp.float64], x: wp.array2d[wp.float64],
+              rhs: wp.array2d[wp.float32], residual64: wp.array2d[wp.float64]):
+  row = wp.tid()
+  n = nefc[world]
   value = wp.float64(0.0)
-  if i < nefc[world]:
-    value = _residual_value(world, i, nefc[world], h, b, x)
-  rhs[world, i] = wp.float32(value)
+  if row < n:
+    value = b[world, row]
+    for col in range(n):
+      value -= h[world, col, row] * x[world, col]
+  residual64[world, row] = value
+  rhs[world, row] = wp.float32(value)
 
 
 @wp.kernel
@@ -82,14 +78,14 @@ def _reset_refinement(world: int, count: wp.array[int]):
 
 
 @wp.kernel(module="unique", enable_backward=False)
-def _refinement_state(world: int, advance: bool, nefc: wp.array[int], h: wp.array3d[wp.float64],
-                      b: wp.array2d[wp.float64], x: wp.array2d[wp.float64], info: wp.array2d[int],
-                      count: wp.array[int], active: wp.array[int]):
+def _refinement_state(world: int, advance: bool, nefc: wp.array[int], residual64: wp.array2d[wp.float64],
+                      b: wp.array2d[wp.float64], info: wp.array2d[int], count: wp.array[int],
+                      active: wp.array[int], overflow: wp.array[int]):
   _, tid = wp.tid()
   rr = wp.float64(0.0)
   bb = wp.float64(0.0)
   for i in range(tid, nefc[world], wp.block_dim()):
-    r = _residual_value(world, i, nefc[world], h, b, x)
+    r = residual64[world, i]
     rr += r * r
     bb += b[world, i] * b[world, i]
   rs = wp.tile_reduce(wp.add, wp.tile(rr, preserve_type=True))
@@ -97,24 +93,10 @@ def _refinement_state(world: int, advance: bool, nefc: wp.array[int], h: wp.arra
   if tid == 0:
     if advance:
       count[world] += 1
-    active[world] = int(info[world, 0] == 0 and info[world, 1] == 0 and wp.isfinite(rs[0])
-                        and rs[0] > wp.float64(1.0e-24) * bs[0] and count[world] < 8)
-
-
-@wp.kernel(module="unique", enable_backward=False)
-def _check(world: int, nefc: wp.array[int], h: wp.array3d[wp.float64], b: wp.array2d[wp.float64],
-           x: wp.array2d[wp.float64], info: wp.array2d[int], overflow: wp.array[int]):
-  _, tid = wp.tid()
-  rr = wp.float64(0.0)
-  bb = wp.float64(0.0)
-  for i in range(tid, nefc[world], wp.block_dim()):
-    r = _residual_value(world, i, nefc[world], h, b, x)
-    rr += r * r
-    bb += b[world, i] * b[world, i]
-  rs = wp.tile_reduce(wp.add, wp.tile(rr, preserve_type=True))
-  bs = wp.tile_reduce(wp.add, wp.tile(bb, preserve_type=True))
-  if tid == 0:
-    if info[world, 0] != 0 or info[world, 1] != 0 or not wp.isfinite(rs[0]) or rs[0] > wp.float64(1.0e-24) * bs[0]:
+    failed = info[world, 0] != 0 or info[world, 1] != 0 or not wp.isfinite(rs[0])
+    inaccurate = rs[0] > wp.float64(1.0e-24) * bs[0]
+    active[world] = int(not failed and inaccurate and count[world] < 8)
+    if failed or (inaccurate and count[world] >= 8):
       wp.atomic_or(overflow, world, wp.static(OverflowType.NEWTON_REFINEMENT))
       wp.printf("Newton cuSOLVER refinement failed world %d: info %d %d residual2 %.17e rhs2 %.17e\n",
                 world, info[world, 0], info[world, 1], rs[0], bs[0])
@@ -184,6 +166,7 @@ class Solver:
     self.matrix = wp.empty((worlds * capacity * capacity,), dtype=wp.float32)
     self.rhs = wp.empty((worlds, capacity), dtype=wp.float32)
     self.original = wp.empty((worlds, capacity), dtype=wp.float64)
+    self.residual64 = wp.empty((worlds, capacity), dtype=wp.float64)
     self.info = wp.empty((worlds, 4), dtype=int)
     self.flags = [wp.empty((worlds,), dtype=int) for _ in self.buckets]
     self.refine_count = wp.empty((worlds,), dtype=int)
@@ -193,7 +176,7 @@ class Solver:
     sizes = []
     for n in self.buckets:
       size = i()
-      self._check_status(self.lib.cusolverDnSpotrf_bufferSize(self.handle, 0, n, p(self.matrix.ptr), n, ct.byref(size)))
+      self._check_status(self.lib.cusolverDnSpotrf_bufferSize(self.handle, 1, n, p(self.matrix.ptr), n, ct.byref(size)))
       sizes.append(size.value)
     self.work = wp.empty(max(sizes), dtype=wp.float32)
     if need_dof:
@@ -217,22 +200,22 @@ class Solver:
           mat = ct.c_void_p(self.matrix.ptr + world * self.capacity * self.capacity * 4)
           rhs = ct.c_void_p(self.rhs.ptr + world * self.capacity * 4)
           info = self.info.ptr + world * 16
-          self._check_status(self.lib.cusolverDnSpotrf(self.handle, 0, size, mat, size, ct.c_void_p(self.work.ptr), self.work.size, ct.c_void_p(info)))
-          self._check_status(self.lib.cusolverDnSpotrs(self.handle, 0, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
+          self._check_status(self.lib.cusolverDnSpotrf(self.handle, 1, size, mat, size, ct.c_void_p(self.work.ptr), self.work.size, ct.c_void_p(info)))
+          self._check_status(self.lib.cusolverDnSpotrs(self.handle, 1, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
           wp.launch(_add, dim=size, inputs=[world, nefc, self.rhs], outputs=[x])
           wp.launch(_reset_refinement, dim=1, inputs=[world], outputs=[self.refine_count])
           def update_state(advance):
+            wp.launch(_residual, dim=size, inputs=[world, nefc, h, self.original, x],
+                      outputs=[self.rhs, self.residual64])
             wp.launch_tiled(_refinement_state, dim=1,
-                            inputs=[world, advance, nefc, h, self.original, x, self.info],
-                            outputs=[self.refine_count, self.refine_active], block_dim=256)
+                            inputs=[world, advance, nefc, self.residual64, self.original, self.info],
+                            outputs=[self.refine_count, self.refine_active, overflow], block_dim=256)
           update_state(False)
           def refine():
-            wp.launch(_residual, dim=size, inputs=[world, size, nefc, h, self.original, x], outputs=[self.rhs])
-            self._check_status(self.lib.cusolverDnSpotrs(self.handle, 0, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
+            self._check_status(self.lib.cusolverDnSpotrs(self.handle, 1, size, 1, mat, size, rhs, size, ct.c_void_p(info + 4)))
             wp.launch(_add, dim=size, inputs=[world, nefc, self.rhs], outputs=[x])
             update_state(True)
           wp.capture_while(self.refine_active[world:world + 1], while_body=refine)
-          wp.launch_tiled(_check, dim=1, inputs=[world, nefc, h, self.original, x, self.info], outputs=[overflow], block_dim=256)
         wp.capture_if(flags[world:world + 1], on_true=solve)
       lower = size
 
