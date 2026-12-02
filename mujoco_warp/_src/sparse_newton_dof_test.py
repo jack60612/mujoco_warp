@@ -18,6 +18,11 @@ import numpy as np
 import pytest
 import warp as wp
 
+from unittest import mock
+
+from mujoco_warp._src import discrete_coupled_test
+from mujoco_warp._src import solver
+from mujoco_warp._src import types as mjw_types
 from mujoco_warp._src import sparse_newton_dof
 
 
@@ -137,3 +142,42 @@ def test_all_curvature_batches_are_accumulated(device):
     sparse_newton_dof.update(m, d, ctx)
     expected = -np.linalg.solve(np.array([[131., 2.], [2., 7.]]), [1., 2.])
     np.testing.assert_allclose(ctx.search.numpy()[0], expected, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("state", [
+  mjw_types.ConstraintState.CONE, mjw_types.ConstraintState.QUADRATIC, mjw_types.ConstraintState.SATISFIED,
+])
+def test_real_contact_direction_matches_dense_and_row_space(device, state):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    helper = discrete_coupled_test.SparseNewtonTest()
+    m, d, dense, row, active = helper._contexts()
+    helper._set_contact_state(d, dense, row, state)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=False):
+      solver._update_gradient(m, d, dense)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      solver._update_gradient(m, d, row)
+    dense_search = dense.search.numpy().copy()
+    row_search = row.search.numpy().copy()
+    indices = wp.full((1, d.njmax, 6), -1, dtype=int)
+    weights = wp.zeros((1, d.njmax, 6), dtype=float)
+    wp.launch(
+      solver._sparse_newton_curvature, dim=(1, d.njmax, 6),
+      inputs=[d.nefc, dense.done, m.opt.impratio_invsqrt, d.contact.friction, d.contact.dim,
+              d.contact.efc_address, d.efc.id, d.efc.state, d.efc.D, dense.Jaref],
+      outputs=[indices, weights],
+    )
+    # Additional zero-curvature rows trigger DOF space without changing the Hessian.
+    assert active <= m.nv < d.njmax
+    d.nefc = wp.array([m.nv + 1], dtype=int)
+    ctx = types.SimpleNamespace(
+      done=dense.done, grad=dense.grad, sparse_schur=wp.empty((1, m.nv, m.nv), dtype=wp.float64),
+      dof_cj=wp.empty((1, 128, m.nv), dtype=wp.float64), sparse_indices=indices, sparse_weights=weights,
+      sparse_coeff=wp.empty((1, m.nv), dtype=wp.float64), search=wp.empty((1, m.nv), dtype=float),
+      search_dot=wp.empty(1, dtype=float), newton_decrement=wp.empty(1, dtype=float),
+    )
+    sparse_newton_dof.update(m, d, ctx)
+    np.testing.assert_allclose(ctx.search.numpy(), dense_search, rtol=3e-3, atol=3e-4)
+    np.testing.assert_allclose(ctx.search.numpy(), row_search, rtol=3e-3, atol=3e-4)
