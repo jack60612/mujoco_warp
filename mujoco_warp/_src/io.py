@@ -1783,6 +1783,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_qH_factor_target_adr = efm_targets["factor_target_adr"]
   m.efm_qH_factor_target_offsets_host = efm_targets["factor_target_offsets_host"]
   m.efm_qH_factor_target_long_host = efm_targets["factor_target_long_host"]
+  factor_sizes = np.diff(efm_targets["factor_target_adr"])
+  heavy = np.flatnonzero(factor_sizes > types.M_SPARSE_FACTOR_BLOCK_MIN).astype(np.int32)
+  m.efm_qH_factor_heavy = heavy if len(heavy) else np.zeros(1, dtype=np.int32)
+  m.efm_qH_factor_heavy_offsets_host = tuple(
+    int(x) for x in np.searchsorted(heavy, efm_targets["factor_target_offsets_host"])
+  )
   m.efm_qH_solve_target_update = efm_targets["solve_target_update"]
   m.efm_qH_solve_target_adr = efm_targets["solve_target_adr"]
   m.efm_qH_solve_target_offsets = efm_targets["solve_target_offsets"]
@@ -2103,6 +2109,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nefm_qH_level_offsets": len(m.efm_qH_level_offsets),
       "nefm_qH_factor_elem": len(m.efm_qH_factor_elem),
       "nefm_qH_factor_target_adr": len(m.efm_qH_factor_target_adr),
+      "nefm_qH_factor_heavy": len(m.efm_qH_factor_heavy),
       "nefm_qH_solve_target_update": len(m.efm_qH_solve_target_update),
       "nefm_qH_solve_target_adr": len(m.efm_qH_solve_target_adr),
       "nefm_qH_solve_target_offsets": len(m.efm_qH_solve_target_offsets),

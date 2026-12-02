@@ -4151,6 +4151,7 @@ def _sparse_newton_csc_compact(
   for row in range(nefc[world]):
     slot = lookup[world, row, dof]
     if slot != 0:
+      lookup[world, row, dof] = 0
       entries[world, pos] = wp.vec2i(row, slot)
       pos += 1
 
@@ -4225,10 +4226,6 @@ def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
   wp.launch(
     _sparse_newton_csc_compact, dim=ctx.sparse_csc_count.shape,
     inputs=[d.nefc, ctx.sparse_jac_lookup, ctx.sparse_csc_offset], outputs=[ctx.sparse_csc_entries],
-  )
-  wp.launch(
-    _sparse_newton_jac_lookup_clear, dim=ctx.sparse_jac_lookup.shape,
-    inputs=[d.nefc], outputs=[ctx.sparse_jac_lookup],
   )
   wp.launch(
     _sparse_newton_support, dim=(d.nworld, capacity),

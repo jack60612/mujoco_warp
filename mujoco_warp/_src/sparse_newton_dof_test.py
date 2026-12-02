@@ -109,6 +109,7 @@ def test_sparse_jtb_matches_original_with_duplicate_dofs(device):
     wp.utils.array_scan(count[0], offset[0], False)
     wp.launch(solver._sparse_newton_csc_compact, dim=count.shape,
               inputs=[nefc, lookup, offset], outputs=[entries])
+    np.testing.assert_array_equal(lookup.numpy(), np.zeros((1, 3, 4), dtype=np.int32))
     wp.launch(solver._sparse_newton_jtb, dim=(1, 4),
               inputs=[nefc, done, rownnz, rowadr, colind, jac, beta, count, offset, entries], outputs=[actual])
     wp.launch(_reference_jtb, dim=(1, 4), inputs=[nefc, rownnz, rowadr, colind, jac, beta], outputs=[expected])

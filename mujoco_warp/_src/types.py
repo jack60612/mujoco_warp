@@ -57,6 +57,7 @@ M_SPARSE_LEVEL_WIDTH_MIN = 32768
 # sums (entries of dofs with large subtrees) are split over the 32 lanes of a warp and reduced in a
 # fixed shuffle order.
 M_SPARSE_SEGMENT_SERIAL_MAX = 32
+M_SPARSE_FACTOR_BLOCK_MIN = 512
 
 # qLD_block_adr sentinels for factorless block layouts
 Q_LD_BLOCK_COMPACT = -2
@@ -1749,6 +1750,8 @@ class Model:
     efm_qH_factor_target_adr: qLD_factor_target_adr of the coupled metric factor
     efm_qH_factor_target_offsets_host: qLD_factor_target_offsets_host of the coupled metric factor
     efm_qH_factor_target_long_host: qLD_factor_target_long_host of the coupled metric factor
+    efm_qH_factor_heavy: coupled factor target segments requiring a full block
+    efm_qH_factor_heavy_offsets_host: per-level offsets into efm_qH_factor_heavy
     efm_qH_solve_target_update: qLD_solve_target_update of the coupled metric factor
     efm_qH_solve_target_adr: qLD_solve_target_adr of the coupled metric factor
     efm_qH_solve_target_offsets: qLD_solve_target_offsets of the coupled metric factor
@@ -2358,6 +2361,8 @@ class Model:
   efm_qH_factor_target_adr: array("nefm_qH_factor_target_adr", int)
   efm_qH_factor_target_offsets_host: tuple[int, ...]
   efm_qH_factor_target_long_host: tuple[int, ...]
+  efm_qH_factor_heavy: array("nefm_qH_factor_heavy", int)
+  efm_qH_factor_heavy_offsets_host: tuple[int, ...]
   efm_qH_solve_target_update: array("nefm_qH_solve_target_update", int)
   efm_qH_solve_target_adr: array("nefm_qH_solve_target_adr", int)
   efm_qH_solve_target_offsets: array("nefm_qH_solve_target_offsets", int)

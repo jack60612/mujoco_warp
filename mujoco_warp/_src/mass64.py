@@ -19,6 +19,7 @@ import warp as wp
 
 from mujoco_warp._src.types import Q_LD_BLOCK_COMPACT, Q_LD_BLOCK_SPARSE
 from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import M_SPARSE_FACTOR_BLOCK_MIN
 from mujoco_warp._src.warp_util import cache_kernel
 
 @wp.func_native(snippet="""
@@ -39,7 +40,8 @@ def _warp_sum64(value: wp.float64, lanes: int) -> wp.float64:
 
 @wp.kernel
 def _factor_owned(elems: wp.array[wp.vec4i], target_elem: wp.array[int], target_adr: wp.array[int],
-                  offset: int, long_start: int, serial_threads: int, lanes: int, L: wp.array2d[wp.float64]):
+                  offset: int, long_start: int, serial_threads: int, lanes: int, heavy_min: int,
+                  L: wp.array2d[wp.float64]):
   world, thread = wp.tid()
   segment = offset + thread
   lane = int(0)
@@ -52,6 +54,8 @@ def _factor_owned(elems: wp.array[wp.vec4i], target_elem: wp.array[int], target_
     lane = (thread - serial_threads) % lanes
     stride = lanes
   start = target_adr[segment]
+  if heavy_min > 0 and target_adr[segment + 1] - start > heavy_min:
+    return
   total = wp.float64(0.0)
   for j in range(start + lane, target_adr[segment + 1], stride):
     e = elems[target_elem[j]]
@@ -62,6 +66,21 @@ def _factor_owned(elems: wp.array[wp.vec4i], target_elem: wp.array[int], target_
     adr = elems[target_elem[start]][0]
     L[world, adr] = L[world, adr] - total
 
+
+@wp.kernel
+def _factor_heavy(elems: wp.array[wp.vec4i], target_elem: wp.array[int], target_adr: wp.array[int],
+                  heavy: wp.array[int], offset: int, L: wp.array2d[wp.float64]):
+  world, group, tid = wp.tid()
+  segment = heavy[offset + group]
+  start = target_adr[segment]
+  total = wp.float64(0.0)
+  for j in range(start + tid, target_adr[segment + 1], wp.block_dim()):
+    e = elems[target_elem[j]]
+    total += L[world, e[1]] * (L[world, e[2]] / L[world, e[3]])
+  value = wp.tile_reduce(wp.add, wp.tile(total, preserve_type=True))
+  if tid == 0:
+    adr = elems[target_elem[start]][0]
+    L[world, adr] = L[world, adr] - value[0]
 
 @wp.kernel
 def _factor_multipliers(rownnz: wp.array[int], rowadr: wp.array[int], updates: wp.array[wp.vec3i],
@@ -470,13 +489,21 @@ def factor_sparse(m, d, matrix, factor, diag, layout):
   levels = layout.levels_host
   targets = layout.targets_host
   targets_long = layout.targets_long_host
+  heavy = wp.get_device().is_cuda and layout.factor_target_adr is m.efm_qH_factor_target_adr
   lanes = 32 if wp.get_device().is_cuda else 1
   for level in reversed(range(len(levels) - 1)):
     serial = -(-(targets_long[level] - targets[level]) // lanes) * lanes
     threads = serial + lanes * (targets[level + 1] - targets_long[level])
     wp.launch(_factor_owned, dim=(d.nworld, threads),
               inputs=[layout.factor_elem, layout.factor_target_elem, layout.factor_target_adr, targets[level],
-                      targets_long[level], serial, lanes], outputs=[factor])
+                      targets_long[level], serial, lanes,
+                      M_SPARSE_FACTOR_BLOCK_MIN if heavy else 0], outputs=[factor])
+    if heavy:
+      first, end = m.efm_qH_factor_heavy_offsets_host[level:level + 2]
+      if end > first:
+        wp.launch_tiled(_factor_heavy, dim=(d.nworld, end - first),
+                        inputs=[layout.factor_elem, layout.factor_target_elem, layout.factor_target_adr,
+                                m.efm_qH_factor_heavy, first], outputs=[factor], block_dim=256)
     wp.launch(_factor_multipliers, dim=(d.nworld, levels[level + 1] - levels[level]),
               inputs=[layout.rownnz, layout.rowadr, layout.all_updates, levels[level]], outputs=[factor])
   wp.launch(_factor_diag, dim=(d.nworld, m.nv), inputs=[layout.rownnz, layout.rowadr, factor], outputs=[diag])
