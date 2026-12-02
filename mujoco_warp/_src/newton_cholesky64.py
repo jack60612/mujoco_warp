@@ -14,7 +14,6 @@
 # ==============================================================================
 """In-place tiled double-precision Newton factorization and solve."""
 from functools import lru_cache
-
 import warp as wp
 
 
@@ -45,12 +44,32 @@ def _pad(nefc: wp.array[int], done: wp.array[bool], dof: bool,
     rhs[world, row] = wp.float64(0.0)
 
 
+@wp.kernel
+def _loop_state(reset: bool, backward: bool, capacity: int, nefc: wp.array[int], done: wp.array[bool],
+                dof: bool, pos: wp.array[int], active: wp.array[int]):
+  maximum = int(0)
+  for w in range(nefc.shape[0]):
+    maximum = wp.max(maximum, _size(nefc[w], capacity, done[w], dof))
+  k = int(0)
+  if reset:
+    if backward:
+      k = ((maximum - 1) // 32) * 32
+  elif backward:
+    k = pos[0] - 32
+  else:
+    k = pos[0] + 32
+  pos[0] = k
+  active[0] = int(maximum > 0 and k >= 0 and k < maximum)
+
+
 @lru_cache(maxsize=None)
-def _diagonal(block: int):
+def _diagonal(block: int, tail: bool):
   @wp.kernel(module='unique', enable_backward=False)
-  def kernel(k: int, nefc: wp.array[int], done: wp.array[bool], dof: bool, h: wp.array3d[wp.float64]):
+  def kernel(pos: wp.array[int], nefc: wp.array[int], done: wp.array[bool], dof: bool, h: wp.array3d[wp.float64]):
     world = wp.tid()
-    if k >= _size(nefc[world], h.shape[1], done[world], dof):
+    k = pos[0]
+    is_tail = k + 32 > h.shape[1]
+    if k < 0 or k >= _size(nefc[world], h.shape[1], done[world], dof) or is_tail != wp.static(tail):
       return
     a = wp.tile_load(h[world], shape=(block, block), offset=(k, k), storage='shared')
     wp.tile_cholesky_inplace(a, fill_mode='upper')
@@ -59,37 +78,45 @@ def _diagonal(block: int):
 
 
 @wp.kernel(module='unique', enable_backward=False, module_options={'enable_mathdx_gemm': False})
-def _panel(k: int, nefc: wp.array[int], done: wp.array[bool], dof: bool, h: wp.array3d[wp.float64]):
-  world, col = wp.tid()
-  j = k + 32 * (col + 1)
-  if j >= _size(nefc[world], h.shape[1], done[world], dof):
-    return
-  diag = wp.tile_load(h[world], shape=(32, 32), offset=(k, k), storage='shared')
-  panel = wp.tile_load(h[world], shape=(32, 32), offset=(k, j), storage='shared')
-  wp.tile_lower_solve_inplace(wp.tile_transpose(diag), panel)
-  wp.tile_store(h[world], panel, offset=(k, j))
+def _panel(pos: wp.array[int], nefc: wp.array[int], done: wp.array[bool], dof: bool, h: wp.array3d[wp.float64]):
+  world, slot = wp.tid()
+  k = pos[0]
+  n = _size(nefc[world], h.shape[1], done[world], dof)
+  count = wp.max(0, (n - k - 1) // 32)
+  for col in range(slot, count, 128):
+    j = k + 32 * (col + 1)
+    diag = wp.tile_load(h[world], shape=(32, 32), offset=(k, k), storage='shared')
+    panel = wp.tile_load(h[world], shape=(32, 32), offset=(k, j), storage='shared')
+    wp.tile_lower_solve_inplace(wp.tile_transpose(diag), panel)
+    wp.tile_store(h[world], panel, offset=(k, j))
 
 
 @wp.kernel(module='unique', enable_backward=False, module_options={'enable_mathdx_gemm': False})
-def _trailing(k: int, nefc: wp.array[int], done: wp.array[bool], dof: bool, h: wp.array3d[wp.float64]):
-  world, row, col = wp.tid()
-  i, j = k + 32 * (row + 1), k + 32 * (col + 1)
-  if row > col or j >= _size(nefc[world], h.shape[1], done[world], dof):
-    return
-  left = wp.tile_load(h[world], shape=(32, 32), offset=(k, i), storage='shared')
-  right = wp.tile_load(h[world], shape=(32, 32), offset=(k, j), storage='shared')
-  out = wp.tile_load(h[world], shape=(32, 32), offset=(i, j), storage='shared')
-  wp.tile_matmul(wp.tile_transpose(left), right, out, alpha=-1.0)
-  wp.tile_store(h[world], out, offset=(i, j))
+def _trailing(pos: wp.array[int], nefc: wp.array[int], done: wp.array[bool], dof: bool, h: wp.array3d[wp.float64]):
+  world, slot = wp.tid()
+  k = pos[0]
+  n = _size(nefc[world], h.shape[1], done[world], dof)
+  count = wp.max(0, (n - k - 1) // 32)
+  for index in range(slot, count * count, 256):
+    row, col = index // count, index % count
+    if row <= col:
+      i, j = k + 32 * (row + 1), k + 32 * (col + 1)
+      left = wp.tile_load(h[world], shape=(32, 32), offset=(k, i), storage='shared')
+      right = wp.tile_load(h[world], shape=(32, 32), offset=(k, j), storage='shared')
+      out = wp.tile_load(h[world], shape=(32, 32), offset=(i, j), storage='shared')
+      wp.tile_matmul(wp.tile_transpose(left), right, out, alpha=-1.0)
+      wp.tile_store(h[world], out, offset=(i, j))
 
 
 @lru_cache(maxsize=None)
-def _diagonal_solve(block: int, backward: bool):
+def _diagonal_solve(block: int, tail: bool, backward: bool):
   @wp.kernel(module='unique', enable_backward=False)
-  def kernel(k: int, nefc: wp.array[int], done: wp.array[bool], dof: bool,
+  def kernel(pos: wp.array[int], nefc: wp.array[int], done: wp.array[bool], dof: bool,
              h: wp.array3d[wp.float64], rhs: wp.array2d[wp.float64]):
     world = wp.tid()
-    if k >= _size(nefc[world], h.shape[1], done[world], dof):
+    k = pos[0]
+    is_tail = k + 32 > h.shape[1]
+    if k < 0 or k >= _size(nefc[world], h.shape[1], done[world], dof) or is_tail != wp.static(tail):
       return
     diag = wp.tile_load(h[world], shape=(block, block), offset=(k, k), storage='shared')
     vec = wp.tile_reshape(wp.tile_load(rhs[world], shape=(block,), offset=(k,), storage='shared'), (block, 1))
@@ -102,53 +129,69 @@ def _diagonal_solve(block: int, backward: bool):
 
 
 @lru_cache(maxsize=None)
-def _rhs_update(block: int, backward: bool):
+def _rhs_update(block: int, tail: bool, backward: bool):
   @wp.kernel(module='unique', enable_backward=False, module_options={'enable_mathdx_gemm': False})
-  def kernel(k: int, nefc: wp.array[int], done: wp.array[bool], dof: bool,
+  def kernel(pos: wp.array[int], nefc: wp.array[int], done: wp.array[bool], dof: bool,
              h: wp.array3d[wp.float64], rhs: wp.array2d[wp.float64]):
-    world, col = wp.tid()
+    world, slot = wp.tid()
+    k = pos[0]
     n = _size(nefc[world], h.shape[1], done[world], dof)
-    if k >= n:
+    is_tail = k + 32 > h.shape[1]
+    if k < 0 or k >= n or is_tail != wp.static(tail):
       return
-    j = col * 32 if wp.static(backward) else k + (col + 1) * 32
-    if j >= n:
-      return
-    x = wp.tile_reshape(wp.tile_load(rhs[world], shape=(block,), offset=(k,), storage='shared'), (block, 1))
-    y = wp.tile_reshape(wp.tile_load(rhs[world], shape=(32,), offset=(j,), storage='shared'), (32, 1))
-    if wp.static(backward):
-      a = wp.tile_load(h[world], shape=(32, block), offset=(j, k), storage='shared')
-      wp.tile_matmul(a, x, y, alpha=-1.0)
-    else:
-      a = wp.tile_load(h[world], shape=(block, 32), offset=(k, j), storage='shared')
-      wp.tile_matmul(wp.tile_transpose(a), x, y, alpha=-1.0)
-    wp.tile_store(rhs[world], wp.tile_reshape(y, (32,)), offset=(j,))
+    count = k // 32 if wp.static(backward) else wp.max(0, (n - k - 1) // 32)
+    for col in range(slot, count, 128):
+      j = col * 32 if wp.static(backward) else k + (col + 1) * 32
+      x = wp.tile_reshape(wp.tile_load(rhs[world], shape=(block,), offset=(k,), storage='shared'), (block, 1))
+      y = wp.tile_reshape(wp.tile_load(rhs[world], shape=(32,), offset=(j,), storage='shared'), (32, 1))
+      if wp.static(backward):
+        a = wp.tile_load(h[world], shape=(32, block), offset=(j, k), storage='shared')
+        wp.tile_matmul(a, x, y, alpha=-1.0)
+      else:
+        a = wp.tile_load(h[world], shape=(block, 32), offset=(k, j), storage='shared')
+        wp.tile_matmul(wp.tile_transpose(a), x, y, alpha=-1.0)
+      wp.tile_store(rhs[world], wp.tile_reshape(y, (32,)), offset=(j,))
   return kernel
 
 
-def factor_solve(nefc, done, h, rhs, *, dof):
-  """Factor upper H and solve H x = rhs in place, with per-world device sizes.
-
-  For row space, n=nefc when nefc <= capacity; for DOF space, n=capacity
-  only when nefc > capacity. Other and done worlds are never modified.
-  """
+def factor_solve(nefc, done, h, rhs, pos, active, *, dof):
+  """Factor H and solve in place with device-selected active size and bounded workspace."""
   worlds, n, _ = h.shape
-  common = [nefc, done, dof, h]
-  wp.launch(_pad, dim=(worlds, n, 32), inputs=[*common, rhs])
-  for k in range(0, n, 32):
-    block = min(32, n - k)
-    wp.launch_tiled(_diagonal(block), dim=worlds, inputs=[k, *common], block_dim=128)
-    panels = (n - k - 1) // 32
-    if panels:
-      wp.launch_tiled(_panel, dim=(worlds, panels), inputs=[k, *common], block_dim=128)
-      wp.launch_tiled(_trailing, dim=(worlds, panels, panels), inputs=[k, *common], block_dim=128)
-  for k in range(0, n, 32):
-    block = min(32, n - k)
-    wp.launch_tiled(_diagonal_solve(block, False), dim=worlds, inputs=[k, *common, rhs], block_dim=128)
-    panels = (n - k - 1) // 32
-    if panels:
-      wp.launch_tiled(_rhs_update(block, False), dim=(worlds, panels), inputs=[k, *common, rhs], block_dim=128)
-  for k in range(((n - 1) // 32) * 32, -1, -32):
-    block = min(32, n - k)
-    wp.launch_tiled(_diagonal_solve(block, True), dim=worlds, inputs=[k, *common, rhs], block_dim=128)
-    if k:
-      wp.launch_tiled(_rhs_update(block, True), dim=(worlds, k // 32), inputs=[k, *common, rhs], block_dim=128)
+  common = [pos, nefc, done, dof, h]
+  tail = n % 32
+  wp.launch(_pad, dim=(worlds, n, 32), inputs=[nefc, done, dof, h, rhs])
+
+  def begin(backward):
+    wp.launch(_loop_state, dim=1, inputs=[True, backward, n, nefc, done, dof, pos, active])
+
+  def advance(backward):
+    wp.launch(_loop_state, dim=1, inputs=[False, backward, n, nefc, done, dof, pos, active])
+
+  def factor():
+    wp.launch_tiled(_diagonal(32, False), dim=worlds, inputs=common, block_dim=128)
+    if tail:
+      wp.launch_tiled(_diagonal(tail, True), dim=worlds, inputs=common, block_dim=128)
+    wp.launch_tiled(_panel, dim=(worlds, 128), inputs=common, block_dim=128)
+    wp.launch_tiled(_trailing, dim=(worlds, 256), inputs=common, block_dim=128)
+    advance(False)
+
+  def triangular(backward):
+    wp.launch_tiled(_diagonal_solve(32, False, backward), dim=worlds, inputs=[*common, rhs], block_dim=128)
+    if tail:
+      wp.launch_tiled(_diagonal_solve(tail, True, backward), dim=worlds, inputs=[*common, rhs], block_dim=128)
+    wp.launch_tiled(_rhs_update(32, False, backward), dim=(worlds, 128), inputs=[*common, rhs], block_dim=128)
+    if tail and backward:
+      wp.launch_tiled(_rhs_update(tail, True, backward), dim=(worlds, 128), inputs=[*common, rhs], block_dim=128)
+    advance(backward)
+
+  def run(body, backward):
+    begin(backward)
+    if wp.get_device().is_cuda:
+      wp.capture_while(active, while_body=body)
+    else:
+      for _ in range((n + 31) // 32):
+        body()
+
+  run(factor, False)
+  run(lambda: triangular(False), False)
+  run(lambda: triangular(True), True)

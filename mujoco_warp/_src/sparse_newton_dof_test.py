@@ -63,6 +63,7 @@ def test_dof_direction_and_world_guard(device):
       done=arr([False, False], dtype=bool), sparse_schur=wp.zeros((2, n, n), dtype=wp.float64),
       dof_cj=wp.empty((2, 128, n), dtype=wp.float64),
       dof_batch=wp.empty(1, dtype=int), dof_batch_active=wp.empty(1, dtype=int),
+      factor_pos=wp.empty(1, dtype=int), factor_active=wp.empty(1, dtype=int),
       sparse_indices=arr(ids, dtype=int), sparse_weights=arr(weights, dtype=float),
       grad=arr(grad, dtype=float), sparse_coeff=wp.zeros((2, n), dtype=wp.float64),
       search=arr(np.full((2, n), 7, dtype=np.float32), dtype=float),
@@ -114,6 +115,7 @@ def test_all_curvature_batches_are_accumulated(device):
       done=arr([False], dtype=bool), sparse_schur=wp.zeros((1, n, n), dtype=wp.float64),
       dof_cj=wp.empty((1, 128, n), dtype=wp.float64), sparse_indices=arr(ids, dtype=int),
       dof_batch=wp.empty(1, dtype=int), dof_batch_active=wp.empty(1, dtype=int),
+      factor_pos=wp.empty(1, dtype=int), factor_active=wp.empty(1, dtype=int),
       sparse_weights=arr(weights, dtype=float), grad=arr([[1., 2.]], dtype=float),
       sparse_coeff=wp.zeros((1, n), dtype=wp.float64), search=wp.zeros((1, n), dtype=float),
       search_dot=wp.zeros(1, dtype=float), newton_decrement=wp.zeros(1, dtype=float),
@@ -155,6 +157,7 @@ def test_real_contact_direction_matches_dense_and_row_space(device, state):
       done=dense.done, grad=dense.grad, sparse_schur=wp.empty((1, m.nv, m.nv), dtype=wp.float64),
       dof_cj=wp.empty((1, 128, m.nv), dtype=wp.float64), sparse_indices=indices, sparse_weights=weights,
       dof_batch=wp.empty(1, dtype=int), dof_batch_active=wp.empty(1, dtype=int),
+      factor_pos=wp.empty(1, dtype=int), factor_active=wp.empty(1, dtype=int),
       sparse_coeff=wp.empty((1, m.nv), dtype=wp.float64), search=wp.empty((1, m.nv), dtype=float),
       search_dot=wp.empty(1, dtype=float), newton_decrement=wp.empty(1, dtype=float),
     )

@@ -161,7 +161,9 @@ def update(m, d, ctx):
     for _ in range(0, d.njmax, 128):
       accumulate_batch()
   wp.launch(_copy_grad, dim=(d.nworld, n), inputs=[d.nefc, ctx.done, ctx.grad], outputs=[ctx.sparse_coeff])
-  newton_cholesky64.factor_solve(d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, dof=True)
+  newton_cholesky64.factor_solve(
+    d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, ctx.factor_pos, ctx.factor_active, dof=True
+  )
   wp.launch_tiled(
     _direction, dim=d.nworld,
     inputs=[d.nefc, ctx.done, ctx.sparse_coeff, ctx.grad],

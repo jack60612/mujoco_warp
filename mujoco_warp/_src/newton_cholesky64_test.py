@@ -40,16 +40,17 @@ def test_factor_solve_variable_size(device, dof):
     rhs = wp.array(vectors, dtype=wp.float64)
     nefc = wp.array(sizes, dtype=int)
     done = wp.array([False, False, False, False, False, True, False, False], dtype=bool)
+    pos, active = wp.empty(1, dtype=int), wp.empty(1, dtype=int)
     if device.startswith('cuda'):
       source_h = wp.clone(h)
       source_rhs = wp.clone(rhs)
       with wp.ScopedCapture() as capture:
         wp.copy(h, source_h)
         wp.copy(rhs, source_rhs)
-        newton_cholesky64.factor_solve(nefc, done, h, rhs, dof=dof)
+        newton_cholesky64.factor_solve(nefc, done, h, rhs, pos, active, dof=dof)
       wp.capture_launch(capture.graph)
     else:
-      newton_cholesky64.factor_solve(nefc, done, h, rhs, dof=dof)
+      newton_cholesky64.factor_solve(nefc, done, h, rhs, pos, active, dof=dof)
     actual = rhs.numpy()
     for w, count in enumerate(sizes):
       n = capacity if dof and count > capacity else count if not dof and count <= capacity else 0
