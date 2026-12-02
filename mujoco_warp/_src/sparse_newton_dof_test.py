@@ -23,6 +23,7 @@ from unittest import mock
 from mujoco_warp._src import discrete_coupled_test
 from mujoco_warp._src import solver
 from mujoco_warp._src import types as mjw_types
+from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src import sparse_newton_dof
 
 
@@ -156,6 +157,9 @@ def test_dof_direction_and_world_guard(device):
       search=arr(np.full((2, n), 7, dtype=np.float32), dtype=float),
       search_dot=arr([7.0, 7.0], dtype=float), newton_decrement=arr([7.0, 7.0], dtype=float),
     )
+    d.overflow = wp.zeros(2, dtype=int)
+    if device.startswith("cuda"):
+      ctx.cusolver = sparse_newton_cusolver.Solver(2, n)
     sparse_newton_dof.update(m, d, ctx)
     if device.startswith("cuda"):
       with wp.ScopedCapture() as capture:
@@ -229,6 +233,9 @@ def test_all_curvature_batches_are_accumulated(device):
       sparse_coeff=wp.zeros((1, n), dtype=wp.float64), search=wp.zeros((1, n), dtype=float),
       search_dot=wp.zeros(1, dtype=float), newton_decrement=wp.zeros(1, dtype=float),
     )
+    d.overflow = wp.zeros(1, dtype=int)
+    if device.startswith("cuda"):
+      ctx.cusolver = sparse_newton_cusolver.Solver(1, n)
     sparse_newton_dof.update(m, d, ctx)
     expected = -np.linalg.solve(np.array([[131., 2.], [2., 7.]]), [1., 2.])
     np.testing.assert_allclose(ctx.search.numpy()[0], expected, rtol=1e-6, atol=1e-7)
@@ -269,6 +276,20 @@ def test_real_contact_direction_matches_dense_and_row_space(device, state):
       sparse_coeff=wp.empty((1, m.nv), dtype=wp.float64), search=wp.empty((1, m.nv), dtype=float),
       search_dot=wp.empty(1, dtype=float), newton_decrement=wp.empty(1, dtype=float),
     )
+    if device.startswith("cuda"):
+      ctx.cusolver = sparse_newton_cusolver.Solver(1, m.nv)
     sparse_newton_dof.update(m, d, ctx)
     np.testing.assert_allclose(ctx.search.numpy(), dense_search, rtol=3e-3, atol=3e-4)
     np.testing.assert_allclose(ctx.search.numpy(), row_search, rtol=3e-3, atol=3e-4)
+
+
+def test_cpu_dof_factor_failure_latches_flag():
+  with wp.ScopedDevice("cpu"):
+    h = wp.array([[[1., 0.], [0., float("nan")]]], dtype=wp.float64)
+    nefc = wp.array([3], dtype=int)
+    done = wp.array([False], dtype=bool)
+    grad = wp.array([[1., 1.]], dtype=float)
+    x = wp.zeros((1, 2), dtype=wp.float64)
+    overflow = wp.zeros(1, dtype=int)
+    wp.launch(sparse_newton_dof._solve, dim=1, inputs=[nefc, done, h, grad, x, overflow])
+    assert overflow.numpy()[0] & mjw_types.OverflowType.NEWTON_REFINEMENT

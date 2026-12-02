@@ -24,6 +24,7 @@ import warp as wp
 
 from mujoco_warp._src import history
 from mujoco_warp._src import sleep
+from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
@@ -2619,6 +2620,20 @@ def _initial_body_awake(mjm: mujoco.MjModel, nworld: int, init_asleep: bool) -> 
   return body_awake_np
 
 
+def _prepare_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
+  # cuSOLVER handle creation is forbidden while a CUDA stream is capturing.
+  if (
+    d.qacc.device.is_cuda
+    and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+    and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+    and mjm.nv >= 1024
+    and d.njmax > 0
+    and is_sparse(mjm)
+  ):
+    d._sparse_newton_backend = sparse_newton_cusolver.Backend()
+
+
 def make_data(
   mjm: mujoco.MjModel,
   nworld: int = 1,
@@ -2836,6 +2851,7 @@ def make_data(
   d.dof_cdof.fill_(-1)
   d.cdof_dof.fill_(-1)
 
+  _prepare_sparse_newton_backend(mjm, d)
   warp_util.mark_batched(d)
   return d
 
@@ -3165,6 +3181,7 @@ def put_data(
   d.cdof_dof.fill_(-1)
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
+  _prepare_sparse_newton_backend(mjm, d)
   warp_util.mark_batched(d)
   return d
 

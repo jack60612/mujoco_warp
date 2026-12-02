@@ -786,6 +786,7 @@ class SparseNewtonTest(parameterized.TestCase):
       )
       with mock.patch.object(solver, "_use_sparse_newton", return_value=sparse):
         if graph:
+          mjw.forward(m, d)  # prepare the cuSOLVER handle on this stream before capture
           with wp.ScopedCapture() as capture:
             mjw.forward(m, d)
           wp.capture_launch(capture.graph)
