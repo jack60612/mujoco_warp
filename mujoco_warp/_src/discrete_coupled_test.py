@@ -767,6 +767,46 @@ class SparseNewtonTest(parameterized.TestCase):
     for eager, captured in zip(run(False), run(True)):
       np.testing.assert_allclose(captured, eager, rtol=3e-3, atol=3e-4)
 
+  def test_fresh_torch_stream_captured_steps_match_eager(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture needs a CUDA device")
+    import torch
+
+    def make():
+      _, _, m, d = test_data.fixture(
+        xml=_xml(False, floor=True), keyframe=0, nworld=1, nconmax=64, njmax=128,
+        overrides={
+          "opt.solver": types.SolverType.NEWTON,
+          "opt.cone": types.ConeType.ELLIPTIC,
+          "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE,
+        },
+      )
+      return m, d
+
+    reference_model, reference = make()
+    captured_model, captured = make()
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      mjw.step(reference_model, reference)
+      mjw.step(captured_model, captured)
+      wp.synchronize()
+      for _ in range(2):
+        torch_stream = torch.cuda.Stream()
+        stream = wp.stream_from_torch(torch_stream)
+        with wp.ScopedStream(stream):
+          with wp.ScopedCapture(stream=stream, capture_mode=wp.CaptureMode.RELAXED) as capture:
+            mjw.step(captured_model, captured)
+          for _ in range(3):
+            wp.capture_launch(capture.graph, stream=stream)
+            wp.synchronize_stream(stream)
+            with wp.ScopedDevice("cuda:0"):
+              mjw.step(reference_model, reference)
+            wp.synchronize()
+            for name in ("qpos", "qvel", "qacc"):
+              np.testing.assert_allclose(getattr(captured, name).numpy(), getattr(reference, name).numpy(),
+                                         rtol=1e-6, atol=1e-7)
+        self.assertEqual(int(captured.overflow.numpy()[0]), 0)
+
+
 
   @parameterized.parameters(False, True)
   def test_more_constraints_than_dofs_matches_dense(self, graph):

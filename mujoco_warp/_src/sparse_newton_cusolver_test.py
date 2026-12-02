@@ -132,6 +132,45 @@ def test_first_solve_inside_capture():
     assert overflow.numpy()[0] == 0
 
 
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires cuSOLVER")
+def test_relaxed_fresh_torch_stream_capture():
+  import torch
+
+  with wp.ScopedDevice("cuda:0"):
+    matrix = np.array([[3., .2], [.2, 2.]])
+    h = wp.array(matrix[None], dtype=wp.float64)
+    b = np.array([[1., 2.]])
+    x = wp.array(b, dtype=wp.float64)
+    nefc = wp.array([2], dtype=int)
+    done = wp.array([False], dtype=bool)
+    overflow = wp.zeros(1, dtype=int)
+    solver = sparse_newton_cusolver.Solver(1, 2)
+    solver.row_solve(nefc, done, h, x, overflow)
+    eager = x.numpy().copy()
+    for _ in range(2):
+      torch_stream = torch.cuda.Stream()
+      stream = wp.stream_from_torch(torch_stream)
+      x.assign(b)
+      wp.synchronize()
+      with wp.ScopedStream(stream):
+        with wp.ScopedCapture(stream=stream, capture_mode=wp.CaptureMode.RELAXED) as capture:
+          solver.row_solve(nefc, done, h, x, overflow)
+        for _ in range(3):
+          x.assign(b)
+          wp.capture_launch(capture.graph, stream=stream)
+        wp.synchronize_stream(stream)
+      np.testing.assert_array_equal(x.numpy(), eager)
+      assert overflow.numpy()[0] == 0
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires cuSOLVER")
+def test_backend_must_be_prepared_before_capture():
+  with wp.ScopedDevice("cuda:0"):
+    with pytest.raises(RuntimeError, match="backend must be created before CUDA graph capture"):
+      with wp.ScopedCapture():
+        sparse_newton_cusolver.Backend()
+
+
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
 def test_residual_failure_latches_flag():
   with wp.ScopedDevice("cuda:0"):
@@ -165,11 +204,6 @@ def test_adaptive_refinement_and_stream_handles():
     solver = sparse_newton_cusolver.Solver(1, 2)
     stream = wp.Stream()
     with wp.ScopedStream(stream):
-      with pytest.raises(RuntimeError, match="handle not prepared for capture stream"):
-        with wp.ScopedCapture():
-          solver.row_solve(nefc, done, h, x, overflow)
-      solver.row_solve(nefc, done, h, x, overflow)
-      x.assign(b)
       with wp.ScopedCapture() as capture:
         solver.row_solve(nefc, done, h, x, overflow)
       wp.capture_launch(capture.graph)
