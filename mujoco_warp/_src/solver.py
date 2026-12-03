@@ -67,6 +67,11 @@ def create_inverse_context(m: types.Model, d: types.Data) -> InverseContext:
     ls_exhausted=wp.empty((0,), dtype=bool),
   )
 
+def _use_dense_cusolver(m: types.Model, d: types.Data) -> bool:
+  return (m.opt.solver == types.SolverType.NEWTON and d.qacc.device.is_cuda
+          and sparse_newton_cusolver.use_dense_solver(m.nv, d.nworld))
+
+
 def _use_sparse_newton(m: types.Model, d: types.Data) -> bool:
   """Use row-space Newton only when the coupled discrete metric is an exact sparse factor.
 
@@ -84,6 +89,7 @@ def _use_sparse_newton(m: types.Model, d: types.Data) -> bool:
     and not m.efm0_active
     and not m.has_flex_passive
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and not _use_dense_cusolver(m, d)
     and (m.nv >= 1024 or d.qacc.device.is_cuda)
     and sparse_newton_cusolver.use_row_space(m.nv, d.nworld, d.njmax)
   )
@@ -110,7 +116,7 @@ def _create_solver_context(
 
   sparse_newton = _use_sparse_newton(m, d)
   alloc_h = m.opt.solver == types.SolverType.NEWTON and not sparse_newton
-  alloc_hfactor = alloc_h and nv > _BLOCK_CHOLESKY_DIM
+  alloc_hfactor = alloc_h and nv > _BLOCK_CHOLESKY_DIM and not _use_dense_cusolver(m, d)
   alloc_mgrad = m.opt.solver == types.SolverType.CG or sparse_newton
   alloc_incremental = _use_incremental(m)
   # the discrete warm start, qacc_smooth + qacc_constraint, is formed in this scratch
@@ -149,6 +155,22 @@ def _create_solver_context(
     efq_diag_inv=wp.empty((nworld, nv), dtype=wp.float64) if alloc_efq else None,
     efq_row0=wp.empty((nworld, m.efq_qH_eq_nrow.shape[0]), dtype=int) if alloc_efq else None,
   )
+  if _use_dense_cusolver(m, d):
+    workspace = getattr(d, "_dense_newton_workspace", None)
+    key = (nworld, nv_pad, str(d.qacc.device))
+    if workspace is None or workspace[0] != key:
+      workspace = (key, {
+        "dense_cusolver": sparse_newton_cusolver.Solver(
+          nworld, nv_pad, getattr(d, "_sparse_newton_backend", None), need_dof=False
+        ),
+        "dense_h64": wp.empty((nworld, nv_pad, nv_pad), dtype=wp.float64),
+        "dense_x64": wp.empty((nworld, nv_pad), dtype=wp.float64),
+        "dense_size": wp.empty((nworld,), dtype=int),
+        "dense_done": wp.empty((nworld,), dtype=bool),
+      })
+      d._dense_newton_workspace = workspace
+    for name, value in workspace[1].items():
+      setattr(ctx, name, value)
   if sparse_newton:
     # Consecutive solves on a Data instance execute in stream order, including when
     # captured into a graph. Reuse their large scratch buffers instead of retaining
@@ -3437,6 +3459,48 @@ def _padding_h(nv: int, ctx_done_in: wp.array[bool], ctx_h_out: wp.array3d[float
   ctx_h_out[worldid, dofid, dofid] = 1.0
 
 
+@wp.kernel
+def _dense_cusolver_prepare(
+  nv: int, skip_noflip: bool, done: wp.array[bool], changed: wp.array[int],
+  h: wp.array3d[float], grad: wp.array2d[float], h64: wp.array3d[wp.float64],
+  x64: wp.array2d[wp.float64], size: wp.array[int], dense_done: wp.array[bool],
+):
+  world, i, j = wp.tid()
+  n = h.shape[1]
+  value = float(0.0)
+  if i < nv and j < nv:
+    value = h[world, wp.min(i, j), wp.max(i, j)]
+  elif i == j:
+    value = 1.0
+  h64[world, i, j] = wp.float64(value)
+  if j == 0:
+    x64[world, i] = wp.float64(grad[world, i]) if i < nv else wp.float64(0.0)
+    if i == 0:
+      size[world] = n
+      dense_done[world] = done[world] or (skip_noflip and changed[world] == 0)
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _dense_cusolver_finish(
+  nv: int, done: wp.array[bool], grad: wp.array2d[float], x: wp.array2d[wp.float64],
+  search: wp.array2d[float], search_dot: wp.array[float], decrement: wp.array[float],
+):
+  world, tid = wp.tid()
+  if done[world]:
+    return
+  ss = float(0.0)
+  gs = float(0.0)
+  for i in range(tid, nv, wp.block_dim()):
+    value = float(x[world, i])
+    search[world, i] = -value
+    ss += value * value
+    gs += grad[world, i] * value
+  sums = wp.tile_reduce(wp.add, wp.tile(wp.vec2(ss, gs), preserve_type=True))
+  if tid == 0:
+    search_dot[world] = sums[0][0]
+    decrement[world] = sums[0][1]
+
+
 def _cholesky_factorize_solve(
   m: types.Model, d: types.Data, ctx: SolverContext, skip_unchanged: bool = False, skip_noflip: bool = False
 ):
@@ -3445,7 +3509,18 @@ def _cholesky_factorize_solve(
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
   """
-  if m.nv <= _BLOCK_CHOLESKY_DIM:
+  if _use_dense_cusolver(m, d):
+    wp.launch(
+      _dense_cusolver_prepare, dim=(d.nworld, m.nv_pad, m.nv_pad),
+      inputs=[m.nv, skip_noflip, ctx.done, ctx.state_changed_count if skip_noflip else d.nefc, ctx.h, ctx.grad],
+      outputs=[ctx.dense_h64, ctx.dense_x64, ctx.dense_size, ctx.dense_done],
+    )
+    ctx.dense_cusolver.row_solve(ctx.dense_size, ctx.dense_done, ctx.dense_h64, ctx.dense_x64, d.overflow)
+    wp.launch_tiled(
+      _dense_cusolver_finish, dim=d.nworld, inputs=[m.nv, ctx.dense_done, ctx.grad, ctx.dense_x64],
+      outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement], block_dim=256,
+    )
+  elif m.nv <= _BLOCK_CHOLESKY_DIM:
     wp.launch_tiled(
       _update_gradient_cholesky(m.nv, skip_noflip),
       dim=d.nworld,

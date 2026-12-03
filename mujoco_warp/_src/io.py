@@ -2686,10 +2686,15 @@ def _prepare_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
   if (
     d.qacc.device.is_cuda
     and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
-    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
-    and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
-    and sparse_newton_cusolver.use_row_space(mjm.nv, d.nworld, d.njmax)
-    and is_sparse(mjm)
+    and (
+      sparse_newton_cusolver.use_dense_solver(mjm.nv, d.nworld)
+      or (
+        mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+        and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+        and sparse_newton_cusolver.use_row_space(mjm.nv, d.nworld, d.njmax)
+        and is_sparse(mjm)
+      )
+    )
   ):
     d._sparse_newton_backend = sparse_newton_cusolver.Backend()
 
