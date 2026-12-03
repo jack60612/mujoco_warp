@@ -158,6 +158,16 @@ def validate_entry_inputs(entry, metric, extra_fields):
       raise ValueError("separate metric inputs do not have the entry's exact effective metric")
 
 
+def _prepare_metric(m, d, mass64, smooth, refactor):
+  inverse_ready = False
+  if refactor:
+    factor = getattr(mass64, "factor_effective", mass64.factor_sparse)
+    inverse_ready = bool(factor(m, d, d.efm_qH64, d.efm_qHLD64, d.qHDiagInv64, smooth._sparse_layout(m, True)))
+  # Older pinned forks solve directly from qHLD and have no inverse API.
+  if not inverse_ready and hasattr(mass64, "factor_inverse") and m.efm_inverse_offsets_host and d.efm_inverse64.shape[1]:
+    mass64.factor_inverse(m, d)
+
+
 def worker(args):
   import mujoco
   import mujoco_warp as mjw
@@ -248,12 +258,7 @@ def worker(args):
     if check_start:
       np.testing.assert_array_max_ulp(d.qacc.numpy(), entry["data.qacc"], maxulp=4)
       check_start = False
-    if args.refactor_metric:
-      factor = getattr(mass64, "factor_effective", mass64.factor_sparse)
-      factor(m, d, d.efm_qH64, d.efm_qHLD64, d.qHDiagInv64, smooth._sparse_layout(m, True))
-    # Older pinned forks solve directly from qHLD and have no inverse API.
-    if hasattr(mass64, "factor_inverse") and m.efm_inverse_offsets_host and d.efm_inverse64.shape[1]:
-      mass64.factor_inverse(m, d)
+    _prepare_metric(m, d, mass64, smooth, args.refactor_metric)
     context = ctx
     original(m, d, ctx, grad=grad, compact=compact)
 
@@ -266,6 +271,7 @@ def worker(args):
   for line in sys.stdin:
     command = line.strip()
     if command == "stop":
+      print("PARITY_STOPPED", flush=True)
       break
     index = int(command)
     if args.native_initial_qacc:
@@ -304,6 +310,28 @@ def read_event(proc, prefix, label):
       return json.loads(line[len(prefix):])
     print(f"[{label}] {line}", end="", flush=True)
   raise RuntimeError(f"{label} exited {proc.wait(timeout=30)} before {prefix.strip()}")
+
+
+def _shutdown_workers(processes):
+  failures = []
+  for side, proc in zip("AB", processes):
+    early = proc.poll() is not None
+    try:
+      output, _ = proc.communicate(input=None if early else "stop\n", timeout=30)
+    except subprocess.TimeoutExpired:
+      proc.kill()
+      output, _ = proc.communicate()
+      failures.append(f"{side} timed out during shutdown")
+    if output:
+      for line in output.splitlines():
+        print(f"[{side}] {line}", flush=True)
+    print(f"WORKER_EXIT {side} {proc.returncode}", flush=True)
+    if early or "PARITY_STOPPED" not in output.splitlines():
+      failures.append(f"{side} exited without acknowledging stop")
+    if proc.returncode != 0:
+      failures.append(f"{side} exited with status {proc.returncode}")
+  if failures:
+    raise RuntimeError("; ".join(failures))
 
 
 def run_tick(args, tick, output):
@@ -353,15 +381,7 @@ def run_tick(args, tick, output):
                      scaled_residual_f64=float(np.linalg.norm(gradient) * row["scale"]))
         results[side].append(row)
   finally:
-    for proc in processes:
-      if proc.poll() is None:
-        try:
-          proc.stdin.write("stop\n")
-          proc.stdin.flush()
-          proc.wait(timeout=30)
-        except (BrokenPipeError, subprocess.TimeoutExpired):
-          proc.kill()
-          proc.wait()
+    _shutdown_workers(processes)
   for side, rows in zip("AB", results):
     (output / f"{side}-observations.json").write_text(json.dumps(rows, indent=2, allow_nan=True) + "\n")
   return summarize(*results, args.tolerance, args.max_iterations,

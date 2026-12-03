@@ -1,4 +1,6 @@
+import subprocess
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,6 +29,48 @@ def sample(objective=10.0, **changes):
 
 def groups():
   return [sample() for _ in range(SAMPLES)], [sample() for _ in range(SAMPLES)]
+
+
+@pytest.mark.parametrize(("provided", "expected"), [(True, 7.0), (False, 9.0)])
+def test_production_inverse_is_not_overwritten(provided, expected):
+  model = SimpleNamespace(efm_inverse_offsets_host=[0])
+  data = SimpleNamespace(
+    efm_qH64=np.array([2.0]), efm_qHLD64=np.array([0.0]),
+    qHDiagInv64=np.array([0.0]), efm_inverse64=np.array([[0.0]]),
+  )
+
+  def factor(m, d, matrix, result, diag, layout):
+    d.efm_inverse64[:] = 7.0
+    return provided
+
+  def inverse(m, d):
+    d.efm_inverse64[:] = 9.0
+
+  mass64 = SimpleNamespace(factor_effective=factor, factor_sparse=factor, factor_inverse=inverse)
+  smooth = SimpleNamespace(_sparse_layout=lambda m, coupled: None)
+  saved_entry_parity._prepare_metric(model, data, mass64, smooth, True)
+  assert data.efm_inverse64[0, 0] == expected
+
+
+def test_nonzero_worker_exit_after_last_sample_fails_and_reaps_both():
+  def start(code):
+    return subprocess.Popen([sys.executable, "-u", "-c", code], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+  bad = start('import sys; sys.stdin.readline(); print("PARITY_STOPPED", flush=True); sys.exit(7)')
+  good = start('import sys; sys.stdin.readline(); print("PARITY_STOPPED", flush=True)')
+  with pytest.raises(RuntimeError, match="status 7"):
+    saved_entry_parity._shutdown_workers([bad, good])
+  assert bad.returncode == 7
+  assert good.returncode == 0
+
+
+def test_worker_exit_before_shutdown_fails_even_when_exit_zero():
+  worker = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+  worker.wait(timeout=10)
+  with pytest.raises(RuntimeError, match="without acknowledging stop"):
+    saved_entry_parity._shutdown_workers([worker])
 
 
 def test_each_solve_must_converge_even_if_quantiles_pass():
