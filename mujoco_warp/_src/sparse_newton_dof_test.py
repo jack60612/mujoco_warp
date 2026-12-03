@@ -122,6 +122,38 @@ def test_sparse_jtb_matches_original_with_duplicate_dofs(device):
     np.testing.assert_array_equal(actual.numpy(), expected.numpy())
 
 
+def test_sparse_support_warp_preserves_duplicate_dofs_and_scan_boundaries():
+  if not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice("cuda:0"):
+    nefc = wp.array([1], dtype=int)
+    rownnz = wp.array([[4]], dtype=int)
+    rowadr = wp.array([[0]], dtype=int)
+    colind = wp.array([[[64, 0, 32, 64]]], dtype=int)
+    jac = wp.array([[[1.0, 2.0, 3.0, 4.0]]], dtype=float)
+    factor_nnz = wp.array(np.ones(65, dtype=np.int32), dtype=int)
+    factor_adr = wp.array(np.arange(65, dtype=np.int32), dtype=int)
+    factor_col = wp.array(np.arange(65, dtype=np.int32), dtype=int)
+    factor = wp.zeros((1, 65), dtype=wp.float64)
+    args = [nefc, rownnz, rowadr, colind, jac, factor_nnz, factor_adr, factor_col, factor]
+    results = []
+    for kernel, dim, block in (
+      (solver._sparse_newton_support, (1, 1), 256),
+      (solver._sparse_newton_support_warp, (1, 1, 32), 32),
+    ):
+      columns = wp.zeros((1, 1, 65), dtype=int)
+      values = wp.zeros((1, 1, 65), dtype=wp.float64)
+      counts = wp.zeros((1, 1), dtype=int)
+      overflow = wp.zeros(1, dtype=int)
+      marks = wp.zeros((1, 1, 65), dtype=int)
+      wp.launch(kernel, dim=dim, inputs=args, outputs=[columns, values, counts, overflow, marks], block_dim=block)
+      results.append((columns.numpy()[0, 0, :3], values.numpy()[0, 0, :3], counts.numpy(), overflow.numpy()))
+    for reference, actual in zip(*results):
+      np.testing.assert_array_equal(actual, reference)
+    np.testing.assert_array_equal(results[1][0], [0, 32, 64])
+    np.testing.assert_array_equal(results[1][1], [2.0, 3.0, 4.0])
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 def test_dof_direction_and_world_guard(device):
   if device.startswith("cuda") and not wp.is_cuda_available():

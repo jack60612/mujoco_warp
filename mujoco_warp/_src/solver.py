@@ -3870,6 +3870,75 @@ def _sparse_newton_sync():
   pass
 
 
+@wp.func_native(snippet="#if defined(__CUDA_ARCH__)\nreturn __ballot_sync(0xffffffff, x);\n#else\nreturn 0;\n#endif\n")
+def _sparse_newton_ballot(x: int) -> wp.uint32:
+  pass
+
+
+@wp.func_native(snippet="#if defined(__CUDA_ARCH__)\nreturn __popc(x);\n#else\nreturn 0;\n#endif\n")
+def _sparse_newton_popc(x: wp.uint32) -> int:
+  pass
+
+
+@wp.kernel
+def _sparse_newton_support_warp(
+  nefc: wp.array[int], rownnz: wp.array2d[int], rowadr: wp.array2d[int],
+  colind: wp.array3d[int], jac: wp.array3d[float],
+  factor_nnz: wp.array[int], factor_adr: wp.array[int], factor_col: wp.array[int],
+  factor: wp.array2d[wp.float64], columns: wp.array3d[int],
+  values: wp.array3d[wp.float64], counts: wp.array2d[int], overflow: wp.array[int], marks: wp.array3d[int],
+):
+  world, row, lane = wp.tid()
+  if row >= nefc[world] or nefc[world] > columns.shape[1]:
+    return
+  adr = rowadr[world, row]
+  if lane == 0:
+    for j in range(rownnz[world, row]):
+      dof = colind[world, 0, adr + j]
+      while dof >= 0:
+        if marks[world, row, dof] != 0:
+          break
+        marks[world, row, dof] = 1
+        start = factor_adr[dof]
+        n = factor_nnz[dof]
+        dof = factor_col[start + n - 2] if n > 1 else -1
+  _sparse_newton_sync()
+  # Compact ascending dofs with one ballot per 32 entries. Every lane carries
+  # the same running count, so no global prefix sum is needed.
+  count = int(0)
+  for base in range(0, marks.shape[2], 32):
+    dof = base + lane
+    active = dof < marks.shape[2] and marks[world, row, dof] != 0
+    bits = _sparse_newton_ballot(int(active))
+    before = _sparse_newton_popc(bits & ((wp.uint32(1) << wp.uint32(lane)) - wp.uint32(1)))
+    if active and count + before < columns.shape[2]:
+      columns[world, row, count + before] = dof
+      values[world, row, count + before] = wp.float64(0.0)
+    count += _sparse_newton_popc(bits)
+  if count > columns.shape[2]:
+    if lane == 0:
+      wp.printf("Sparse Newton forward support exceeds its model-derived bound in world %d row %d\n", world, row)
+      wp.atomic_or(overflow, world, wp.static(types.OverflowType.NJMAX_NNZ))
+      counts[world, row] = 0
+    return
+  if lane == 0:
+    counts[world, row] = count
+  _sparse_newton_sync()
+  # A Jacobian row can repeat a dof; retain the serial last-write order.
+  if lane == 0:
+    for j in range(rownnz[world, row]):
+      dof = colind[world, 0, adr + j]
+      lo = int(0)
+      hi = count
+      while lo < hi:
+        mid = (lo + hi) // 2
+        if columns[world, row, mid] < dof:
+          lo = mid + 1
+        else:
+          hi = mid
+      values[world, row, lo] = wp.float64(jac[world, 0, adr + j])
+
+
 @wp.kernel
 def _sparse_newton_forward(
   nefc: wp.array[int], factor_nnz: wp.array[int], factor_adr: wp.array[int],
@@ -4255,13 +4324,16 @@ def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
     _sparse_newton_csc_compact, dim=ctx.sparse_csc_count.shape,
     inputs=[d.nefc, ctx.sparse_jac_lookup, ctx.sparse_csc_offset], outputs=[ctx.sparse_csc_entries],
   )
+  cuda = d.qacc.device.is_cuda
+  width = 32 if cuda else 1
   wp.launch(
-    _sparse_newton_support, dim=(d.nworld, capacity),
+    _sparse_newton_support_warp if cuda else _sparse_newton_support,
+    dim=(d.nworld, capacity, width) if cuda else (d.nworld, capacity),
     inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
             m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, d.efm_qHLD64],
     outputs=[ctx.sparse_columns, ctx.sparse_values, ctx.sparse_count, d.overflow, ctx.sparse_jac_lookup],
+    block_dim=width if cuda else 256,
   )
-  width = 32 if wp.get_device().is_cuda else 1
   wp.launch(
     _sparse_newton_forward, dim=(d.nworld, capacity, width),
     inputs=[d.nefc, m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, d.efm_qHLD64,
