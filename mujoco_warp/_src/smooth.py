@@ -1422,8 +1422,6 @@ def _factor_i_sparse(
   an explicit `layout` overrides both.
   """
   layout = layout if layout is not None else _sparse_layout(m, coupled)
-  if m.qLD_factor_omitted and layout.factor_elem is m.qLD_factor_elem:
-    raise ValueError("mass factorization schedule was omitted; recreate the model for this solver")
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   fused = _factor_sparse_fused(m, d.nworld, coupled, layout)
   if not det_atomics:

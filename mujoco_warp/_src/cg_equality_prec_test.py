@@ -28,7 +28,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import derivative
 from mujoco_warp._src import io
-from mujoco_warp._src import mass64
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src.types import ConstraintState
@@ -350,10 +349,6 @@ class CgEqualityPrecTest(parameterized.TestCase):
     newton.opt.solver = mjw.SolverType.CG
     with self.assertRaisesRegex(ValueError, "preconditioner was omitted"):
       solver._use_equality_prec(newton)
-    coupled = mjw.put_model(mujoco.MjModel.from_xml_string(_collars(tendon=True).replace('solver="CG"', 'solver="Newton"')))
-    self.assertTrue(coupled.qLD_factor_omitted)
-    with self.assertRaisesRegex(ValueError, "mass factorization schedule was omitted"):
-      mass64.factor_sparse(coupled, None, None, None, None, smooth._sparse_layout(coupled, False))
     _, _, m, d = test_data.fixture(xml=xml, keyframe=0)
     self.assertIsNotNone(solver._create_solver_context(m, d).efq_HLD)
     m.efq_qH_active = False

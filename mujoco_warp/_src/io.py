@@ -1747,16 +1747,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     efm_lay["factor_elem"], efm_lay["factor_elem_offsets"], efm_lay["all_updates"], efm_lay["level_offsets"]
   )
   m.efm_qH_coupled = efm_elimination is not None
-  # A discrete Newton model with a coupled metric factors that metric instead of M.
-  # Keep the mass solve schedules, but not the unused mass factorization elements.
-  m.qLD_factor_omitted = (
-    m.efm_qH_coupled
-    and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
-    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
-  )
-  if m.qLD_factor_omitted:
-    m.qLD_factor_elem = np.zeros((1, 4), dtype=np.int32)
-    m.qLD_factor_target_elem = np.zeros(1, dtype=np.int32)
   if efm_elimination is not None:
     parent = efm_elimination[0]
     depth = _efm_qH_depth(parent) + 1

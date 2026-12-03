@@ -2325,7 +2325,6 @@ class Model:
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
   qLD_level_offsets: array("nqLD_level_offsets", int)
-  qLD_factor_omitted: bool
   qLD_factor_elem: array("nqLD_factor_elem", wp.vec4i)
   qLD_factor_elem_offsets: array("nqLD_level_offsets", int)
   qLD_level_offsets_host: tuple[int, ...]
