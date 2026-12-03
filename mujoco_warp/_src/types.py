@@ -200,6 +200,7 @@ class OverflowType(enum.IntFlag):
     TACTILE: tactile sensor collision pair overflow
     NEWTON_REFINEMENT: sparse Newton factorization or refinement failed
     NEWTON_ROWS: sparse Newton row workspace capacity exceeded
+    MASS_FACTOR_RANGE: two-float effective mass factor exceeded its supported range or has an invalid pivot
     ALL: all overflows
   """
 
@@ -218,6 +219,7 @@ class OverflowType(enum.IntFlag):
   TACTILE = 1 << 11
   NEWTON_REFINEMENT = 1 << 12
   NEWTON_ROWS = 1 << 13
+  MASS_FACTOR_RANGE = 1 << 14
   ALL = (
     NEFC
     | NJMAX_NNZ
@@ -233,6 +235,7 @@ class OverflowType(enum.IntFlag):
     | TACTILE
     | NEWTON_REFINEMENT
     | NEWTON_ROWS
+    | MASS_FACTOR_RANGE
   )
 
 

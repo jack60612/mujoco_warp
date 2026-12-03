@@ -484,6 +484,18 @@ def solve_m_batched(m, d, x, y, workspace, world_mask=None):
             inputs=[world_mask, workspace], outputs=[x])
 
 
+def factor_effective(m, d, matrix, factor, diag, layout):
+  """Factor the coupled metric using the production solver's selected path."""
+  from mujoco_warp._src import solver
+
+  if matrix.device.is_cuda and solver._use_sparse_newton(m, d):
+    from mujoco_warp._src import mass_df
+
+    mass_df.factor_sparse(m, d, matrix, factor, diag, layout)
+  else:
+    factor_sparse(m, d, matrix, factor, diag, layout)
+
+
 def factor_sparse(m, d, matrix, factor, diag, layout):
   wp.copy(factor, matrix)
   levels = layout.levels_host
