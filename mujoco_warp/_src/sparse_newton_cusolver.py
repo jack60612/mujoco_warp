@@ -24,6 +24,17 @@ def use_row_space(nv: int, nworld: int, njmax: int) -> bool:
   """Choose row-space Newton for large systems or underfilled small batches."""
   return njmax > 0 and (nv >= 1024 or (nv >= 256 and nworld <= 4))
 
+def use_dense_solver(nv: int, nworld: int) -> bool:
+  """Use the multi-block factorization for an underfilled, medium-sized solve.
+
+  On the saved fruiting-wall Hessian, 1-world blocked/cuSOLVER medians were
+  0.420/0.171 ms at 256, 2.781/0.397 ms at 512 and 14.364/0.583 ms at 688.
+  At four worlds the 256 case reversed (0.420/0.665 ms); keep the conservative
+  one-world cutoff until the row-space and multiworld crossover is characterized.
+  The >=1024 systems keep their existing row-space dispatch.
+  """
+  return nworld == 1 and 256 <= nv < 1024
+
 
 
 @wp.kernel

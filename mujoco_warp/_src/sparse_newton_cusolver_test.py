@@ -20,6 +20,48 @@ from mujoco_warp._src import solver as newton_solver
 from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src.types import OverflowType
 
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires cuSOLVER")
+def test_dense_direction_capture_with_padding():
+  with wp.ScopedDevice("cuda:0"):
+    nv, n = 257, 272
+    rng = np.random.default_rng(19)
+    a = rng.standard_normal((nv, nv)).astype(np.float32)
+    matrix = a.T @ a + 10.0 * np.eye(nv, dtype=np.float32)
+    stored = np.full((1, n, n), np.nan, dtype=np.float32)
+    stored[0, :nv, :nv] = np.triu(matrix)
+    grad_cpu = rng.standard_normal((1, n)).astype(np.float32)
+    h = wp.array(stored, dtype=float)
+    grad = wp.array(grad_cpu, dtype=float)
+    done = wp.array([False], dtype=bool)
+    changed = wp.array([1], dtype=int)
+    h64 = wp.empty((1, n, n), dtype=wp.float64)
+    x = wp.empty((1, n), dtype=wp.float64)
+    size = wp.empty(1, dtype=int)
+    dense_done = wp.empty(1, dtype=bool)
+    search = wp.empty((1, nv), dtype=float)
+    search_dot = wp.empty(1, dtype=float)
+    decrement = wp.empty(1, dtype=float)
+    overflow = wp.zeros(1, dtype=int)
+    cusolver = sparse_newton_cusolver.Solver(1, n, need_dof=False)
+
+    def solve():
+      wp.launch(newton_solver._dense_cusolver_prepare, dim=(1, n, n),
+                inputs=[nv, False, done, changed, h, grad],
+                outputs=[h64, x, size, dense_done])
+      cusolver.row_solve(size, dense_done, h64, x, overflow)
+      wp.launch_tiled(newton_solver._dense_cusolver_finish, dim=1,
+                      inputs=[nv, dense_done, grad, x], outputs=[search, search_dot, decrement],
+                      block_dim=256)
+
+    with wp.ScopedCapture() as capture:
+      solve()
+    wp.capture_launch(capture.graph)
+    expected = np.linalg.solve(matrix.astype(np.float64), grad_cpu[0, :nv].astype(np.float64))
+    np.testing.assert_allclose(search.numpy()[0], -expected, rtol=2e-6, atol=1e-7)
+    np.testing.assert_allclose(search_dot.numpy()[0], expected @ expected, rtol=2e-6)
+    np.testing.assert_allclose(decrement.numpy()[0], grad_cpu[0, :nv] @ expected, rtol=2e-6)
+    assert overflow.numpy()[0] == 0
+
 @wp.kernel
 def _serial_residual(nefc: wp.array[int], h: wp.array3d[wp.float64], b: wp.array2d[wp.float64],
                      x: wp.array2d[wp.float64], out: wp.array2d[wp.float64]):
