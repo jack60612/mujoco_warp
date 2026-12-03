@@ -31,6 +31,7 @@ from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_fa
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_factorize_solve_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
 from mujoco_warp._src.block_cholesky import solve_search_sums
+from mujoco_warp._src.mass64 import _warp_sum64
 from mujoco_warp._src.types import Q_LD_BLOCK_SPARSE
 from mujoco_warp._src.types import InverseContext
 from mujoco_warp._src.types import OverflowType
@@ -4183,6 +4184,33 @@ def _sparse_newton_jtb(
 
 
 @wp.kernel
+def _sparse_newton_jtb_warp(
+  nefc: wp.array[int], done: wp.array[bool], rownnz: wp.array2d[int], rowadr: wp.array2d[int],
+  colind: wp.array3d[int], jac: wp.array3d[float], beta: wp.array2d[wp.float64],
+  count: wp.array2d[int], offset: wp.array2d[int], entries: wp.array2d[wp.vec2i], out: wp.array2d[float],
+):
+  world, dof, lane = wp.tid()
+  if done[world] or nefc[world] > beta.shape[1]:
+    return
+  total = wp.float64(0.0)
+  for index in range(lane, count[world, dof], 32):
+    entry = entries[world, offset[world, dof] + index]
+    row = entry[0]
+    if row < nefc[world]:
+      slot = entry[1]
+      adr = rowadr[world, row]
+      if slot > 0:
+        total += wp.float64(jac[world, 0, adr + slot - 1]) * beta[world, row]
+      elif slot < 0:
+        for j in range(rownnz[world, row]):
+          if colind[world, 0, adr + j] == dof:
+            total += wp.float64(jac[world, 0, adr + j]) * beta[world, row]
+  total = _warp_sum64(total, 32)
+  if lane == 0:
+    out[world, dof] = float(total)
+
+
+@wp.kernel
 def _sparse_newton_direction(
   nv: int, nefc: wp.array[int], done: wp.array[bool], beta: wp.array2d[wp.float64],
   correction: wp.array2d[float], z: wp.array2d[float], grad: wp.array2d[float],
@@ -4300,12 +4328,20 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
             d.efc.type, d.efc.id, d.contact.dim, d.contact.efc_address],
     outputs=[ctx.sparse_beta],
   )
-  wp.launch(
-    _sparse_newton_jtb, dim=(d.nworld, m.nv),
-    inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
-            ctx.sparse_beta, ctx.sparse_csc_count, ctx.sparse_csc_offset, ctx.sparse_csc_entries],
-    outputs=[ctx.sparse_jtb],
-  )
+  if d.qacc.device.is_cuda:
+    wp.launch(
+      _sparse_newton_jtb_warp, dim=(d.nworld, m.nv, 32),
+      inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
+              ctx.sparse_beta, ctx.sparse_csc_count, ctx.sparse_csc_offset, ctx.sparse_csc_entries],
+      outputs=[ctx.sparse_jtb], block_dim=128,
+    )
+  else:
+    wp.launch(
+      _sparse_newton_jtb, dim=(d.nworld, m.nv),
+      inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
+              ctx.sparse_beta, ctx.sparse_csc_count, ctx.sparse_csc_offset, ctx.sparse_csc_entries],
+      outputs=[ctx.sparse_jtb],
+    )
   derivative.eff_solve_qH(m, d, ctx.sparse_correction, ctx.sparse_jtb, done=ctx.sparse_row_done)
   wp.launch_tiled(
     _sparse_newton_direction, dim=d.nworld,
