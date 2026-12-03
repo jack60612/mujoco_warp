@@ -154,9 +154,9 @@ def _create_solver_context(
     # captured into a graph. Reuse their large scratch buffers instead of retaining
     # a separate workspace for each solve in the graph.
     workspace = getattr(d, "_sparse_newton_workspace", None)
-    key = (nworld, njmax, nv, m.efm_qH_maxrow, str(d.qacc.device))
+    capacity = d.newton_row_capacity
+    key = (nworld, njmax, nv, capacity, m.efm_qH_maxrow, str(d.qacc.device))
     if workspace is None or workspace[0] != key:
-      capacity = min(njmax, nv)
       workspace = (key, {
         "sparse_columns": wp.empty((nworld, capacity, m.efm_qH_maxrow), dtype=int),
         "sparse_values": wp.empty((nworld, capacity, m.efm_qH_maxrow), dtype=wp.float64),
@@ -175,14 +175,15 @@ def _create_solver_context(
         "sparse_jac_lookup": wp.empty((nworld, capacity, nv), dtype=int),
         "sparse_csc_count": wp.empty((nworld, nv), dtype=int),
         "sparse_csc_offset": wp.empty((nworld, nv), dtype=int),
-        "sparse_csc_entries": wp.empty((nworld, d.efc.J.shape[2]), dtype=wp.vec2i),
+        # The compact CSC stores each distinct (row, dof) at most once.
+        "sparse_csc_entries": wp.empty((nworld, min(d.efc.J.shape[2], capacity * nv)), dtype=wp.vec2i),
         "dof_needed": wp.empty((1,), dtype=int),
       })
       if d.qacc.device.is_cuda:
         workspace[1]["cusolver"] = sparse_newton_cusolver.Solver(
-          nworld, capacity, getattr(d, "_sparse_newton_backend", None), need_dof=njmax > nv
+          nworld, capacity, getattr(d, "_sparse_newton_backend", None), need_dof=capacity == nv and njmax > nv
         )
-      if njmax >= nv:
+      if capacity == nv and njmax > nv:
         workspace[1]["dof_cj"] = wp.empty((nworld, 128, nv), dtype=wp.float64)
         workspace[1]["dof_batch"] = wp.empty((1,), dtype=int)
         workspace[1]["dof_batch_active"] = wp.empty((1,), dtype=int)
@@ -4354,6 +4355,17 @@ def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
 
 
 @wp.kernel
+def _sparse_newton_overflow(
+  nefc: wp.array[int], capacity: int, done: wp.array[bool], nsolving: wp.array[int], overflow: wp.array[int],
+):
+  world = wp.tid()
+  if nefc[world] > capacity:
+    done[world] = True
+    wp.atomic_add(nsolving, 0, -1)
+    wp.atomic_or(overflow, world, wp.static(OverflowType.NEWTON_ROWS))
+    wp.printf("sparse Newton row overflow in world %d: %d rows exceed capacity %d\n", world, nefc[world], capacity)
+
+@wp.kernel
 def _sparse_newton_masks(
   nefc: wp.array[int], done: wp.array[bool], capacity: int,
   row_done: wp.array[bool], dof_needed: wp.array[int],
@@ -4365,6 +4377,7 @@ def _sparse_newton_masks(
     if use_dof:
       needed = 1
   dof_needed[0] = needed
+
 
 
 def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
@@ -4421,7 +4434,7 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
     outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
     block_dim=m.block_dim.update_gradient_grad,
   )
-  if d.njmax > m.nv:
+  if capacity == m.nv and d.njmax > m.nv:
     wp.capture_if(ctx.dof_needed, on_true=lambda: sparse_newton_dof.update(m, d, ctx))
 
 
@@ -5248,6 +5261,12 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
 
   #  context
   init_context(m, d, ctx, grad=False, compact=compact)
+  nsolving = wp.full(shape=(1,), value=d.nworld, dtype=int)
+  if not compact and _use_sparse_newton(m, d) and ctx.sparse_count.shape[1] < m.nv:
+    wp.launch(
+      _sparse_newton_overflow, dim=d.nworld,
+      inputs=[d.nefc, ctx.sparse_count.shape[1]], outputs=[ctx.done, nsolving, d.overflow],
+    )
   _update_gradient(m, d, ctx, compact=compact)
   discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   # Skipping is exact only where the M^-1 solve inverts the metric: not for the discrete
@@ -5279,7 +5298,6 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
     # left over from the previous solve.
     ctx.search_unchanged.zero_()
 
-  nsolving = wp.full(shape=(1,), value=d.nworld, dtype=int)
 
   # CG search = -Mgrad
   if m.opt.solver == types.SolverType.CG:

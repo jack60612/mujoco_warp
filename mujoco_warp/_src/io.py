@@ -2190,10 +2190,26 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nM_mulm": len(m.M_mulm_col),
     }
   )
+  # These immutable LDL schedules describe related sparse layouts. Reuse the
+  # device allocation only when their complete host contents and batch sizes
+  # match; equality of the underlying sparsity pattern alone is insufficient.
+  aliases = {}
+  for suffix in ("factor_elem", "factor_target_elem", "factor_target_adr"):
+    names = [f"{prefix}_{suffix}" for prefix in ("qLD", "efm_qH", "efq_qH")]
+    for i, name in enumerate(names):
+      value = getattr(m, name)
+      for previous in names[:i]:
+        if batch_sizes.get(name, 1) == batch_sizes.get(previous, 1) and np.array_equal(value, getattr(m, previous)):
+          aliases[name] = previous
+          break
+
   for f in dataclasses.fields(types.Model):
     if warp_util.is_array_spec(f.type):
       batch_size = batch_sizes.get(f.name, 1)
-      setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
+      if f.name in aliases:
+        setattr(m, f.name, getattr(m, aliases[f.name]))
+      else:
+        setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
   warp_util.mark_batched(m)
   return m
@@ -2704,6 +2720,7 @@ def make_data(
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
   nvmax: Optional[int] = None,
+  newton_row_capacity: Optional[int] = None,
 ) -> types.Data:
   """Creates a data object on device.
 
@@ -2719,6 +2736,7 @@ def make_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
+    newton_row_capacity: Sparse Newton row workspace capacity per world. Defaults to min(njmax, nv).
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -2729,6 +2747,11 @@ def make_data(
 
   if njmax is None:
     njmax = _default_njmax(mjm)
+
+  if newton_row_capacity is None:
+    newton_row_capacity = min(njmax, mjm.nv)
+  if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= min(njmax, mjm.nv):
+    raise ValueError("newton_row_capacity must be positive and <= min(njmax, nv)")
 
   sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and not bool(
     mjm.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_ISLAND
@@ -2851,6 +2874,7 @@ def make_data(
     "naconmax": naconmax,
     "naccdmax": naccdmax,
     "njmax": njmax,
+    "newton_row_capacity": newton_row_capacity,
     "nvmax": nvmax,
     "nvmax_pad": sizes["nvmax_pad"],
     "njmax_pad": sizes["njmax_pad"],
@@ -2928,6 +2952,7 @@ def put_data(
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
   nvmax: Optional[int] = None,
+  newton_row_capacity: Optional[int] = None,
 ) -> types.Data:
   """Moves data from host to a device.
 
@@ -2944,6 +2969,7 @@ def put_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
+    newton_row_capacity: Sparse Newton row workspace capacity per world. Defaults to min(njmax, nv).
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -2957,6 +2983,11 @@ def put_data(
 
   if njmax is None:
     njmax = _default_njmax(mjm, mjd)
+
+  if newton_row_capacity is None:
+    newton_row_capacity = min(njmax, mjm.nv)
+  if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= min(njmax, mjm.nv):
+    raise ValueError("newton_row_capacity must be positive and <= min(njmax, nv)")
 
   sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and not bool(
     mjm.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_ISLAND
@@ -3161,6 +3192,7 @@ def put_data(
     "naconmax": naconmax,
     "naccdmax": naccdmax,
     "njmax": njmax,
+    "newton_row_capacity": newton_row_capacity,
     "nvmax": nvmax,
     "nvmax_pad": sizes["nvmax_pad"],
     "njmax_pad": sizes["njmax_pad"],

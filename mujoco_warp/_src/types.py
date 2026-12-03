@@ -199,6 +199,7 @@ class OverflowType(enum.IntFlag):
     LS_ITERATIONS: linesearch iteration limit reached
     TACTILE: tactile sensor collision pair overflow
     NEWTON_REFINEMENT: sparse Newton factorization or refinement failed
+    NEWTON_ROWS: sparse Newton row workspace capacity exceeded
     ALL: all overflows
   """
 
@@ -216,6 +217,7 @@ class OverflowType(enum.IntFlag):
   LS_ITERATIONS = 1 << 10
   TACTILE = 1 << 11
   NEWTON_REFINEMENT = 1 << 12
+  NEWTON_ROWS = 1 << 13
   ALL = (
     NEFC
     | NJMAX_NNZ
@@ -230,6 +232,7 @@ class OverflowType(enum.IntFlag):
     | LS_ITERATIONS
     | TACTILE
     | NEWTON_REFINEMENT
+    | NEWTON_ROWS
   )
 
 
@@ -2714,6 +2717,7 @@ class Data:
     naconmax: maximum number of contacts (shared across all worlds)
     naccdmax: maximum number of contacts for CCD (all worlds)
     njmax: maximum number of constraints per world
+    newton_row_capacity: sparse Newton row workspace capacity per world
     nvmax: capacity for compacted active DOFs per world
     nvmax_pad: nvmax rounded up to the nearest multiple of TILE_SIZE_JTDAJ_DENSE
     njmax_pad: njmax rounded up to the nearest multiple of TILE_SIZE_JTDAJ
@@ -2889,6 +2893,7 @@ class Data:
   naconmax: int
   naccdmax: int
   njmax: int
+  newton_row_capacity: int
   nvmax: int
   nvmax_pad: int
   njmax_pad: int

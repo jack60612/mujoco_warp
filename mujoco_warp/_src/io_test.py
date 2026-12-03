@@ -571,6 +571,27 @@ class IOTest(parameterized.TestCase):
             expected = max(expected, io._body_pair_nnz(mjm, bi, bj))
       self.assertEqual(io._calculate_max_contact_nnz(mjm), expected)
 
+  def test_identical_factor_schedules_share_storage(self):
+    mjm, _, _, _ = test_data.fixture("pendula.xml")
+    m = mjwarp.put_model(mjm)
+    for suffix in ("factor_elem", "factor_target_elem", "factor_target_adr"):
+      metric = getattr(m, f"efm_qH_{suffix}")
+      preconditioner = getattr(m, f"efq_qH_{suffix}")
+      np.testing.assert_array_equal(metric.numpy(), preconditioner.numpy())
+      self.assertEqual(metric.ptr, preconditioner.ptr)
+
+  def test_newton_row_capacity_is_configurable(self):
+    mjm, mjd, _, _ = test_data.fixture("pendula.xml")
+    for data in (
+      mjwarp.make_data(mjm, njmax=8, newton_row_capacity=3),
+      mjwarp.put_data(mjm, mjd, njmax=8, newton_row_capacity=3),
+    ):
+      self.assertEqual(data.newton_row_capacity, 3)
+    with self.assertRaises(ValueError):
+      mjwarp.make_data(mjm, njmax=8, newton_row_capacity=9)
+    with self.assertRaises(ValueError):
+      mjwarp.put_data(mjm, mjd, njmax=8, newton_row_capacity=0)
+
   def test_make_put_data(self):
     """Tests that make_data and put_data are producing the same shapes for all arrays."""
     mjm, _, _, d = test_data.fixture("pendula.xml", nvmax=None)

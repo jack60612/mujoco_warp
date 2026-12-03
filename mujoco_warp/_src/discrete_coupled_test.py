@@ -724,6 +724,50 @@ class SparseNewtonTest(parameterized.TestCase):
       solver._sparse_newton_prepare(m, d, sparse)
     self._directions(m, d, dense, sparse)
 
+  def test_row_capacity_preserves_forward_result(self):
+    m, d, _, _, n = self._contexts()
+    results = []
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      for capacity in (min(d.njmax, m.nv), n):
+        d.newton_row_capacity = capacity
+        mjw.forward(m, d)
+        self.assertFalse(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
+        results.append((d.qacc.numpy().copy(), d.qfrc_constraint.numpy().copy()))
+    for original, bounded in zip(*results):
+      np.testing.assert_array_equal(original, bounded)
+
+  def test_row_overflow_only_stops_affected_world(self):
+    nefc = wp.array([3, 5], dtype=int)
+    done = wp.zeros(2, dtype=bool)
+    nsolving = wp.array([2], dtype=int)
+    overflow = wp.zeros(2, dtype=int)
+    wp.launch(solver._sparse_newton_overflow, dim=2, inputs=[nefc, 4], outputs=[done, nsolving, overflow])
+    np.testing.assert_array_equal(done.numpy(), [False, True])
+    np.testing.assert_array_equal(nsolving.numpy(), [1])
+    np.testing.assert_array_equal(overflow.numpy(), [0, int(types.OverflowType.NEWTON_ROWS)])
+
+  def test_row_capacity_overflow_flags_world(self):
+    m, d, _, _, n = self._contexts()
+    d.newton_row_capacity = max(1, n - 1)
+    self.assertLess(d.newton_row_capacity, n)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      mjw.forward(m, d)
+    self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
+
+  def test_row_capacity_overflow_survives_graph_replay(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture needs a CUDA device")
+    m, d, _, _, n = self._contexts()
+    d.newton_row_capacity = n - 1
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      mjw.forward(m, d)
+      self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
+      d.overflow.zero_()
+      with wp.ScopedCapture() as capture:
+        mjw.forward(m, d)
+      wp.capture_launch(capture.graph)
+    self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
+
   def test_full_solve_matches_dense(self):
     results = []
     for sparse in (False, True):
