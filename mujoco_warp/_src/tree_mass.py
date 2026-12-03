@@ -59,14 +59,11 @@ class Workspace:
   bar: wp.array
   gain: wp.array
   transition: wp.array
-  local_factor: wp.array
   local_inverse: wp.array
   projected: wp.array
-  factor_gain: wp.array
   diagonal: wp.array
   bad_body: wp.array
   prefix: wp.array
-  base_factor: wp.array
   base_inverse: wp.array
   jac: wp.array
   scale: wp.array
@@ -258,8 +255,8 @@ def create(mjm, d):
     ints(active), ints(active_index), ints(inv_map), ints(selected), ints(selected_ptr), ints(jac_map.ravel()),
     ints([s[0] for s in sources]), ints([s[1] for s in sources]), ints([s[2] for s in sources]),
     doubles(nb * 36), doubles(nb * 36), doubles(nb * 36), doubles(nb * 36), doubles(nb * 36),
-    doubles(nb * 36), doubles(nb * 36), doubles((1, n)), wp.zeros(nb, dtype=int, device=device),
-    doubles(log_depth * nb * 36), doubles((1, nnz)), doubles((1, nnz)),
+    doubles((1, n)), wp.zeros(nb, dtype=int, device=device),
+    doubles(log_depth * nb * 36), doubles((1, nnz)),
     doubles((n, rank)), doubles(rank), doubles((n, rank)), doubles((nr, rank, rank)),
     doubles((nr, rank, rank)), doubles((nr, rank)), wp.zeros(nr, dtype=int, device=device), doubles((ns, rank)),
   )
@@ -277,8 +274,8 @@ def create(mjm, d):
  const float* as=(const float*)acts.data; const float* am=(const float*)moment.data;
  const int* mn=(const int*)moment_nnz.data; const int* ma=(const int*)moment_adr.data;
  double* outbar=(double*)bar.data; double* outK=(double*)outk.data; double* outF=(double*)outf.data;
- double* outL=(double*)l.data; double* outI=(double*)il.data; double* outSP=(double*)sp.data;
- double* outLK=(double*)lk.data; double* outD=(double*)dinv.data; int* err=(int*)bad.data;
+ double* outI=(double*)il.data; double* outSP=(double*)sp.data;
+ double* outD=(double*)dinv.data; int* err=(int*)bad.data;
  const int d=count[node], first=start[node];
  for(int z=lane;z<36;z+=32) {
    int r=z/6,c=z%6; const float* q=in+node*10; double v=0.0;
@@ -335,10 +332,10 @@ def create(mjm, d):
  }
  __syncwarp();
  for(int z=lane;z<36;z+=32) {
-   int r=z/6,c=z%6;double f=r==c?1.0:0.0, ib=A[z],spr=0.0,lkv=0.0;
-   for(int j=0;j<d;++j){f-=S[r*6+j]*K[j*6+c];spr+=S[r*6+j]*IL[j*6+c];lkv+=LL[r*6+j]*K[j*6+c];ib-=P[r*6+j]*K[j*6+c];}
+   int r=z/6,c=z%6;double f=r==c?1.0:0.0, ib=A[z],spr=0.0;
+   for(int j=0;j<d;++j){f-=S[r*6+j]*K[j*6+c];spr+=S[r*6+j]*IL[j*6+c];ib-=P[r*6+j]*K[j*6+c];}
    outbar[node*36+z]=ib;outF[node*36+z]=f;outK[node*36+z]=K[z];
-   outL[node*36+z]=LL[z];outI[node*36+z]=IL[z];outSP[node*36+z]=spr;outLK[node*36+z]=lkv;
+   outI[node*36+z]=IL[z];outSP[node*36+z]=spr;
  }
  __syncwarp();
 #endif
@@ -347,9 +344,8 @@ def _body(node: int, dcnt: wp.array[int], dadr: wp.array[int], cptr: wp.array[in
           actptr: wp.array[int], actid: wp.array[int], s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10],
           diag: wp.array[float], arm: wp.array[float], acts: wp.array[float], moment: wp.array[float],
           moment_nnz: wp.array[int], moment_adr: wp.array[int], bar: wp.array[wp.float64],
-          outk: wp.array[wp.float64], outf: wp.array[wp.float64], l: wp.array[wp.float64],
-          il: wp.array[wp.float64], sp: wp.array[wp.float64], lk: wp.array[wp.float64],
-          dinv: wp.array2d[wp.float64], bad: wp.array[int]):
+          outk: wp.array[wp.float64], outf: wp.array[wp.float64], il: wp.array[wp.float64],
+          sp: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
   ...
 
 
@@ -359,13 +355,13 @@ def _body_level(offset: int, gptr: wp.array[int], body: wp.array[int], dcnt: wp.
                 s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array[float],
                 arm: wp.array[float], acts: wp.array[float], moment: wp.array[float], moment_nnz: wp.array[int],
                 moment_adr: wp.array[int], bar: wp.array[wp.float64], outk: wp.array[wp.float64],
-                outf: wp.array[wp.float64], l: wp.array[wp.float64], il: wp.array[wp.float64],
-                sp: wp.array[wp.float64], lk: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
+                outf: wp.array[wp.float64], il: wp.array[wp.float64], sp: wp.array[wp.float64],
+                dinv: wp.array2d[wp.float64], bad: wp.array[int]):
   group, lane = wp.tid()
   g = offset + group
   for x in range(gptr[g], gptr[g + 1]):
     _body(body[x], dcnt, dadr, cptr, cidx, actptr, actid, s, cin, diag, arm, acts, moment, moment_nnz, moment_adr,
-          bar, outk, outf, l, il, sp, lk, dinv, bad)
+          bar, outk, outf, il, sp, dinv, bad)
 
 
 @wp.kernel
@@ -392,23 +388,17 @@ _vec32i = wp.types.vector(length=32, dtype=wp.int32)
 
 
 @wp.kernel
-def _base_factors(nb: int, logn: int, rows: wp.array[int], cols: wp.array[int], body: wp.array[int],
+def _base_inverse(nb: int, logn: int, rows: wp.array[int], cols: wp.array[int], body: wp.array[int],
                   adr: wp.array[int], parents: wp.array[int], depth: wp.array[int], up: wp.array[int],
-                  prefix: wp.array[wp.float64], kmat: wp.array[wp.float64], lk: wp.array[wp.float64],
-                  l: wp.array[wp.float64], linv: wp.array[wp.float64], sp: wp.array[wp.float64],
-                  s: wp.array2d[wp.spatial_vector], factor: wp.array2d[wp.float64], inverse: wp.array2d[wp.float64]):
+                  prefix: wp.array[wp.float64], kmat: wp.array[wp.float64], linv: wp.array[wp.float64],
+                  sp: wp.array[wp.float64], inverse: wp.array2d[wp.float64]):
   a = wp.tid()
   i, j = rows[a], cols[a]
   bi, bj = body[i], body[j]
   li, lj = i - adr[bi], j - adr[bj]
   if bi == bj:
-    factor[0, a] = l[(bi * 6 + li) * 6 + lj]
     inverse[0, a] = linv[(bi * 6 + li) * 6 + lj]
   else:
-    value = wp.float64(0.0)
-    for r in range(6):
-      value += lk[(bi * 6 + li) * 6 + r] * wp.float64(s[0, j][r])
-    factor[0, a] = value
     v = _vec6d()
     for r in range(6):
       v[r] = sp[(bj * 6 + r) * 6 + lj]
@@ -597,14 +587,14 @@ def factor(m, d, factor, diag):
     wp.launch(_body_level, dim=(count, 32), inputs=[start, w.group_ptr, w.group_body, m.body_dofnum, m.body_dofadr,
               w.child_ptr, w.child, w.actuator_ptr, w.actuator_id, d.cdof, d.cinert, d.efm_diag[0], m.dof_armature[0],
               d.efm_as[0], d.actuator_moment[0], d.moment_rownnz[0], d.moment_rowadr[0]],
-              outputs=[w.bar, w.gain, w.transition, w.local_factor, w.local_inverse, w.projected, w.factor_gain,
-                       w.diagonal, w.bad_body], block_dim=32)
+              outputs=[w.bar, w.gain, w.transition, w.local_inverse, w.projected, w.diagonal, w.bad_body],
+              block_dim=32)
   wp.launch(_initial_prefix, dim=(m.nbody, 6, 6), inputs=[w.transition], outputs=[w.prefix])
   for level in range(1, w.log_depth):
     wp.launch(_jump, dim=(m.nbody, 6, 6), inputs=[level, m.nbody, w.up], outputs=[w.prefix])
-  wp.launch(_base_factors, dim=w.base_inverse.shape[1], inputs=[m.nbody, w.log_depth, w.m_row, m.M_colind,
-            m.dof_bodyid, m.body_dofadr, m.body_parentid, w.depth, w.up, w.prefix, w.gain, w.factor_gain,
-            w.local_factor, w.local_inverse, w.projected, d.cdof], outputs=[w.base_factor, w.base_inverse])
+  wp.launch(_base_inverse, dim=w.base_inverse.shape[1], inputs=[m.nbody, w.log_depth, w.m_row, m.M_colind,
+            m.dof_bodyid, m.body_dofadr, m.body_parentid, w.depth, w.up, w.prefix, w.gain,
+            w.local_inverse, w.projected], outputs=[w.base_inverse])
   wp.launch(_jacobian, dim=(m.nv, w.rank), inputs=[w.rank, w.jac_map, w.source_kind, w.source_id, w.source_scale,
             d.ten_J[0], d.efm_ts[0], m.tendon_armature[0], d.efm_as[0], d.actuator_moment[0], d.moment_rownnz[0],
             d.moment_rowadr[0], d.moment_colind[0]], outputs=[w.jac, w.scale])
