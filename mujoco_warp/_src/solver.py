@@ -223,6 +223,8 @@ def _use_equality_prec(m: types.Model) -> bool:
   mimic joints of a gripper), whose sticking friction rows join it, not flex or sleeping models
   (`eff_prec`).
   """
+  if m.efq_qH_omitted and m.opt.solver == types.SolverType.CG:
+    raise ValueError("CG equality preconditioner was omitted when the model was created; recreate the model with CG")
   return (
     m.efq_qH_active
     and m.opt.solver == types.SolverType.CG

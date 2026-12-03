@@ -485,6 +485,8 @@ def solve_m_batched(m, d, x, y, workspace, world_mask=None):
 
 
 def factor_sparse(m, d, matrix, factor, diag, layout):
+  if m.qLD_factor_omitted and layout.factor_elem is m.qLD_factor_elem:
+    raise ValueError("mass factorization schedule was omitted; recreate the model for this solver")
   wp.copy(factor, matrix)
   levels = layout.levels_host
   targets = layout.targets_host

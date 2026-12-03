@@ -842,6 +842,7 @@ def _nxn_broadphase(
     pair_gap: wp.array2d[float],
     nxn_geom_pair: wp.array[wp.vec2i],
     nxn_pairid: wp.array[wp.vec2i],
+    nxn_filtered_index: wp.array[int],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xmat_in: wp.array2d[wp.mat33],
@@ -858,7 +859,8 @@ def _nxn_broadphase(
   ):
     worldid, elementid = wp.tid()
 
-    geom = nxn_geom_pair[elementid]
+    pair_index = nxn_filtered_index[elementid]
+    geom = nxn_geom_pair[pair_index]
     geom1 = geom[0]
     geom2 = geom[1]
     type1 = geom_type[geom1]
@@ -894,7 +896,7 @@ def _nxn_broadphase(
         if not skipped_pass1:
           return
 
-    pairid = nxn_pairid[elementid]
+    pairid = nxn_pairid[pair_index]
     if (
       wp.static(
         _broadphase_filter(
@@ -1007,7 +1009,7 @@ def nxn_broadphase(
     block_size, min_grid_size = wp.get_suggested_block_size(kernel, d.geom_xpos.device)
     wp.launch(
       kernel,
-      dim=(d.nworld, m.nxn_geom_pair_filtered.shape[0]),
+      dim=(d.nworld, m.nxn_filtered_index.shape[0]),
       block_dim=m.block_dim.nxn_broadphase,
       max_blocks=8 * block_size * min_grid_size // m.block_dim.nxn_broadphase,
       inputs=[
@@ -1020,8 +1022,9 @@ def nxn_broadphase(
         m.geom_gap,
         m.pair_margin,
         m.pair_gap,
-        m.nxn_geom_pair_filtered,
-        m.nxn_pairid_filtered,
+        m.nxn_geom_pair,
+        m.nxn_pairid,
+        m.nxn_filtered_index,
         d.geom_xpos,
         d.geom_xmat,
         d.body_awake,

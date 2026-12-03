@@ -1307,7 +1307,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   jnt_limited_slide_hinge = mjm.jnt_limited & np.isin(mjm.jnt_type, (mujoco.mjtJoint.mjJNT_SLIDE, mujoco.mjtJoint.mjJNT_HINGE))
   m.jnt_limited_slide_hinge_adr = np.nonzero(jnt_limited_slide_hinge)[0]
   m.jnt_limited_ball_adr = np.nonzero(mjm.jnt_limited & (mjm.jnt_type == mujoco.mjtJoint.mjJNT_BALL))[0]
-  m.dof_tri_row, m.dof_tri_col = np.triu_indices(mjm.nv)
+  m.dof_tri_row, m.dof_tri_col = np.triu_indices(mjm.nv) if not is_sparse(mjm) else ([], [])
 
   # precompute body_isdofancestor: which DOFs affect each body
   # TODO: Investigate alternative approach such as bitmap
@@ -1413,9 +1413,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   else:
     opt.broadphase = types.BroadphaseType.SAP_SEGMENTED
 
-  m.nxn_geom_pair_filtered = m.nxn_geom_pair[nxn_include]
+  m.nxn_filtered_index = np.flatnonzero(nxn_include).astype(np.int32)
   m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
-  m.nxn_pairid_filtered = m.nxn_pairid[nxn_include]
 
   # Count the same included unordered pairs without a Python call per pair.
   pair_type1 = mjm.geom_type[geom1[nxn_include]]
@@ -1748,6 +1747,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     efm_lay["factor_elem"], efm_lay["factor_elem_offsets"], efm_lay["all_updates"], efm_lay["level_offsets"]
   )
   m.efm_qH_coupled = efm_elimination is not None
+  # A discrete Newton model with a coupled metric factors that metric instead of M.
+  # Keep the mass solve schedules, but not the unused mass factorization elements.
+  m.qLD_factor_omitted = (
+    m.efm_qH_coupled
+    and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+  )
+  if m.qLD_factor_omitted:
+    m.qLD_factor_elem = np.zeros((1, 4), dtype=np.int32)
+    m.qLD_factor_target_elem = np.zeros(1, dtype=np.int32)
   if efm_elimination is not None:
     parent = efm_elimination[0]
     depth = _efm_qH_depth(parent) + 1
@@ -1855,7 +1864,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   # metric's; a model without a covered equality, with a dense Jacobian or with couplings unknown
   # statically keeps the metric's own factor.
   efq_groups = _efm_row_groups(mjm) if _efm_equality_groups(mjm) else []
-  efq_elimination = efm_qH_elimination(mjm, equality=True) if efq_groups and is_sparse(mjm) else None
+  m.efq_qH_omitted = bool(efq_groups) and is_sparse(mjm) and mjm.opt.solver != mujoco.mjtSolver.mjSOL_CG
+  efq_elimination = efm_qH_elimination(mjm, equality=True) if efq_groups and is_sparse(mjm) and not m.efq_qH_omitted else None
   efq_lay = efm_qH_layout(mjm, efq_elimination, equality=efq_elimination is not None)
   efq_targets = _ldl_targets(
     efq_lay["factor_elem"], efq_lay["factor_elem_offsets"], efq_lay["all_updates"], efq_lay["level_offsets"]
@@ -2110,7 +2120,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "ndof_tri": len(m.dof_tri_row),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
-      "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
+      "nnxn_geom_pair_filtered": len(m.nxn_filtered_index),
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),
       "neq_jnt": len(m.eq_jnt_adr),
@@ -2741,7 +2751,7 @@ def make_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
-    newton_row_capacity: Sparse Newton row workspace capacity per world. Defaults to min(njmax, nv).
+    newton_row_capacity: Sparse Newton row workspace capacity per world. Defaults to min(njmax, nv, 2048).
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -2754,7 +2764,9 @@ def make_data(
     njmax = _default_njmax(mjm)
 
   if newton_row_capacity is None:
-    newton_row_capacity = min(njmax, mjm.nv)
+    # sim_choice: 2x the 914-row observed tree high-water, rounded to a cuSOLVER bucket.
+    # See farm-sim docs/notes/2026-12-02-newton-memory-bound.md; overflow is an error.
+    newton_row_capacity = min(njmax, mjm.nv, 2048)
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= min(njmax, mjm.nv):
     raise ValueError("newton_row_capacity must be positive and <= min(njmax, nv)")
 
@@ -2974,7 +2986,7 @@ def put_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
-    newton_row_capacity: Sparse Newton row workspace capacity per world. Defaults to min(njmax, nv).
+    newton_row_capacity: Sparse Newton row workspace capacity per world. Defaults to min(njmax, nv, 2048).
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -2990,7 +3002,8 @@ def put_data(
     njmax = _default_njmax(mjm, mjd)
 
   if newton_row_capacity is None:
-    newton_row_capacity = min(njmax, mjm.nv)
+    # Same sim_choice and evidence as make_data; callers can request a larger capacity.
+    newton_row_capacity = min(njmax, mjm.nv, 2048)
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= min(njmax, mjm.nv):
     raise ValueError("newton_row_capacity must be positive and <= min(njmax, nv)")
 

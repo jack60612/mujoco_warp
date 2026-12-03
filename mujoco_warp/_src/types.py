@@ -1632,12 +1632,10 @@ class Model:
     dof_tri_row: dof upper triangle row (used in solver)
     dof_tri_col: dof upper triangle col (used in solver)
     nxn_geom_pair: collision pair geom ids [-2, ngeom-1]
-    nxn_geom_pair_filtered: valid collision pair geom ids
-                            [-1, ngeom - 1]
+    nxn_filtered_index: indices of included collision pairs in the unfiltered arrays
     nxn_pairid: contact pair id, -1 if not predefined,
                   -2 if skipped
                 collision id, else -1
-    nxn_pairid_filtered: active subset of nxn_pairid
     geom_pair_type_count: count of max number of each
                           potential collision
     geom_plugin_index: geom index in plugin array            (ngeom,)
@@ -2272,9 +2270,8 @@ class Model:
   dof_tri_row: array("ndof_tri", int)
   dof_tri_col: array("ndof_tri", int)
   nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
-  nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
+  nxn_filtered_index: array("nnxn_geom_pair_filtered", int)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
-  nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   geom_pair_type_count: tuple[int, ...]
   geom_plugin_index: array("ngeom", int)
   eq_connect_adr: array("neq_connect", int)
@@ -2328,6 +2325,7 @@ class Model:
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
   qLD_level_offsets: array("nqLD_level_offsets", int)
+  qLD_factor_omitted: bool
   qLD_factor_elem: array("nqLD_factor_elem", wp.vec4i)
   qLD_factor_elem_offsets: array("nqLD_level_offsets", int)
   qLD_level_offsets_host: tuple[int, ...]
@@ -2380,6 +2378,7 @@ class Model:
   efm_qH_subtree_count: int
   efm_qH_block_adr: array("nv", int)
   efq_qH_active: bool
+  efq_qH_omitted: bool
   efq_qH_rownnz: array("nv", int)
   efq_qH_rowadr: array("nv", int)
   efq_qH_madr: array("nefq_qH", int)

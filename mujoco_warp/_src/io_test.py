@@ -458,7 +458,7 @@ class IOTest(parameterized.TestCase):
     model = put_model(mjm)
     ntypes = len(types.GeomType)
     expected = np.zeros(ntypes * (ntypes + 1) // 2, dtype=np.int64)
-    for geom1, geom2 in model.nxn_geom_pair_filtered.numpy():
+    for geom1, geom2 in model.nxn_geom_pair.numpy()[model.nxn_filtered_index.numpy()]:
       lo, hi = sorted((int(mjm.geom_type[geom1]), int(mjm.geom_type[geom2])))
       expected[(lo * (2 * ntypes - lo - 1)) // 2 + hi] += 1
     np.testing.assert_array_equal(model.geom_pair_type_count, expected)
