@@ -509,6 +509,18 @@ def factor_sparse(m, d, matrix, factor, diag, layout):
   wp.launch(_factor_diag, dim=(d.nworld, m.nv), inputs=[layout.rownnz, layout.rowadr, factor], outputs=[diag])
 
 
+def factor_effective(m, d, matrix, factor, diag, layout):
+  """Factor the coupled effective metric and return whether its inverse is ready."""
+  if (getattr(d, "_tree_mass_workspace", None) is not None
+      and m.efm_inverse_offsets_host and d.efm_inverse64.shape[1]):
+    from mujoco_warp._src import tree_mass
+
+    tree_mass.factor(m, d, factor, diag)
+    return True
+  factor_sparse(m, d, matrix, factor, diag, layout)
+  return False
+
+
 def factor_blocks(m, d, matrix, factor, diag):
   for tile in m.M_tiles:
     if tile.elemid.size == 0:

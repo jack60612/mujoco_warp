@@ -2703,6 +2703,7 @@ def _initial_body_awake(mjm: mujoco.MjModel, nworld: int, init_asleep: bool) -> 
 
 def _prepare_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
   # cuSOLVER handle creation is forbidden while a CUDA stream is capturing.
+  d._tree_mass_workspace = None
   if (
     d.qacc.device.is_cuda
     and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
@@ -2714,6 +2715,9 @@ def _prepare_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
     and is_sparse(mjm)
   ):
     d._sparse_newton_backend = sparse_newton_cusolver.Backend()
+    from mujoco_warp._src import tree_mass
+
+    d._tree_mass_workspace = tree_mass.create(mjm, d)
 
 
 def make_data(

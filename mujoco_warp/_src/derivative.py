@@ -4370,8 +4370,10 @@ def eff_actuation(m: Model, d: Data):
               inputs=[m.efm_qH_madr, m.efm_qH_ten_adr, m.efm_qH_ten_pair, m.efm_qH_act_adr,
                       m.efm_qH_act_pair, d.ten_J, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
                       d.actuator_moment, d.qH64, d.efm_ts, d.efm_as], outputs=[d.efm_qH64])
-    mass64.factor_sparse(m, d, d.efm_qH64, d.efm_qHLD64, d.qHDiagInv64, smooth._sparse_layout(m, True))
-    if wp.get_device().is_cuda and m.efm_inverse_offsets_host and d.efm_inverse64.shape[1]:
+    inverse_ready = mass64.factor_effective(
+      m, d, d.efm_qH64, d.efm_qHLD64, d.qHDiagInv64, smooth._sparse_layout(m, True)
+    )
+    if not inverse_ready and wp.get_device().is_cuda and m.efm_inverse_offsets_host and d.efm_inverse64.shape[1]:
       mass64.factor_inverse(m, d)
     wp.launch(mass64._demote(False), dim=d.efm_qHLD.shape, inputs=[None, d.efm_qHLD64], outputs=[d.efm_qHLD])
     wp.launch(mass64._demote(False), dim=d.qHDiagInv.shape, inputs=[None, d.qHDiagInv64], outputs=[d.qHDiagInv])

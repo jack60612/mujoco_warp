@@ -1,0 +1,632 @@
+# Copyright 2026 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+"""Articulated-body construction of a chain-closed effective metric factor.
+
+The numeric body reduction is exact in double precision. Tendon and actuator
+couplings are retained as a low-rank update and folded into the ordinary sparse
+factor and inverse, so the existing Newton preparation and solve consume them.
+"""
+
+import dataclasses
+
+import numpy as np
+import warp as wp
+
+from mujoco_warp._src import mass64
+from mujoco_warp._src.types import vec10
+from mujoco_warp._src.warp_util import cache_kernel
+
+wp.set_module_options({"enable_backward": False})
+
+
+@dataclasses.dataclass
+class Workspace:
+  levels: tuple
+  log_depth: int
+  rank: int
+  active_count: int
+  correction_count: int
+  child_ptr: wp.array
+  child: wp.array
+  group_ptr: wp.array
+  group_body: wp.array
+  depth: wp.array
+  up: wp.array
+  actuator_ptr: wp.array
+  actuator_id: wp.array
+  m_colptr: wp.array
+  m_colrow: wp.array
+  m_perm: wp.array
+  m_row: wp.array
+  active: wp.array
+  active_index: wp.array
+  inverse_map: wp.array
+  selected: wp.array
+  selected_ptr: wp.array
+  jac_map: wp.array
+  source_kind: wp.array
+  source_id: wp.array
+  source_scale: wp.array
+  bar: wp.array
+  gain: wp.array
+  transition: wp.array
+  local_factor: wp.array
+  local_inverse: wp.array
+  projected: wp.array
+  factor_gain: wp.array
+  diagonal: wp.array
+  bad_body: wp.array
+  prefix: wp.array
+  base_factor: wp.array
+  base_inverse: wp.array
+  jac: wp.array
+  scale: wp.array
+  transformed: wp.array
+  sums0: wp.array
+  sums1: wp.array
+  coefficients: wp.array
+  bad_rank: wp.array
+  row_sums: wp.array
+
+
+def _rank_sources(mjm, actuator_dofs):
+  """Return exact rank terms, including the ancestor-masked tendon armature."""
+  sources = []
+  for t in range(mjm.ntendon):
+    start = int(mjm.ten_J_rowadr[t])
+    count = int(mjm.ten_J_rownnz[t])
+    jac = {int(j): start + k for k, j in enumerate(mjm.ten_J_colind[start : start + count])}
+    if not jac:
+      continue
+    sources.append((0, t, 1, jac))  # effective tendon damping and stiffness
+
+    # M stores tendon armature only at ancestor-related pairs. For a tree,
+    # the sum of root-to-leaf outer products minus (children-1) outer products
+    # at each branch has exactly that ancestor mask, including its diagonal.
+    closure = set()
+    for node in jac:
+      while node >= 0 and node not in closure:
+        closure.add(node)
+        node = int(mjm.dof_parentid[node])
+    children = {node: 0 for node in closure}
+    for node in closure:
+      parent = int(mjm.dof_parentid[node])
+      if parent in children:
+        children[parent] += 1
+    for node, count in sorted(children.items()):
+      weight = 1 if count == 0 else 1 - count if count > 1 else 0
+      if not weight:
+        continue
+      path = {}
+      while node >= 0:
+        if node in jac:
+          path[node] = jac[node]
+        node = int(mjm.dof_parentid[node])
+      if path:
+        sources.append((1, t, weight, path))
+
+  for actuator, dofs in enumerate(actuator_dofs):
+    if len(dofs) > 1:
+      # -2 marks an actuator moment, whose sparse row addresses are dynamic.
+      sources.append((2, actuator, 1, {dof: -2 for dof in dofs}))
+  return sources
+
+
+def create(mjm, d):
+  """Allocate a model-specific, graph-safe workspace for the eligible sparse path."""
+  from mujoco_warp._src import io
+  from mujoco_warp._src import sparse_newton_cusolver
+  import mujoco
+
+  if not d.qacc.device.is_cuda or d.nworld != 1 or mjm.nv < sparse_newton_cusolver.MIN_ROW_NEWTON_NV:
+    return None
+  if mjm.opt.solver != mujoco.mjtSolver.mjSOL_NEWTON or mjm.nflex or np.max(mjm.body_dofnum) > 6:
+    return None
+  if mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0:
+    return None
+  elimination = io.efm_qH_elimination(mjm)
+  if elimination is None:
+    return None
+  rows = elimination[1]
+  # The production inverse representation requires rows to be chain-closed.
+  for i, row in enumerate(rows):
+    if len(row):
+      parent = int(row[-1])
+      if len(rows[parent]) + 1 != len(row) or not np.array_equal(rows[parent], row[:-1]):
+        return None
+  actuator_dofs = []
+  for a in range(mjm.nu):
+    dofs = io._efm_actuator_dofs(mjm, a)
+    if dofs is None:
+      return None
+    actuator_dofs.append(sorted(set(int(j) for j in dofs)))
+  sources = _rank_sources(mjm, actuator_dofs)
+  rank = len(sources)
+  # A warp's dense suffix solve uses this much shared memory. CUDA devices
+  # provide at least 48 KiB per block; larger ranks use the standard factor.
+  if not rank or 8 * (rank * rank + 3 * rank) + 4 > 48 * 1024:
+    return None
+
+  n, nb = mjm.nv, mjm.nbody
+  children = [[] for _ in range(nb)]
+  for b in range(1, nb):
+    children[int(mjm.body_parentid[b])].append(b)
+  child_ptr = np.r_[0, np.cumsum([len(c) for c in children])]
+  child = [b for group in children for b in group]
+  # Groups combine short unary chains; groups at each level are independent.
+  used, groups, group_of = set(), [], {}
+  for body in reversed(range(1, nb)):
+    if body in used:
+      continue
+    group, node = [], body
+    while node > 0 and node not in used and len(group) < 3:
+      group.append(node)
+      used.add(node)
+      parent = int(mjm.body_parentid[node])
+      if parent == 0 or len(children[parent]) != 1:
+        break
+      node = parent
+    for node in group:
+      group_of[node] = len(groups)
+    groups.append(group)
+  remaining, done, levels = set(range(len(groups))), set(), []
+  while remaining:
+    level = [g for g in sorted(remaining) if all(
+      group_of[c] in done or group_of[c] == g for b in groups[g] for c in children[b]
+    )]
+    if not level:
+      raise ValueError("invalid body tree")
+    levels.append(level)
+    done.update(level)
+    remaining.difference_update(level)
+  group_ptr, group_body, offsets = [0], [], []
+  for level in levels:
+    start = len(group_ptr) - 1
+    for group in level:
+      group_body.extend(groups[group])
+      group_ptr.append(len(group_body))
+    offsets.append((start, len(level)))
+
+  depth = np.zeros(nb, dtype=np.int32)
+  for b in range(1, nb):
+    depth[b] = depth[int(mjm.body_parentid[b])] + 1
+  log_depth = max(1, int(np.ceil(np.log2(int(depth.max()) + 1))))
+  up = np.full((log_depth, nb), -1, dtype=np.int32)
+  up[0, 1:] = mjm.body_parentid[1:]
+  up[0, up[0] == 0] = -1
+  for k in range(1, log_depth):
+    valid = up[k - 1] >= 0
+    up[k, valid] = up[k - 1, up[k - 1, valid]]
+
+  act_for_dof = [[] for _ in range(n)]
+  for a, dofs in enumerate(actuator_dofs):
+    if len(dofs) == 1:
+      act_for_dof[dofs[0]].append(a)
+  act_ptr = np.r_[0, np.cumsum([len(a) for a in act_for_dof])]
+  act_id = [a for group in act_for_dof for a in group]
+  mrn, mra = np.asarray(mjm.M_rownnz), np.asarray(mjm.M_rowadr)
+  mci = np.asarray(mjm.M_colind[: int(mrn.sum())], dtype=np.int32)
+  mrow = np.repeat(np.arange(n, dtype=np.int32), mrn)
+  perm = np.argsort(mci, kind="stable").astype(np.int32)
+  colptr = np.r_[0, np.cumsum(np.bincount(mci, minlength=n))]
+
+  jac_map = np.full((n, rank), -1, dtype=np.int32)
+  active_set = set()
+  for t, (_, _, _, jac) in enumerate(sources):
+    for dof, index in jac.items():
+      jac_map[dof, t] = index
+      active_set.update(mci[mra[dof] : mra[dof] + mrn[dof]])
+  active = np.array(sorted(active_set), dtype=np.int32)
+  active_index = np.full(n, -1, dtype=np.int32)
+  active_index[active] = np.arange(len(active))
+  erow = np.array([len(row) + 1 for row in rows], dtype=np.int32)
+  eadr = np.r_[0, np.cumsum(erow)[:-1]]
+  ecols = np.concatenate([np.append(row, i) for i, row in enumerate(rows)]).astype(np.int32)
+  inv_map = np.full(len(ecols), -1, dtype=np.int32)
+  selected, selected_ptr = [], [0]
+  for i in range(n):
+    start = int(mra[i])
+    base = mci[start : start + mrn[i]]
+    first = int(eadr[i])
+    columns = ecols[first : first + erow[i]]
+    p = np.searchsorted(base, columns)
+    valid = p < len(base)
+    valid[valid] &= base[p[valid]] == columns[valid]
+    inv_map[np.arange(first, first + len(columns))[valid]] = start + p[valid]
+    selected.extend((np.flatnonzero((active_index[columns] >= 0) & (columns < i)) + first).tolist())
+    selected_ptr.append(len(selected))
+
+  device = d.qacc.device
+  def ints(value):
+    return wp.array(np.asarray(value, dtype=np.int32), dtype=int, device=device)
+  def doubles(shape):
+    return wp.empty(shape, dtype=wp.float64, device=device)
+  nr, ns, nnz = len(active), len(selected), len(mci)
+  return Workspace(
+    tuple(offsets), log_depth, rank, nr, ns,
+    ints(child_ptr), ints(child), ints(group_ptr), ints(group_body), ints(depth), ints(up.ravel()),
+    ints(act_ptr), ints(act_id), ints(colptr), ints(mrow[perm]), ints(perm), ints(mrow),
+    ints(active), ints(active_index), ints(inv_map), ints(selected), ints(selected_ptr), ints(jac_map.ravel()),
+    ints([s[0] for s in sources]), ints([s[1] for s in sources]), ints([s[2] for s in sources]),
+    doubles(nb * 36), doubles(nb * 36), doubles(nb * 36), doubles(nb * 36), doubles(nb * 36),
+    doubles(nb * 36), doubles(nb * 36), doubles((1, n)), wp.zeros(nb, dtype=int, device=device),
+    doubles(log_depth * nb * 36), doubles((1, nnz)), doubles((1, nnz)),
+    doubles((n, rank)), doubles(rank), doubles((n, rank)), doubles((nr, rank, rank)),
+    doubles((nr, rank, rank)), doubles((nr, rank)), wp.zeros(nr, dtype=int, device=device), doubles((ns, rank)),
+  )
+
+
+@wp.func_native(snippet='''
+#if defined(__CUDA_ARCH__)
+ __shared__ double A[36], S[36], P[36], D[36], DI[36], LL[36], IL[36], K[36];
+ const int lane=threadIdx.x;
+ const int* count=(const int*)dcnt.data; const int* start=(const int*)dadr.data;
+ const int* ptr=(const int*)cptr.data; const int* child=(const int*)cidx.data;
+ const int* ap=(const int*)actptr.data; const int* ai=(const int*)actid.data;
+ const float* sv=(const float*)s.data; const float* in=(const float*)cin.data;
+ const float* dg=(const float*)diag.data; const float* ar=(const float*)arm.data;
+ const float* as=(const float*)acts.data; const float* am=(const float*)moment.data;
+ const int* mn=(const int*)moment_nnz.data; const int* ma=(const int*)moment_adr.data;
+ double* outbar=(double*)bar.data; double* outK=(double*)outk.data; double* outF=(double*)outf.data;
+ double* outL=(double*)l.data; double* outI=(double*)il.data; double* outSP=(double*)sp.data;
+ double* outLK=(double*)lk.data; double* outD=(double*)dinv.data; int* err=(int*)bad.data;
+ const int d=count[node], first=start[node];
+ for(int z=lane;z<36;z+=32) {
+   int r=z/6,c=z%6; const float* q=in+node*10; double v=0.0;
+   if(r==0){if(c==0)v=q[0];else if(c==1)v=q[3];else if(c==2)v=q[4];else if(c==4)v=-q[8];else if(c==5)v=q[7];}
+   else if(r==1){if(c==0)v=q[3];else if(c==1)v=q[1];else if(c==2)v=q[5];else if(c==3)v=q[8];else if(c==5)v=-q[6];}
+   else if(r==2){if(c==0)v=q[4];else if(c==1)v=q[5];else if(c==2)v=q[2];else if(c==3)v=-q[7];else if(c==4)v=q[6];}
+   else if(r==3){if(c==1)v=q[8];else if(c==2)v=-q[7];else if(c==3)v=q[9];}
+   else if(r==4){if(c==0)v=-q[8];else if(c==2)v=q[6];else if(c==4)v=q[9];}
+   else {if(c==0)v=q[7];else if(c==1)v=-q[6];else if(c==5)v=q[9];}
+   for(int t=ptr[node];t<ptr[node+1];++t)v+=outbar[child[t]*36+z];
+   A[z]=v; S[z]=c<d ? (double)sv[(first+c)*6+r] : 0.0;
+   LL[z]=r==c?1.0:0.0; IL[z]=r==c?1.0:0.0;
+ }
+ if(lane==0)err[node]=0;
+ __syncwarp();
+ for(int z=lane;z<36;z+=32) {
+   int r=z/6,c=z%6; double v=0.0;
+   if(c<d)for(int j=0;j<6;++j)v+=A[r*6+j]*S[j*6+c];
+   P[z]=v;
+ }
+ __syncwarp();
+ for(int z=lane;z<36;z+=32) {
+   int r=z/6,c=z%6; double v=0.0;
+   if(r<d && c<d) {
+     for(int j=0;j<6;++j)v+=S[j*6+r]*P[j*6+c];
+     if(r==c) {int dof=first+r; v+=(double)dg[dof]+(double)ar[dof];
+       for(int t=ap[dof];t<ap[dof+1];++t){int a=ai[t];if(mn[a]){double x=(double)am[ma[a]];v+=(double)as[a]*x*x;}}}
+   } else if(r==c) v=1.0;
+   D[z]=v;
+ }
+ __syncwarp();
+ for(int k=d-1;k>=0;--k) {
+   if(lane==0) {double p=D[k*6+k]; if(!(p>0.0) || !isfinite(p))err[node]=1; D[k*6+k]=1.0/p;outD[first+k]=1.0/p;}
+   __syncwarp();
+   if(lane<k) LL[k*6+lane]=D[k*6+lane]*D[k*6+k];
+   __syncwarp();
+   for(int z=lane;z<36;z+=32) {int r=z/6,c=z%6;if(r<k && c<k)D[z]-=LL[k*6+r]*D[k*6+c];}
+   __syncwarp();
+ }
+ for(int r=1;r<d;++r) {
+   if(lane<r) {double v=0.0;for(int x=lane;x<r;++x)v+=LL[r*6+x]*IL[x*6+lane]; IL[r*6+lane]=-v;}
+   __syncwarp();
+ }
+ for(int z=lane;z<36;z+=32) {
+   int r=z/6,c=z%6; double v=0.0;
+   if(r<d && c<d)for(int x=0;x<d;++x)v+=IL[r*6+x]*D[x*6+x]*IL[c*6+x];
+   DI[z]=v;
+ }
+ __syncwarp();
+ for(int z=lane;z<36;z+=32) {
+   int r=z/6,c=z%6; double v=0.0;
+   if(r<d)for(int j=0;j<d;++j)v+=DI[r*6+j]*P[c*6+j];
+   K[z]=v;
+ }
+ __syncwarp();
+ for(int z=lane;z<36;z+=32) {
+   int r=z/6,c=z%6;double f=r==c?1.0:0.0, ib=A[z],spr=0.0,lkv=0.0;
+   for(int j=0;j<d;++j){f-=S[r*6+j]*K[j*6+c];spr+=S[r*6+j]*IL[j*6+c];lkv+=LL[r*6+j]*K[j*6+c];ib-=P[r*6+j]*K[j*6+c];}
+   outbar[node*36+z]=ib;outF[node*36+z]=f;outK[node*36+z]=K[z];
+   outL[node*36+z]=LL[z];outI[node*36+z]=IL[z];outSP[node*36+z]=spr;outLK[node*36+z]=lkv;
+ }
+ __syncwarp();
+#endif
+''')
+def _body(node: int, dcnt: wp.array[int], dadr: wp.array[int], cptr: wp.array[int], cidx: wp.array[int],
+          actptr: wp.array[int], actid: wp.array[int], s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10],
+          diag: wp.array[float], arm: wp.array[float], acts: wp.array[float], moment: wp.array[float],
+          moment_nnz: wp.array[int], moment_adr: wp.array[int], bar: wp.array[wp.float64],
+          outk: wp.array[wp.float64], outf: wp.array[wp.float64], l: wp.array[wp.float64],
+          il: wp.array[wp.float64], sp: wp.array[wp.float64], lk: wp.array[wp.float64],
+          dinv: wp.array2d[wp.float64], bad: wp.array[int]):
+  ...
+
+
+@wp.kernel
+def _body_level(offset: int, gptr: wp.array[int], body: wp.array[int], dcnt: wp.array[int], dadr: wp.array[int],
+                cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
+                s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array[float],
+                arm: wp.array[float], acts: wp.array[float], moment: wp.array[float], moment_nnz: wp.array[int],
+                moment_adr: wp.array[int], bar: wp.array[wp.float64], outk: wp.array[wp.float64],
+                outf: wp.array[wp.float64], l: wp.array[wp.float64], il: wp.array[wp.float64],
+                sp: wp.array[wp.float64], lk: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
+  group, lane = wp.tid()
+  g = offset + group
+  for x in range(gptr[g], gptr[g + 1]):
+    _body(body[x], dcnt, dadr, cptr, cidx, actptr, actid, s, cin, diag, arm, acts, moment, moment_nnz, moment_adr,
+          bar, outk, outf, l, il, sp, lk, dinv, bad)
+
+
+@wp.kernel
+def _initial_prefix(f: wp.array[wp.float64], p: wp.array[wp.float64]):
+  b, r, c = wp.tid()
+  p[(b * 6 + r) * 6 + c] = f[(b * 6 + r) * 6 + c]
+
+
+@wp.kernel
+def _jump(level: int, nb: int, up: wp.array[int], p: wp.array[wp.float64]):
+  b, r, c = wp.tid()
+  a = up[(level - 1) * nb + b]
+  v = wp.float64(0.0)
+  if a < 0:
+    v = p[((level - 1) * nb * 6 + b * 6 + r) * 6 + c]
+  else:
+    for j in range(6):
+      v += p[((level - 1) * nb * 6 + b * 6 + r) * 6 + j] * p[((level - 1) * nb * 6 + a * 6 + j) * 6 + c]
+  p[((level * nb + b) * 6 + r) * 6 + c] = v
+
+
+_vec6d = wp.types.vector(length=6, dtype=wp.float64)
+_vec32i = wp.types.vector(length=32, dtype=wp.int32)
+
+
+@wp.kernel
+def _base_factors(nb: int, logn: int, rows: wp.array[int], cols: wp.array[int], body: wp.array[int],
+                  adr: wp.array[int], parents: wp.array[int], depth: wp.array[int], up: wp.array[int],
+                  prefix: wp.array[wp.float64], kmat: wp.array[wp.float64], lk: wp.array[wp.float64],
+                  l: wp.array[wp.float64], linv: wp.array[wp.float64], sp: wp.array[wp.float64],
+                  s: wp.array2d[wp.spatial_vector], factor: wp.array2d[wp.float64], inverse: wp.array2d[wp.float64]):
+  a = wp.tid()
+  i, j = rows[a], cols[a]
+  bi, bj = body[i], body[j]
+  li, lj = i - adr[bi], j - adr[bj]
+  if bi == bj:
+    factor[0, a] = l[(bi * 6 + li) * 6 + lj]
+    inverse[0, a] = linv[(bi * 6 + li) * 6 + lj]
+  else:
+    value = wp.float64(0.0)
+    for r in range(6):
+      value += lk[(bi * 6 + li) * 6 + r] * wp.float64(s[0, j][r])
+    factor[0, a] = value
+    v = _vec6d()
+    for r in range(6):
+      v[r] = sp[(bj * 6 + r) * 6 + lj]
+    pos = _vec32i()
+    current = parents[bi]
+    distance = depth[current] - depth[bj]
+    for bit in range(logn):
+      if (distance & (1 << bit)) != 0:
+        pos[bit] = current
+        current = up[bit * nb + current]
+    for z in range(logn):
+      bit = logn - 1 - z
+      if (distance & (1 << bit)) != 0:
+        q = _vec6d()
+        for r in range(6):
+          for c in range(6):
+            q[r] += prefix[((bit * nb + pos[bit]) * 6 + r) * 6 + c] * v[c]
+        v = q
+    value = wp.float64(0.0)
+    for r in range(6):
+      value -= kmat[(bi * 6 + li) * 6 + r] * v[r]
+    inverse[0, a] = value
+
+
+@wp.kernel
+def _jacobian(rank: int, mapping: wp.array[int], kind: wp.array[int], source: wp.array[int],
+              multiplier: wp.array[int], ten_j: wp.array[float], ts: wp.array[float], arm: wp.array[float],
+              acts: wp.array[float], moment: wp.array[float], moment_nnz: wp.array[int],
+              moment_adr: wp.array[int], moment_col: wp.array[int], jac: wp.array2d[wp.float64],
+              scale: wp.array[wp.float64]):
+  i, t = wp.tid()
+  p = mapping[i * rank + t]
+  value = wp.float64(0.0)
+  a = source[t]
+  if p >= 0:
+    value = wp.float64(ten_j[p])
+  elif p == -2:
+    for k in range(moment_adr[a], moment_adr[a] + moment_nnz[a]):
+      if moment_col[k] == i:
+        value = wp.float64(moment[k])
+  jac[i, t] = value
+  if i == 0:
+    if kind[t] == 0:
+      scale[t] = wp.float64(ts[a])
+    elif kind[t] == 1:
+      scale[t] = wp.float64(multiplier[t]) * wp.float64(arm[a])
+    else:
+      scale[t] = wp.float64(acts[a])
+
+
+@wp.kernel
+def _transform(colptr: wp.array[int], colrow: wp.array[int], perm: wp.array[int],
+               inverse: wp.array2d[wp.float64], jac: wp.array2d[wp.float64], out: wp.array2d[wp.float64]):
+  i, t = wp.tid()
+  v = wp.float64(0.0)
+  for p in range(colptr[i], colptr[i + 1]):
+    v += inverse[0, perm[p]] * jac[colrow[p], t]
+  out[i, t] = v
+
+
+@wp.kernel
+def _suffix_init(active: wp.array[int], z: wp.array2d[wp.float64], dinv: wp.array2d[wp.float64],
+                 out: wp.array3d[wp.float64]):
+  i, r, c = wp.tid()
+  k = active[i]
+  out[i, r, c] = dinv[0, k] * z[k, r] * z[k, c]
+
+
+@wp.kernel
+def _suffix_scan(stride: int, count: int, src: wp.array3d[wp.float64], dst: wp.array3d[wp.float64]):
+  i, r, c = wp.tid()
+  v = src[i, r, c]
+  if i + stride < count:
+    v += src[i + stride, r, c]
+  dst[i, r, c] = v
+
+
+@cache_kernel
+def _rank_solve(rank: int):
+  # The shared array's size is specialized to the model's actual rank.
+  snippet = f'''
+#if defined(__CUDA_ARCH__)
+ constexpr int R={rank};
+ __shared__ double M[R*R], rhs[R], fac[R], answer[R];
+ __shared__ int failure;
+ int lane=threadIdx.x;
+ int index=((const int*)active.data)[row];
+ const double *z=(const double*)Z.data, *s=(const double*)sums.data, *d=(const double*)base.data;
+ const double *sc=(const double*)scale.data;
+ double *co=(double*)coeff.data, *dd=(double*)outdiag.data; int* errors=(int*)bad.data;
+ for(int a=lane;a<R*R;a+=32) {{
+   int r=a/R,c=a%R;double q=(row+1<na) ? s[((row+1)*R+r)*R+c] : 0.0;
+   M[a]=(r==c?1.0:0.0)+sc[r]*q;
+ }}
+ for(int r=lane;r<R;r+=32)rhs[r]=sc[r]*z[index*R+r];
+ if(lane==0)failure=0;
+ __syncwarp();
+ for(int k=0;k<R;++k) {{
+   if(lane==0) {{
+     int pivot=k;double best=fabs(M[k*R+k]);
+     for(int r=k+1;r<R;++r){{double v=fabs(M[r*R+k]);if(v>best){{best=v;pivot=r;}}}}
+     if(!(best>0.0) || !isfinite(best))failure=1;
+     if(pivot!=k) {{for(int c=k;c<R;++c){{double x=M[k*R+c];M[k*R+c]=M[pivot*R+c];M[pivot*R+c]=x;}}
+       double x=rhs[k];rhs[k]=rhs[pivot];rhs[pivot]=x;}}
+   }}
+   __syncwarp();
+   for(int r=lane;r<R;r+=32)if(r>k)fac[r]=M[r*R+k]/M[k*R+k];
+   __syncwarp();
+   for(int a=lane;a<R*R;a+=32){{int r=a/R,c=a%R;if(r>k && c>k)M[a]-=fac[r]*M[k*R+c];}}
+   for(int r=lane;r<R;r+=32)if(r>k)rhs[r]-=fac[r]*rhs[k];
+   __syncwarp();
+ }}
+ if(lane==0){{
+   for(int r=R-1;r>=0;--r){{double v=rhs[r];for(int c=r+1;c<R;++c)v-=M[r*R+c]*answer[c];answer[r]=v/M[r*R+r];}}
+   double v=0.0;for(int r=0;r<R;++r)v+=z[index*R+r]*answer[r];
+   dd[index]=d[index]/(1.0+d[index]*v);errors[row]=failure;
+ }}
+ __syncwarp();
+ for(int r=lane;r<R;r+=32)co[row*R+r]=answer[r];
+ __syncwarp();
+#endif
+'''
+  @wp.func_native(snippet=snippet)
+  def solve(row: int, na: int, active: wp.array[int], Z: wp.array2d[wp.float64], sums: wp.array3d[wp.float64],
+            base: wp.array2d[wp.float64], scale: wp.array[wp.float64], coeff: wp.array2d[wp.float64],
+            outdiag: wp.array2d[wp.float64], bad: wp.array[int]):
+    ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(na: int, active: wp.array[int], Z: wp.array2d[wp.float64], sums: wp.array3d[wp.float64],
+             base: wp.array2d[wp.float64], scale: wp.array[wp.float64], coeff: wp.array2d[wp.float64],
+             outdiag: wp.array2d[wp.float64], bad: wp.array[int]):
+    row, lane = wp.tid()
+    solve(row, na, active, Z, sums, base, scale, coeff, outdiag, bad)
+
+  return kernel
+
+
+@wp.kernel
+def _row_prefix(rowadr: wp.array[int], rownnz: wp.array[int], cols: wp.array[int], base: wp.array2d[wp.float64],
+                dinv: wp.array2d[wp.float64], z: wp.array2d[wp.float64], ptr: wp.array[int],
+                selected: wp.array[int], ecols: wp.array[int], out: wp.array2d[wp.float64]):
+  row, t = wp.tid()
+  p = rowadr[row] + rownnz[row] - 1
+  lo = rowadr[row]
+  v = wp.float64(0.0)
+  for q in range(ptr[row + 1] - 1, ptr[row] - 1, -1):
+    j = ecols[selected[q]]
+    while p >= lo and cols[p] > j:
+      k = cols[p]
+      v += base[0, p] * dinv[0, k] * z[k, t]
+      p -= 1
+    out[q, t] = v
+
+
+@wp.kernel
+def _inverse_init(mapping: wp.array[int], base: wp.array2d[wp.float64], out: wp.array2d[wp.float64]):
+  i = wp.tid()
+  j = mapping[i]
+  out[0, i] = base[0, j] if j >= 0 else wp.float64(0.0)
+
+
+@wp.kernel
+def _inverse_correct(rank: int, selected: wp.array[int], ecols: wp.array[int], active_index: wp.array[int],
+                     sums: wp.array2d[wp.float64], coeff: wp.array2d[wp.float64], out: wp.array2d[wp.float64]):
+  q = wp.tid()
+  a = selected[q]
+  j = active_index[ecols[a]]
+  v = wp.float64(0.0)
+  for t in range(rank):
+    v += sums[q, t] * coeff[j, t]
+  out[0, a] -= v
+
+
+@wp.kernel
+def _factor_diagonal(rowadr: wp.array[int], rownnz: wp.array[int], diag: wp.array2d[wp.float64],
+                     factor: wp.array2d[wp.float64]):
+  i = wp.tid()
+  factor[0, rowadr[i] + rownnz[i] - 1] = wp.float64(1.0) / diag[0, i]
+
+
+def factor(m, d, factor, diag):
+  """Construct the coupled factor and its inverse in the production CSR order."""
+  w = d._tree_mass_workspace
+  for start, count in w.levels:
+    wp.launch(_body_level, dim=(count, 32), inputs=[start, w.group_ptr, w.group_body, m.body_dofnum, m.body_dofadr,
+              w.child_ptr, w.child, w.actuator_ptr, w.actuator_id, d.cdof, d.cinert, d.efm_diag[0], m.dof_armature[0],
+              d.efm_as[0], d.actuator_moment[0], d.moment_rownnz[0], d.moment_rowadr[0]],
+              outputs=[w.bar, w.gain, w.transition, w.local_factor, w.local_inverse, w.projected, w.factor_gain,
+                       w.diagonal, w.bad_body], block_dim=32)
+  wp.launch(_initial_prefix, dim=(m.nbody, 6, 6), inputs=[w.transition], outputs=[w.prefix])
+  for level in range(1, w.log_depth):
+    wp.launch(_jump, dim=(m.nbody, 6, 6), inputs=[level, m.nbody, w.up], outputs=[w.prefix])
+  wp.launch(_base_factors, dim=w.base_inverse.shape[1], inputs=[m.nbody, w.log_depth, w.m_row, m.M_colind,
+            m.dof_bodyid, m.body_dofadr, m.body_parentid, w.depth, w.up, w.prefix, w.gain, w.factor_gain,
+            w.local_factor, w.local_inverse, w.projected, d.cdof], outputs=[w.base_factor, w.base_inverse])
+  wp.launch(_jacobian, dim=(m.nv, w.rank), inputs=[w.rank, w.jac_map, w.source_kind, w.source_id, w.source_scale,
+            d.ten_J[0], d.efm_ts[0], m.tendon_armature[0], d.efm_as[0], d.actuator_moment[0], d.moment_rownnz[0],
+            d.moment_rowadr[0], d.moment_colind[0]], outputs=[w.jac, w.scale])
+  wp.launch(_transform, dim=(m.nv, w.rank), inputs=[w.m_colptr, w.m_colrow, w.m_perm, w.base_inverse, w.jac],
+            outputs=[w.transformed])
+  shape = (w.active_count, w.rank, w.rank)
+  wp.launch(_suffix_init, dim=shape, inputs=[w.active, w.transformed, w.diagonal], outputs=[w.sums0])
+  source, target, stride = w.sums0, w.sums1, 1
+  while stride < w.active_count:
+    wp.launch(_suffix_scan, dim=shape, inputs=[stride, w.active_count, source], outputs=[target])
+    source, target = target, source
+    stride *= 2
+  wp.copy(diag, w.diagonal)
+  wp.launch(_rank_solve(w.rank), dim=(w.active_count, 32), inputs=[w.active_count, w.active, w.transformed, source,
+            w.diagonal, w.scale], outputs=[w.coefficients, diag, w.bad_rank], block_dim=32)
+  wp.launch(_row_prefix, dim=(m.nv, w.rank), inputs=[m.M_rowadr, m.M_rownnz, m.M_colind, w.base_inverse, w.diagonal,
+            w.transformed, w.selected_ptr, w.selected, m.efm_qH_colind], outputs=[w.row_sums])
+  wp.launch(_inverse_init, dim=d.efm_inverse64.shape[1], inputs=[w.inverse_map, w.base_inverse], outputs=[d.efm_inverse64])
+  wp.launch(_inverse_correct, dim=w.correction_count, inputs=[w.rank, w.selected, m.efm_qH_colind, w.active_index,
+            w.row_sums, w.coefficients], outputs=[d.efm_inverse64])
+  offsets = m.efm_inverse_offsets_host
+  for start, end in zip(offsets[:-1], offsets[1:]):
+    wp.launch_tiled(mass64._inverse_build, dim=end - start, inputs=[start, m.efm_inverse_groups, m.efm_qH_rowadr,
+                    m.efm_qH_rownnz, m.efm_qH_colind, d.efm_inverse64], outputs=[factor], block_dim=128)
+  wp.launch(_factor_diagonal, dim=m.nv, inputs=[m.efm_qH_rowadr, m.efm_qH_rownnz, diag], outputs=[factor])
