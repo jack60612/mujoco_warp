@@ -12,55 +12,71 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import warp as wp
 
 from mujoco_warp._src import solver as newton_solver
 from mujoco_warp._src import sparse_newton_cusolver
+from mujoco_warp._src import types as mjw_types
 from mujoco_warp._src.types import OverflowType
 
-@pytest.mark.skipif(not wp.is_cuda_available(), reason="requires cuSOLVER")
-def test_dense_direction_capture_with_padding():
-  with wp.ScopedDevice("cuda:0"):
-    nv, n = 257, 272
-    rng = np.random.default_rng(19)
-    a = rng.standard_normal((nv, nv)).astype(np.float32)
-    matrix = a.T @ a + 10.0 * np.eye(nv, dtype=np.float32)
-    stored = np.full((1, n, n), np.nan, dtype=np.float32)
-    stored[0, :nv, :nv] = np.triu(matrix)
-    grad_cpu = rng.standard_normal((1, n)).astype(np.float32)
-    h = wp.array(stored, dtype=float)
-    grad = wp.array(grad_cpu, dtype=float)
-    done = wp.array([False], dtype=bool)
-    changed = wp.array([1], dtype=int)
-    h64 = wp.empty((1, n, n), dtype=wp.float64)
-    x = wp.empty((1, n), dtype=wp.float64)
-    size = wp.empty(1, dtype=int)
-    dense_done = wp.empty(1, dtype=bool)
-    search = wp.empty((1, nv), dtype=float)
-    search_dot = wp.empty(1, dtype=float)
-    decrement = wp.empty(1, dtype=float)
-    overflow = wp.zeros(1, dtype=int)
-    cusolver = sparse_newton_cusolver.Solver(1, n, need_dof=False)
+def _eligible_dispatch_model(nv):
+  opt = SimpleNamespace(
+    solver=mjw_types.SolverType.NEWTON,
+    integrator=mjw_types.IntegratorType.DISCRETE,
+    cone=mjw_types.ConeType.ELLIPTIC,
+    enableflags=0,
+  )
+  return SimpleNamespace(
+    nv=nv, opt=opt, is_sparse=True, efm_qH_coupled=True,
+    nflex=0, nefmK=0, efm0_active=False, has_flex_passive=False,
+  )
 
-    def solve():
-      wp.launch(newton_solver._dense_cusolver_prepare, dim=(1, n, n),
-                inputs=[nv, False, done, changed, h, grad],
-                outputs=[h64, x, size, dense_done])
-      cusolver.row_solve(size, dense_done, h64, x, overflow)
-      wp.launch_tiled(newton_solver._dense_cusolver_finish, dim=1,
-                      inputs=[nv, dense_done, grad, x], outputs=[search, search_dot, decrement],
-                      block_dim=256)
 
-    with wp.ScopedCapture() as capture:
-      solve()
-    wp.capture_launch(capture.graph)
-    expected = np.linalg.solve(matrix.astype(np.float64), grad_cpu[0, :nv].astype(np.float64))
-    np.testing.assert_allclose(search.numpy()[0], -expected, rtol=2e-6, atol=1e-7)
-    np.testing.assert_allclose(search_dot.numpy()[0], expected @ expected, rtol=2e-6)
-    np.testing.assert_allclose(decrement.numpy()[0], grad_cpu[0, :nv] @ expected, rtol=2e-6)
-    assert overflow.numpy()[0] == 0
+@pytest.mark.parametrize(("nv", "nworld", "capacity", "row_space"), [
+  (42, 1, 42, False),
+  (681, 1, 681, False),
+  (1023, 1, 1023, False),
+  (1024, 1, 1024, True),
+  (5604, 1, 2048, True),
+  (681, 2, 681, False),
+  (5604, 256, 2048, False),
+  (0, 1, 0, False),
+  (681, 1, 0, False),
+])
+def test_row_space_shape_dispatch(nv, nworld, capacity, row_space):
+  model = _eligible_dispatch_model(nv)
+  data = SimpleNamespace(nworld=nworld, newton_row_capacity=capacity)
+  assert newton_solver._use_sparse_newton(model, data) is row_space
+
+
+@pytest.mark.parametrize(("field", "value"), [
+  ("is_sparse", False),
+  ("efm_qH_coupled", False),
+  ("nflex", 1),
+  ("nefmK", 1),
+  ("efm0_active", True),
+  ("has_flex_passive", True),
+])
+def test_row_space_rejects_inexact_metric(field, value):
+  model = _eligible_dispatch_model(1024)
+  setattr(model, field, value)
+  assert not newton_solver._use_sparse_newton(model, SimpleNamespace(nworld=1, newton_row_capacity=1024))
+
+
+@pytest.mark.parametrize(("field", "value"), [
+  ("solver", mjw_types.SolverType.CG),
+  ("integrator", mjw_types.IntegratorType.EULER),
+  ("cone", mjw_types.ConeType.PYRAMIDAL),
+  ("enableflags", mjw_types.EnableBit.SLEEP),
+])
+def test_row_space_rejects_ineligible_options(field, value):
+  model = _eligible_dispatch_model(1024)
+  setattr(model.opt, field, value)
+  assert not newton_solver._use_sparse_newton(model, SimpleNamespace(nworld=1, newton_row_capacity=1024))
 
 @wp.kernel
 def _serial_residual(nefc: wp.array[int], h: wp.array3d[wp.float64], b: wp.array2d[wp.float64],

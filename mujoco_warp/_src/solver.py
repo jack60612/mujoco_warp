@@ -24,7 +24,6 @@ from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src import sparse_newton_cusolver
-from mujoco_warp._src import sparse_newton_dof
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
@@ -67,16 +66,17 @@ def create_inverse_context(m: types.Model, d: types.Data) -> InverseContext:
     ls_exhausted=wp.empty((0,), dtype=bool),
   )
 
-def _use_dense_cusolver(m: types.Model, d: types.Data) -> bool:
-  return (m.opt.solver == types.SolverType.NEWTON and d.qacc.device.is_cuda
-          and sparse_newton_cusolver.use_dense_solver(m.nv, d.nworld))
-
 
 def _use_sparse_newton(m: types.Model, d: types.Data) -> bool:
-  """Use row-space Newton only when the coupled discrete metric is an exact sparse factor.
+  """Dispatch Newton to row space when the metric can be solved exactly.
 
-  The exact coupled discrete metric is required. Sleeping, flex and body-transmission
-  terms require other metric paths.
+  Row space requires a single world, an elliptic discrete solve, a sparse Jacobian,
+  and an exact coupled metric without sleeping, flex or body-transmission terms.
+  Other shapes and models use stock Cholesky.
+
+  The 1024-DOF bound retains the production large-tree path and its inverse;
+  smaller models, including the fruiting wall, retain stock Cholesky. See the
+  2026-12-02 solver dispatch evidence.
   """
   return (
     m.opt.solver == types.SolverType.NEWTON
@@ -89,9 +89,9 @@ def _use_sparse_newton(m: types.Model, d: types.Data) -> bool:
     and not m.efm0_active
     and not m.has_flex_passive
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
-    and not _use_dense_cusolver(m, d)
-    and (m.nv >= 1024 or d.qacc.device.is_cuda)
-    and sparse_newton_cusolver.use_row_space(m.nv, d.nworld, d.njmax)
+    and d.nworld == 1
+    and d.newton_row_capacity > 0
+    and m.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV
   )
 
 
@@ -116,7 +116,7 @@ def _create_solver_context(
 
   sparse_newton = _use_sparse_newton(m, d)
   alloc_h = m.opt.solver == types.SolverType.NEWTON and not sparse_newton
-  alloc_hfactor = alloc_h and nv > _BLOCK_CHOLESKY_DIM and not _use_dense_cusolver(m, d)
+  alloc_hfactor = alloc_h and nv > _BLOCK_CHOLESKY_DIM
   alloc_mgrad = m.opt.solver == types.SolverType.CG or sparse_newton
   alloc_incremental = _use_incremental(m)
   # the discrete warm start, qacc_smooth + qacc_constraint, is formed in this scratch
@@ -155,22 +155,6 @@ def _create_solver_context(
     efq_diag_inv=wp.empty((nworld, nv), dtype=wp.float64) if alloc_efq else None,
     efq_row0=wp.empty((nworld, m.efq_qH_eq_nrow.shape[0]), dtype=int) if alloc_efq else None,
   )
-  if _use_dense_cusolver(m, d):
-    workspace = getattr(d, "_dense_newton_workspace", None)
-    key = (nworld, nv_pad, str(d.qacc.device))
-    if workspace is None or workspace[0] != key:
-      workspace = (key, {
-        "dense_cusolver": sparse_newton_cusolver.Solver(
-          nworld, nv_pad, getattr(d, "_sparse_newton_backend", None), need_dof=False
-        ),
-        "dense_h64": wp.empty((nworld, nv_pad, nv_pad), dtype=wp.float64),
-        "dense_x64": wp.empty((nworld, nv_pad), dtype=wp.float64),
-        "dense_size": wp.empty((nworld,), dtype=int),
-        "dense_done": wp.empty((nworld,), dtype=bool),
-      })
-      d._dense_newton_workspace = workspace
-    for name, value in workspace[1].items():
-      setattr(ctx, name, value)
   if sparse_newton:
     # Consecutive solves on a Data instance execute in stream order, including when
     # captured into a graph. Reuse their large scratch buffers instead of retaining
@@ -193,22 +177,16 @@ def _create_solver_context(
         "sparse_beta": wp.empty((nworld, capacity), dtype=wp.float64),
         "sparse_jtb": wp.empty((nworld, nv), dtype=float),
         "sparse_correction": wp.empty((nworld, nv), dtype=float),
-        "sparse_row_done": wp.empty((nworld,), dtype=bool),
         "sparse_jac_lookup": wp.empty((nworld, capacity, nv), dtype=int),
         "sparse_csc_count": wp.empty((nworld, nv), dtype=int),
         "sparse_csc_offset": wp.empty((nworld, nv), dtype=int),
         # The compact CSC stores each distinct (row, dof) at most once.
         "sparse_csc_entries": wp.empty((nworld, min(d.efc.J.shape[2], capacity * nv)), dtype=wp.vec2i),
-        "dof_needed": wp.empty((1,), dtype=int),
       })
       if d.qacc.device.is_cuda:
         workspace[1]["cusolver"] = sparse_newton_cusolver.Solver(
-          nworld, capacity, getattr(d, "_sparse_newton_backend", None), need_dof=capacity == nv and njmax > nv
+          nworld, capacity, getattr(d, "_sparse_newton_backend", None)
         )
-      if capacity == nv and njmax > nv:
-        workspace[1]["dof_cj"] = wp.empty((nworld, 128, nv), dtype=wp.float64)
-        workspace[1]["dof_batch"] = wp.empty((1,), dtype=int)
-        workspace[1]["dof_batch_active"] = wp.empty((1,), dtype=int)
       d._sparse_newton_workspace = workspace
     for name, value in workspace[1].items():
       setattr(ctx, name, value)
@@ -3462,47 +3440,6 @@ def _padding_h(nv: int, ctx_done_in: wp.array[bool], ctx_h_out: wp.array3d[float
   ctx_h_out[worldid, dofid, dofid] = 1.0
 
 
-@wp.kernel
-def _dense_cusolver_prepare(
-  nv: int, skip_noflip: bool, done: wp.array[bool], changed: wp.array[int],
-  h: wp.array3d[float], grad: wp.array2d[float], h64: wp.array3d[wp.float64],
-  x64: wp.array2d[wp.float64], size: wp.array[int], dense_done: wp.array[bool],
-):
-  world, i, j = wp.tid()
-  n = h.shape[1]
-  value = float(0.0)
-  if i < nv and j < nv:
-    value = h[world, wp.min(i, j), wp.max(i, j)]
-  elif i == j:
-    value = 1.0
-  h64[world, i, j] = wp.float64(value)
-  if j == 0:
-    x64[world, i] = wp.float64(grad[world, i]) if i < nv else wp.float64(0.0)
-    if i == 0:
-      size[world] = n
-      dense_done[world] = done[world] or (skip_noflip and changed[world] == 0)
-
-
-@wp.kernel(module="unique", enable_backward=False)
-def _dense_cusolver_finish(
-  nv: int, done: wp.array[bool], grad: wp.array2d[float], x: wp.array2d[wp.float64],
-  search: wp.array2d[float], search_dot: wp.array[float], decrement: wp.array[float],
-):
-  world, tid = wp.tid()
-  if done[world]:
-    return
-  ss = float(0.0)
-  gs = float(0.0)
-  for i in range(tid, nv, wp.block_dim()):
-    value = float(x[world, i])
-    search[world, i] = -value
-    ss += value * value
-    gs += grad[world, i] * value
-  sums = wp.tile_reduce(wp.add, wp.tile(wp.vec2(ss, gs), preserve_type=True))
-  if tid == 0:
-    search_dot[world] = sums[0][0]
-    decrement[world] = sums[0][1]
-
 
 def _cholesky_factorize_solve(
   m: types.Model, d: types.Data, ctx: SolverContext, skip_unchanged: bool = False, skip_noflip: bool = False
@@ -3512,18 +3449,7 @@ def _cholesky_factorize_solve(
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
   """
-  if _use_dense_cusolver(m, d):
-    wp.launch(
-      _dense_cusolver_prepare, dim=(d.nworld, m.nv_pad, m.nv_pad),
-      inputs=[m.nv, skip_noflip, ctx.done, ctx.state_changed_count if skip_noflip else d.nefc, ctx.h, ctx.grad],
-      outputs=[ctx.dense_h64, ctx.dense_x64, ctx.dense_size, ctx.dense_done],
-    )
-    ctx.dense_cusolver.row_solve(ctx.dense_size, ctx.dense_done, ctx.dense_h64, ctx.dense_x64, d.overflow)
-    wp.launch_tiled(
-      _dense_cusolver_finish, dim=d.nworld, inputs=[m.nv, ctx.dense_done, ctx.grad, ctx.dense_x64],
-      outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement], block_dim=256,
-    )
-  elif m.nv <= _BLOCK_CHOLESKY_DIM:
+  if m.nv <= _BLOCK_CHOLESKY_DIM:
     wp.launch_tiled(
       _update_gradient_cholesky(m.nv, skip_noflip),
       dim=d.nworld,
@@ -4440,30 +4366,16 @@ def _sparse_newton_overflow(
     done[world] = True
     wp.atomic_add(nsolving, 0, -1)
     wp.atomic_or(overflow, world, wp.static(OverflowType.NEWTON_ROWS))
-    wp.printf("sparse Newton row overflow in world %d: %d rows exceed capacity %d\n", world, nefc[world], capacity)
-
-@wp.kernel
-def _sparse_newton_masks(
-  nefc: wp.array[int], done: wp.array[bool], capacity: int,
-  row_done: wp.array[bool], dof_needed: wp.array[int],
-):
-  needed = int(0)
-  for world in range(nefc.shape[0]):
-    use_dof = not done[world] and nefc[world] > capacity
-    row_done[world] = done[world] or use_dof
-    if use_dof:
-      needed = 1
-  dof_needed[0] = needed
+    wp.printf(
+      "sparse Newton row overflow in world %d: %d rows exceed newton_row_capacity %d\n",
+      world, nefc[world], capacity,
+    )
 
 
 
 def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
   capacity = ctx.sparse_count.shape[1]
-  wp.launch(
-    _sparse_newton_masks, dim=1, inputs=[d.nefc, ctx.done, capacity],
-    outputs=[ctx.sparse_row_done, ctx.dof_needed],
-  )
-  derivative.eff_solve_qH(m, d, ctx.Mgrad, ctx.grad, done=ctx.sparse_row_done)
+  derivative.eff_solve_qH(m, d, ctx.Mgrad, ctx.grad, done=ctx.done)
   wp.launch(
     _sparse_newton_curvature, dim=(d.nworld, d.njmax, 6),
     inputs=[d.nefc, ctx.done, m.opt.impratio_invsqrt, d.contact.friction, d.contact.dim,
@@ -4472,7 +4384,7 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
   )
   wp.launch(
     _sparse_newton_jz, dim=(d.nworld, capacity),
-    inputs=[d.nefc, ctx.sparse_row_done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.Mgrad],
+    inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.Mgrad],
     outputs=[ctx.jv],
   )
   wp.launch(
@@ -4504,15 +4416,13 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
               ctx.sparse_beta, ctx.sparse_csc_count, ctx.sparse_csc_offset, ctx.sparse_csc_entries],
       outputs=[ctx.sparse_jtb],
     )
-  derivative.eff_solve_qH(m, d, ctx.sparse_correction, ctx.sparse_jtb, done=ctx.sparse_row_done)
+  derivative.eff_solve_qH(m, d, ctx.sparse_correction, ctx.sparse_jtb, done=ctx.done)
   wp.launch_tiled(
     _sparse_newton_direction, dim=d.nworld,
     inputs=[m.nv, d.nefc, ctx.done, ctx.sparse_beta, ctx.sparse_correction, ctx.Mgrad, ctx.grad],
     outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
     block_dim=m.block_dim.update_gradient_grad,
   )
-  if capacity == m.nv and d.njmax > m.nv:
-    wp.capture_if(ctx.dof_needed, on_true=lambda: sparse_newton_dof.update(m, d, ctx))
 
 
 def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
@@ -5339,7 +5249,7 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
   #  context
   init_context(m, d, ctx, grad=False, compact=compact)
   nsolving = wp.full(shape=(1,), value=d.nworld, dtype=int)
-  if not compact and _use_sparse_newton(m, d) and ctx.sparse_count.shape[1] < m.nv:
+  if not compact and _use_sparse_newton(m, d):
     wp.launch(
       _sparse_newton_overflow, dim=d.nworld,
       inputs=[d.nefc, ctx.sparse_count.shape[1]], outputs=[ctx.done, nsolving, d.overflow],

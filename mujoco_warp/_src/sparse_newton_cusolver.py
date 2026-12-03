@@ -20,20 +20,8 @@ import warp as wp
 
 from mujoco_warp._src.types import OverflowType
 
-def use_row_space(nv: int, nworld: int, njmax: int) -> bool:
-  """Choose row-space Newton for large systems or underfilled small batches."""
-  return njmax > 0 and (nv >= 1024 or (nv >= 256 and nworld <= 4))
-
-def use_dense_solver(nv: int, nworld: int) -> bool:
-  """Use the multi-block factorization for an underfilled, medium-sized solve.
-
-  On the saved fruiting-wall Hessian, 1-world blocked/cuSOLVER medians were
-  0.420/0.171 ms at 256, 2.781/0.397 ms at 512 and 14.364/0.583 ms at 688.
-  At four worlds the 256 case reversed (0.420/0.665 ms); keep the conservative
-  one-world cutoff until the row-space and multiworld crossover is characterized.
-  The >=1024 systems keep their existing row-space dispatch.
-  """
-  return nworld == 1 and 256 <= nv < 1024
+# Preserve the production large-model row-space and inverse threshold.
+MIN_ROW_NEWTON_NV = 1024
 
 
 
@@ -118,19 +106,6 @@ def _refinement_state(world: int, advance: bool, nefc: wp.array[int], residual64
                 world, info[world, 0], info[world, 1], rs[0], bs[0])
 
 
-@wp.kernel
-def _dof_rhs(world: int, grad: wp.array2d[float], x: wp.array2d[wp.float64]):
-  i = wp.tid()
-  x[world, i] = wp.float64(grad[world, i])
-
-
-@wp.kernel
-def _dof_check(world: int, info: wp.array2d[int], overflow: wp.array[int]):
-  if info[world, 0] != 0 or info[world, 1] != 0:
-    wp.atomic_or(overflow, world, wp.static(OverflowType.NEWTON_REFINEMENT))
-    wp.printf("Newton cuSOLVER DOF factorization failed in world %d\n", world)
-
-
 class Backend:
   """cuSOLVER handle created before graph capture begins."""
 
@@ -140,10 +115,9 @@ class Backend:
     self.lib.cusolverDnCreate.argtypes = [ct.POINTER(p)]
     self.lib.cusolverDnDestroy.argtypes = [p]
     self.lib.cusolverDnSetStream.argtypes = [p, p]
-    for typ in ("S", "D"):
-      getattr(self.lib, f"cusolverDn{typ}potrf_bufferSize").argtypes = [p, i, i, p, i, ct.POINTER(i)]
-      getattr(self.lib, f"cusolverDn{typ}potrf").argtypes = [p, i, i, p, i, p, i, p]
-      getattr(self.lib, f"cusolverDn{typ}potrs").argtypes = [p, i, i, i, p, i, p, i, p]
+    self.lib.cusolverDnSpotrf_bufferSize.argtypes = [p, i, i, p, i, ct.POINTER(i)]
+    self.lib.cusolverDnSpotrf.argtypes = [p, i, i, p, i, p, i, p]
+    self.lib.cusolverDnSpotrs.argtypes = [p, i, i, i, p, i, p, i, p]
     if wp.get_stream().is_capturing:
       raise RuntimeError("cuSOLVER backend must be created before CUDA graph capture")
     self.stream = wp.Stream()
@@ -167,7 +141,7 @@ class Backend:
 class Solver:
   """Device buffers and a cuSOLVER handle reused across captured solver calls."""
 
-  def __init__(self, worlds, capacity, backend=None, need_dof=True):
+  def __init__(self, worlds, capacity, backend=None):
     self.backend = backend if backend is not None else Backend()
     self.lib = self.backend.lib
     self.handle = self.backend.handle
@@ -189,10 +163,6 @@ class Solver:
       self._check_status(self.lib.cusolverDnSpotrf_bufferSize(self.handle, 0, n, p(self.matrix.ptr), n, ct.byref(size)))
       sizes.append(size.value)
     self.work = wp.empty(max(sizes), dtype=wp.float32)
-    if need_dof:
-      size = i()
-      self._check_status(self.lib.cusolverDnDpotrf_bufferSize(self.handle, 0, capacity, p(self.matrix.ptr), capacity, ct.byref(size)))
-      self.dwork = wp.empty(size.value, dtype=wp.float64)
 
   _check_status = staticmethod(Backend._check_status)
 
@@ -231,23 +201,3 @@ class Solver:
         wp.capture_if(flags[world:world + 1], on_true=solve)
       lower = size
 
-  def dof_solve(self, nefc, done, h, grad, x, overflow):
-    # The enclosing conditional selects the DOF branch, but each world still needs a mask.
-    flags = self.flags[0]
-    wp.launch(_select_dof, dim=self.worlds, inputs=[nefc, done, self.capacity], outputs=[flags])
-    for world in range(self.worlds):
-      def solve(world=world):
-        wp.launch(_dof_rhs, dim=self.capacity, inputs=[world, grad], outputs=[x])
-        mat = ct.c_void_p(h.ptr + world * self.capacity * self.capacity * 8)
-        rhs = ct.c_void_p(x.ptr + world * self.capacity * 8)
-        info = self.info.ptr + world * 16
-        self._call(self.lib.cusolverDnDpotrf, self.handle, 0, self.capacity, mat, self.capacity, ct.c_void_p(self.dwork.ptr), self.dwork.size, ct.c_void_p(info))
-        self._call(self.lib.cusolverDnDpotrs, self.handle, 0, self.capacity, 1, mat, self.capacity, rhs, self.capacity, ct.c_void_p(info + 4))
-        wp.launch(_dof_check, dim=1, inputs=[world, self.info], outputs=[overflow])
-      wp.capture_if(flags[world:world + 1], on_true=solve)
-
-
-@wp.kernel
-def _select_dof(nefc: wp.array[int], done: wp.array[bool], capacity: int, flags: wp.array[int]):
-  world = wp.tid()
-  flags[world] = int(not done[world] and nefc[world] > capacity)

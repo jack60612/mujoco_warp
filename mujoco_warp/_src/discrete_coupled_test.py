@@ -768,6 +768,39 @@ class SparseNewtonTest(parameterized.TestCase):
       wp.capture_launch(capture.graph)
     self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
 
+  def test_more_rows_than_dofs_use_row_capacity_or_overflow(self):
+    equalities = '<equality>' + '<joint joint1="root"/>' * 24 + '</equality>'
+    xml = _xml(False, floor=True).replace("  <actuator>", equalities + "\n  <actuator>")
+    _, _, m, d = test_data.fixture(
+      xml=xml, keyframe=0, nworld=1, nconmax=64, njmax=128,
+      overrides={
+        "opt.solver": types.SolverType.NEWTON,
+        "opt.cone": types.ConeType.ELLIPTIC,
+        "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE,
+      },
+    )
+    self.assertGreater(int(d.nefc.numpy()[0]), m.nv)
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=False):
+      mjw.forward(m, d)
+    reference = d.qacc.numpy().copy()
+
+    with mock.patch.object(solver, "_use_sparse_newton", return_value=True):
+      d.newton_row_capacity = m.nv
+      mjw.forward(m, d)
+      self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
+
+      d.overflow.zero_()
+      d.newton_row_capacity = d.njmax
+      mjw.forward(m, d)
+      self.assertFalse(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
+      np.testing.assert_allclose(d.qacc.numpy(), reference, rtol=3e-3, atol=3e-4)
+      if wp.get_device().is_cuda:
+        with wp.ScopedCapture() as capture:
+          mjw.forward(m, d)
+        wp.capture_launch(capture.graph)
+        self.assertFalse(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
+        np.testing.assert_allclose(d.qacc.numpy(), reference, rtol=3e-3, atol=3e-4)
+
   def test_full_solve_matches_dense(self):
     results = []
     for sparse in (False, True):
@@ -913,6 +946,8 @@ class SparseNewtonTest(parameterized.TestCase):
           "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE,
         },
       )
+      if sparse:
+        d.newton_row_capacity = d.njmax
       with mock.patch.object(solver, "_use_sparse_newton", return_value=sparse):
         if graph:
           mjw.forward(m, d)  # prepare the cuSOLVER handle on this stream before capture
@@ -922,6 +957,7 @@ class SparseNewtonTest(parameterized.TestCase):
         else:
           mjw.forward(m, d)
       self.assertGreater(int(d.nefc.numpy()[0]), m.nv)
+      self.assertFalse(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy()))
     for dense, sparse in zip(*results):
       np.testing.assert_allclose(sparse, dense, rtol=3e-3, atol=3e-4)

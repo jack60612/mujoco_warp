@@ -587,6 +587,13 @@ class IOTest(parameterized.TestCase):
       mjwarp.put_data(mjm, mjd, njmax=8, newton_row_capacity=3),
     ):
       self.assertEqual(data.newton_row_capacity, 3)
+    # Contact rows can outnumber DOFs; the row-space workspace may exceed nv.
+    njmax = max(8, mjm.nv + 1)
+    for data in (
+      mjwarp.make_data(mjm, njmax=njmax, newton_row_capacity=mjm.nv + 1),
+      mjwarp.put_data(mjm, mjd, njmax=njmax, newton_row_capacity=mjm.nv + 1),
+    ):
+      self.assertEqual(data.newton_row_capacity, mjm.nv + 1)
     with self.assertRaises(ValueError):
       mjwarp.make_data(mjm, njmax=8, newton_row_capacity=9)
     with self.assertRaises(ValueError):

@@ -1803,7 +1803,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   inv_groups = np.zeros((0, 3), dtype=np.int32)
   inv_colptr = np.zeros(0, dtype=np.int32)
   m.efm_inverse_offsets_host = ()
-  if m.efm_qH_coupled and mjm.nv >= 1024 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
+  if (
+    m.efm_qH_coupled
+    and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV
+    and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+  ):
     rn = np.asarray(efm_lay["rownnz"], dtype=np.int32)
     ra = np.asarray(efm_lay["rowadr"], dtype=np.int32)
     ci = np.asarray(efm_lay["colind"], dtype=np.int32)
@@ -2702,15 +2706,12 @@ def _prepare_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
   if (
     d.qacc.device.is_cuda
     and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
-    and (
-      sparse_newton_cusolver.use_dense_solver(mjm.nv, d.nworld)
-      or (
-        mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
-        and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
-        and sparse_newton_cusolver.use_row_space(mjm.nv, d.nworld, d.njmax)
-        and is_sparse(mjm)
-      )
-    )
+    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+    and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+    and d.nworld == 1
+    and d.newton_row_capacity > 0
+    and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV
+    and is_sparse(mjm)
   ):
     d._sparse_newton_backend = sparse_newton_cusolver.Backend()
 
@@ -2741,7 +2742,8 @@ def make_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
-    newton_row_capacity: Sparse Newton row workspace capacity per world. Defaults to min(njmax, nv, 2048).
+    newton_row_capacity: Sparse Newton row workspace capacity per world, up to njmax.
+                         Defaults to min(njmax, nv, 2048); exceeding it sets NEWTON_ROWS.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -2757,8 +2759,8 @@ def make_data(
     # sim_choice: 2x the 914-row observed tree high-water, rounded to a cuSOLVER bucket.
     # See farm-sim docs/notes/2026-12-02-newton-memory-bound.md; overflow is an error.
     newton_row_capacity = min(njmax, mjm.nv, 2048)
-  if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= min(njmax, mjm.nv):
-    raise ValueError("newton_row_capacity must be positive and <= min(njmax, nv)")
+  if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
+    raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
 
   sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and not bool(
     mjm.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_ISLAND
@@ -2833,7 +2835,15 @@ def make_data(
   qld_total = _lay["total"] + (mjm.nC if _lay["has_sparse"] else 0)
   sizes["qld_total"] = qld_total
   sizes["nefm_qH"] = efm_qH_nnz(mjm)
-  sizes["nefm_inverse_data"] = sizes["nefm_qH"] if nworld == 1 and mjm.nv >= 1024 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON else 0
+  sizes["nefm_inverse_data"] = (
+    sizes["nefm_qH"]
+    if (
+      nworld == 1
+      and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV
+      and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    )
+    else 0
+  )
 
   if njmax_nnz is None:
     if is_sparse(mjm):
@@ -2976,7 +2986,8 @@ def put_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
-    newton_row_capacity: Sparse Newton row workspace capacity per world. Defaults to min(njmax, nv, 2048).
+    newton_row_capacity: Sparse Newton row workspace capacity per world, up to njmax.
+                         Defaults to min(njmax, nv, 2048); exceeding it sets NEWTON_ROWS.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -2994,8 +3005,8 @@ def put_data(
   if newton_row_capacity is None:
     # Same sim_choice and evidence as make_data; callers can request a larger capacity.
     newton_row_capacity = min(njmax, mjm.nv, 2048)
-  if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= min(njmax, mjm.nv):
-    raise ValueError("newton_row_capacity must be positive and <= min(njmax, nv)")
+  if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
+    raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
 
   sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and not bool(
     mjm.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_ISLAND
@@ -3075,7 +3086,15 @@ def put_data(
   qld_total = lay["total"] + (mjm.nC if lay["has_sparse"] else 0)
   sizes["qld_total"] = qld_total
   sizes["nefm_qH"] = efm_qH_nnz(mjm)
-  sizes["nefm_inverse_data"] = sizes["nefm_qH"] if nworld == 1 and mjm.nv >= 1024 and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON else 0
+  sizes["nefm_inverse_data"] = (
+    sizes["nefm_qH"]
+    if (
+      nworld == 1
+      and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV
+      and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    )
+    else 0
+  )
 
   if njmax_nnz is None:
     if is_sparse(mjm):
