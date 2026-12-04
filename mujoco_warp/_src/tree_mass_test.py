@@ -1,0 +1,267 @@
+# Copyright 2026 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+"""Consumer-visible checks for the graph-captured effective metric solve."""
+
+import dataclasses
+
+import mujoco
+import numpy as np
+import warp as wp
+from absl.testing import absltest
+from scipy import sparse
+from scipy.sparse.linalg import splu
+
+import mujoco_warp as mjw
+from mujoco_warp._src import derivative
+from mujoco_warp._src import mass64
+from mujoco_warp._src import types
+
+
+def _model(tendons=True, actuators=True):
+  bodies = [
+    '<body pos="0 0 0"><freejoint name="first"/><geom/><site name="a" pos=".02 0 0"/></body>',
+    '<body pos=".2 .1 0"><freejoint/><geom/><site name="b" pos="-.02 0 0"/></body>',
+    '''<body pos="1 0 0"><joint name="root"/><geom/>
+         <body pos=".1 0 0"><joint name="left"/><geom/></body>
+         <body pos="-.1 0 0"><joint name="right"/><geom/></body>
+       </body>''',
+  ]
+  bodies.extend(f'<body pos="{2 + i * .2} 0 0"><freejoint/><geom/></body>' for i in range(170))
+  tendon_xml = '''
+    <tendon>
+      <spatial name="stem" stiffness="20" damping=".4" armature=".02"><site site="a"/><site site="b"/></spatial>
+      <fixed name="branch_tendon" damping=".3" armature=".000001"><joint joint="root" coef=".5"/>
+        <joint joint="left" coef="1"/><joint joint="right" coef="-1"/></fixed>
+    </tendon>
+  ''' if tendons else ''
+  actuator_xml = '''
+    <actuator>
+      <general joint="first" gear="1 1 0 0 0 1" gainprm="5" biastype="affine" biasprm="0 -5 -.4" armature=".03"/>
+  ''' + ('<motor tendon="stem" gear="2" armature=".04"/>' if tendons else '') + '''
+      <motor joint="root" gear="-2" armature=".005"/>
+      <pid joint="root" input="pos vel" kp="2" kv=".4" armature=".01"/>
+    </actuator>
+  ''' if actuators else ''
+  xml = f'''
+  <mujoco>
+    <option integrator="discrete" solver="Newton" cone="elliptic" jacobian="sparse" timestep=".002" gravity="0 0 0"/>
+    <default><geom type="sphere" size=".03" mass=".2" contype="0" conaffinity="0"/></default>
+    <worldbody>{''.join(bodies)}</worldbody>
+    {tendon_xml}
+    {actuator_xml}
+  </mujoco>
+  '''
+  return mujoco.MjModel.from_xml_string(xml)
+
+
+def _metric(m, d, world=0):
+  rownnz, col = (x.numpy() for x in (m.efm_qH_rownnz, m.efm_qH_colind))
+  rows = np.repeat(np.arange(m.nv), rownnz)
+  lower = sparse.coo_matrix((d.efm_qH64.numpy()[world], (rows, col)), shape=(m.nv, m.nv)).tocsc()
+  return lower + lower.T - sparse.diags(lower.diagonal())
+
+
+class TreeMassTest(absltest.TestCase):
+  """Checks for the captured articulated factor and structurally ineligible paths."""
+
+  def test_captured_factor_tracks_metric_and_armature_changes(self):
+    """Compare captured updates with the native f64 factor and an independent solve."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA articulated factor")
+    with wp.ScopedDevice("cuda:0"):
+      model = _model()
+      self.assertGreater(model.nu, model.nactuator)
+      cpu = mujoco.MjData(model)
+      mujoco.mj_forward(model, cpu)
+      m = mjw.put_model(model)
+      d = mjw.put_data(model, cpu, njmax=16, nconmax=16)
+      self.assertIsNotNone(d._tree_mass_workspace)
+      self.assertTrue(m.efm_inverse_offsets_host)
+      mjw.forward(m, d)
+      rhs_np = np.random.default_rng(14).standard_normal((1, model.nv)).astype(np.float32)
+      rhs = wp.array(rhs_np, dtype=float)
+      result = wp.empty_like(rhs)
+      done = wp.zeros(1, dtype=bool)
+      active = wp.ones(1, dtype=int)
+      with wp.ScopedCapture() as capture:
+        ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+        mass64.solve_inverse(m, d, result, rhs, done, active)
+      self.assertTrue(ready)
+      reference = wp.empty_like(d.efm_qHLD64)
+      reference_diag = wp.empty_like(d.efm_qHDiagInv64)
+      reference_inverse = wp.empty_like(d.efm_inverse64)
+      baseline = dataclasses.replace(d, efm_qHLD64=reference, efm_qHDiagInv64=reference_diag,
+                                     efm_inverse64=reference_inverse)
+      for armature in (.02, .08):
+        m.tendon_armature.assign(np.array([[armature, 0.00005 * armature]], dtype=np.float32))
+        actuator_armature = m.actuator_armature.numpy()
+        actuator_armature[0] = [.03 + armature, .04 + armature, .005 + armature, .01 + armature]
+        gear = m.actuator_gear.numpy()
+        gear[0, 1, 0] = 1 + 3 * armature
+        gear[0, 2, 0] = -2 + armature
+        m.actuator_gear.assign(gear)
+        m.actuator_armature.assign(actuator_armature)
+        dof_armature = m.dof_armature.numpy()
+        dof_armature[0, model.jnt_dofadr[model.joint("root").id]] = .001 + armature
+        m.dof_armature.assign(dof_armature)
+        body_ipos = m.body_ipos.numpy()
+        body_ipos[0, model.jnt_bodyid[model.joint("first").id]] = [.01 + armature, -.015, .02]
+        m.body_ipos.assign(body_ipos)
+        mjw.forward(m, d)
+        wp.capture_launch(capture.graph)
+        mass64.factor_general(m, d, d.efm_qH64, reference, reference_diag, "efm_qH_")
+        mass64.factor_inverse(m, baseline)
+        wp.synchronize()
+        np.testing.assert_array_equal(d._tree_mass_workspace.bad_body.numpy(), 0)
+        np.testing.assert_array_equal(d._tree_mass_workspace.bad_rank.numpy(), 0)
+        factor, baseline_factor = d.efm_qHLD64.numpy(), reference.numpy()
+        diagonal, baseline_diagonal = d.efm_qHDiagInv64.numpy(), reference_diag.numpy()
+        inverse, baseline_inverse = d.efm_inverse64.numpy(), reference_inverse.numpy()
+        np.testing.assert_allclose(factor, baseline_factor, rtol=2e-9, atol=2e-10)
+        np.testing.assert_allclose(diagonal, baseline_diagonal, rtol=2e-9, atol=2e-10)
+        np.testing.assert_allclose(inverse, baseline_inverse, rtol=2e-9, atol=2e-10)
+        expected = splu(_metric(m, d).tocsc()).solve(rhs_np[0].astype(np.float64))
+        error = np.max(np.abs(result.numpy()[0] - expected)) / np.max(np.abs(expected))
+        self.assertLess(error, 1e-6)
+        print(f"armature={armature:g} factor_max_abs={np.max(np.abs(factor - baseline_factor)):.3e} "
+              f"diag_max_abs={np.max(np.abs(diagonal - baseline_diagonal)):.3e} "
+              f"inverse_max_abs={np.max(np.abs(inverse - baseline_inverse)):.3e} solve_max_relative_error={error:.3e}")
+
+      active.assign(np.array([0], dtype=np.int32))
+      wp.capture_launch(capture.graph)
+      np.testing.assert_array_equal(result.numpy(), np.zeros_like(rhs_np))
+      result.fill_(7.0)
+      done.assign(np.array([True]))
+      wp.capture_launch(capture.graph)
+      np.testing.assert_array_equal(result.numpy(), np.full_like(rhs_np, 7.0))
+
+  def test_captured_factor_with_optional_sources(self):
+    """Absent tendon or actuator arrays do not affect a valid captured factor."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA articulated factor")
+    with wp.ScopedDevice("cuda:0"):
+      for tendons, actuators in ((True, False), (False, True)):
+        with self.subTest(tendons=tendons, actuators=actuators):
+          model = _model(tendons=tendons, actuators=actuators)
+          cpu = mujoco.MjData(model)
+          mujoco.mj_forward(model, cpu)
+          m = mjw.put_model(model)
+          d = mjw.put_data(model, cpu, njmax=16, nconmax=16)
+          self.assertIsNotNone(d._tree_mass_workspace)
+          if not actuators:
+            for array in (d.efm_as, d.actuator_moment, d.moment_rownnz, d.moment_rowadr, d.moment_colind):
+              self.assertEqual(array.size, 0)
+          else:
+            for array in (d.ten_J, d.efm_ts, m.tendon_armature, d._tree_mass_workspace.tendon_armature):
+              self.assertEqual(array.size, 0)
+          mjw.forward(m, d)
+          rhs_np = np.random.default_rng(31).standard_normal((1, model.nv)).astype(np.float32)
+          rhs = wp.array(rhs_np, dtype=float)
+          result = wp.empty_like(rhs)
+          with wp.ScopedCapture() as capture:
+            ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+            mass64.solve_inverse(m, d, result, rhs)
+          self.assertTrue(ready)
+          reference = wp.empty_like(d.efm_qHLD64)
+          reference_diag = wp.empty_like(d.efm_qHDiagInv64)
+          reference_inverse = wp.empty_like(d.efm_inverse64)
+          baseline = dataclasses.replace(
+            d, efm_qHLD64=reference, efm_qHDiagInv64=reference_diag, efm_inverse64=reference_inverse,
+          )
+          for armature in (.02, .08):
+            array = m.tendon_armature if tendons else m.actuator_armature
+            values = array.numpy()
+            values[0, 0] = armature
+            array.assign(values)
+            mjw.forward(m, d)
+            wp.capture_launch(capture.graph)
+            mass64.factor_general(m, d, d.efm_qH64, reference, reference_diag, "efm_qH_")
+            mass64.factor_inverse(m, baseline)
+            np.testing.assert_array_equal(d._tree_mass_workspace.bad_body.numpy(), 0)
+            np.testing.assert_array_equal(d._tree_mass_workspace.bad_rank.numpy(), 0)
+            np.testing.assert_allclose(d.efm_qHLD64.numpy(), reference.numpy(), rtol=2e-9, atol=2e-10)
+            np.testing.assert_allclose(d.efm_qHDiagInv64.numpy(), reference_diag.numpy(), rtol=2e-9, atol=2e-10)
+            np.testing.assert_allclose(d.efm_inverse64.numpy(), reference_inverse.numpy(), rtol=2e-9, atol=2e-10)
+            expected = splu(_metric(m, d).tocsc()).solve(rhs_np[0].astype(np.float64))
+            np.testing.assert_allclose(result.numpy()[0], expected, rtol=2e-6, atol=2e-6)
+
+  def test_runtime_sleep_wake_and_non_newton_fallback(self):
+    """Runtime mode changes use the native exact factor for the current awake rows."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA articulated factor")
+    with wp.ScopedDevice("cuda:0"):
+      model = _model()
+      cpu = mujoco.MjData(model)
+      mujoco.mj_forward(model, cpu)
+      m = mjw.put_model(model)
+      d = mjw.put_data(model, cpu, njmax=16, nconmax=16)
+      self.assertIsNotNone(d._tree_mass_workspace)
+      mjw.forward(m, d)
+      rhs_np = np.random.default_rng(17).standard_normal((1, model.nv)).astype(np.float32)
+      rhs = wp.array(rhs_np, dtype=float)
+      out = wp.empty_like(rhs)
+      awake = np.ones((1, model.ntree), dtype=np.int32)
+      sleeping = model.body_treeid[model.site_bodyid[model.site("b").id]]
+      m.opt.enableflags |= types.EnableBit.SLEEP
+      for asleep in (True, False):
+        awake[0, sleeping] = not asleep
+        d.tree_awake.assign(awake)
+        derivative.eff_actuation(m, d)
+        ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+        self.assertFalse(ready)
+        mass64.factor_inverse(m, d)
+        mass64.solve_inverse(m, d, out, rhs)
+        active = awake[0, model.dof_treeid] != 0
+        expected_rhs = rhs_np[0].astype(np.float64).copy()
+        expected_rhs[~active] = 0
+        expected = splu(_metric(m, d).tocsc()).solve(expected_rhs)
+        np.testing.assert_allclose(out.numpy()[0], expected, rtol=2e-6, atol=2e-6)
+        np.testing.assert_array_equal(out.numpy()[0, ~active], 0)
+
+      m.opt.enableflags &= ~types.EnableBit.SLEEP
+      m.opt.solver = types.SolverType.CG
+      derivative.eff_actuation(m, d)
+      self.assertFalse(mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64))
+      mass64.factor_inverse(m, d)
+      mass64.solve_inverse(m, d, out, rhs)
+      expected = splu(_metric(m, d).tocsc()).solve(rhs_np[0].astype(np.float64))
+      np.testing.assert_allclose(out.numpy()[0], expected, rtol=2e-6, atol=2e-6)
+
+      model.opt.solver = mujoco.mjtSolver.mjSOL_CG
+      non_newton = mjw.make_data(model, njmax=16, nconmax=16)
+      self.assertIsNone(non_newton._tree_mass_workspace)
+
+      model.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
+      m.opt.solver = types.SolverType.NEWTON
+      multiple = mjw.make_data(model, nworld=2, njmax=16, nconmax=16)
+      self.assertIsNone(multiple._tree_mass_workspace)
+      qpos = multiple.qpos.numpy()
+      qpos[1, 0] += .01
+      multiple.qpos.assign(qpos)
+      mjw.fwd_position(m, multiple)
+      mjw.fwd_velocity(m, multiple)
+      mjw.fwd_actuation(m, multiple)
+      self.assertFalse(mass64.factor_effective(
+        m, multiple, multiple.efm_qH64, multiple.efm_qHLD64, multiple.efm_qHDiagInv64,
+      ))
+      rhs2_np = np.repeat(rhs_np, 2, axis=0)
+      rhs2 = wp.array(rhs2_np, dtype=float)
+      out2 = wp.empty_like(rhs2)
+      mass64.solve_general(m, multiple, multiple.efm_qHLD64, multiple.efm_qHDiagInv64, out2, rhs2, "efm_qH_")
+      actual = out2.numpy()
+      for world in range(2):
+        expected = splu(_metric(m, multiple, world).tocsc()).solve(rhs2_np[world].astype(np.float64))
+        np.testing.assert_allclose(actual[world], expected, rtol=2e-6, atol=2e-6)
+
+
+if __name__ == "__main__":
+  absltest.main()

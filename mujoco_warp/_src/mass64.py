@@ -262,6 +262,26 @@ def factor_general(m, d, matrix, factor, diag, prefix):
   )
 
 
+def factor_effective(m, d, matrix, factor, diag):
+  """Factor the coupled metric and report whether its inverse was also built."""
+  from mujoco_warp._src import sparse_newton_cusolver
+
+  if (
+    getattr(d, "_tree_mass_workspace", None) is not None
+    and sparse_newton_cusolver.use_row_newton(m, d)
+    and not m.has_fluid
+    and d.nvmax >= m.nv
+    and m.efm_inverse_offsets_host
+    and d.efm_inverse64.shape[1]
+  ):
+    from mujoco_warp._src import tree_mass
+
+    tree_mass.factor(m, d, factor, diag)
+    return True
+  factor_general(m, d, matrix, factor, diag, "efm_qH_")
+  return False
+
+
 @cache_kernel
 def _solve_small(size: int, masked: bool, tree_masked: bool):
   @wp.kernel(module="unique", enable_backward=False)

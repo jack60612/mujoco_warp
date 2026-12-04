@@ -5287,8 +5287,8 @@ def eff_actuation(m: Model, d: Data):
       ],
       outputs=[d.efm_qH64],
     )
-    mass64.factor_general(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64, "efm_qH_")
-    if d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1]:
+    inverse_ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+    if not inverse_ready and d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1]:
       mass64.factor_inverse(m, d)
 
 

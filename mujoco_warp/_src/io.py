@@ -599,13 +599,18 @@ def _efq_layout(mjm: mujoco.MjModel, coupled: bool = False, size_only: bool = Fa
         groups.append((mjm.neq + t, 1, np.unique(dofs)))
       metric = mjm.tendon_stiffness[t] != 0 or np.any(mjm.tendon_stiffnesspoly[t] != 0)
       metric |= mjm.tendon_damping[t] != 0 or np.any(mjm.tendon_dampingpoly[t] != 0)
-      metric |= any(mjm.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_TENDON and mjm.actuator_trnid[a, 0] == t and (mjm.actuator_damping[a] != 0 or np.any(mjm.actuator_dampingpoly[a] != 0)) for a in range(mjm.nu))
+      metric |= any(
+        mjm.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_TENDON
+        and mjm.actuator_trnid[a, 0] == t
+        and (mjm.actuator_damping[a] != 0 or np.any(mjm.actuator_dampingpoly[a] != 0))
+        for a in range(mjm.nactuator)
+      )
       if metric or coupled:
         tendon_sources.append((t, dofs, adr + np.arange(nnz)))
     if not coupled:
       for dof in np.flatnonzero(mjm.dof_frictionloss > 0):
         groups.append((mjm.neq + mjm.ntendon + int(dof), 1, np.array([dof], dtype=int)))
-    for a in range(mjm.nu):
+    for a in range(mjm.nactuator):
       if int(mjm.actuator_biastype[a]) not in _EFQ_BIAS and int(mjm.actuator_gaintype[a]) not in _EFQ_GAIN:
         continue
       trn = int(mjm.actuator_trntype[a])
@@ -2749,6 +2754,7 @@ def _resolve_batch_size(na: int | None, n: int | None, nworld: int, default: int
 
 def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
   # A cuSOLVER handle and its private stream must be created before graph capture.
+  d._tree_mass_workspace = None
   if (
     d.qacc.device.is_cuda
     and d.nworld == 1
@@ -2760,6 +2766,10 @@ def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
     and is_sparse(mjm)
   ):
     d._sparse_newton_backend = sparse_newton_cusolver.Backend()
+    if d.efm_inverse64.shape[1]:
+      from mujoco_warp._src import tree_mass
+
+      d._tree_mass_workspace = tree_mass.create(mjm, d)
 
 
 def _allocate_island_arrays(
