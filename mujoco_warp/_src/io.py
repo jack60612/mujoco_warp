@@ -25,6 +25,7 @@ import warp as wp
 from mujoco_warp._src import history
 from mujoco_warp._src import math
 from mujoco_warp._src import sleep
+from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src import warp_util
@@ -563,10 +564,10 @@ def _efq_chain(mjm: mujoco.MjModel, body: int) -> list[int]:
   return result
 
 
-def _efq_layout(mjm: mujoco.MjModel) -> dict:
-  """Symbolic reverse-LDL layout for the metric and covered constraint rows."""
+def _efq_layout(mjm: mujoco.MjModel, coupled: bool = False, size_only: bool = False) -> dict:
+  """Symbolic reverse-LDL layout for the metric and, optionally, covered constraint rows."""
   groups = []
-  for eq in range(mjm.neq):
+  for eq in range(0 if coupled else mjm.neq):
     rows = _EFQ_EQUALITY_ROWS.get(int(mjm.eq_type[eq]), 0)
     if not rows:
       continue
@@ -582,22 +583,28 @@ def _efq_layout(mjm: mujoco.MjModel) -> dict:
     if dofs:
       groups.append((eq, rows, np.unique(dofs)))
 
-  active = bool(groups) and is_sparse(mjm) and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and mjm.opt.solver == mujoco.mjtSolver.mjSOL_CG and not mjm.nflex
+  active = (
+    (coupled or is_sparse(mjm))
+    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+    and not mjm.nflex
+    and (coupled or (bool(groups) and mjm.opt.solver == mujoco.mjtSolver.mjSOL_CG))
+  )
   tendon_sources = []
   actuator_sources = []
   if active:
     for t in range(mjm.ntendon):
       adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
       dofs = np.asarray(mjm.ten_J_colind[adr : adr + nnz], dtype=int)
-      if mjm.tendon_frictionloss[t] > 0 and len(dofs):
+      if not coupled and mjm.tendon_frictionloss[t] > 0 and len(dofs):
         groups.append((mjm.neq + t, 1, np.unique(dofs)))
       metric = mjm.tendon_stiffness[t] != 0 or np.any(mjm.tendon_stiffnesspoly[t] != 0)
       metric |= mjm.tendon_damping[t] != 0 or np.any(mjm.tendon_dampingpoly[t] != 0)
       metric |= any(mjm.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_TENDON and mjm.actuator_trnid[a, 0] == t and (mjm.actuator_damping[a] != 0 or np.any(mjm.actuator_dampingpoly[a] != 0)) for a in range(mjm.nu))
-      if metric:
+      if metric or coupled:
         tendon_sources.append((t, dofs, adr + np.arange(nnz)))
-    for dof in np.flatnonzero(mjm.dof_frictionloss > 0):
-      groups.append((mjm.neq + mjm.ntendon + int(dof), 1, np.array([dof], dtype=int)))
+    if not coupled:
+      for dof in np.flatnonzero(mjm.dof_frictionloss > 0):
+        groups.append((mjm.neq + mjm.ntendon + int(dof), 1, np.array([dof], dtype=int)))
     for a in range(mjm.nu):
       if int(mjm.actuator_biastype[a]) not in _EFQ_BIAS and int(mjm.actuator_gaintype[a]) not in _EFQ_GAIN:
         continue
@@ -615,6 +622,12 @@ def _efq_layout(mjm: mujoco.MjModel) -> dict:
         active = False
         break
       actuator_sources.append((a, dofs, dofs))
+    if (
+      coupled
+      and not any(len(np.unique(s[1])) > 1 for s in tendon_sources + actuator_sources)
+      and not (mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV)
+    ):
+      active = False
 
   nv = mjm.nv
   rownnz = np.zeros(nv, dtype=int)
@@ -642,6 +655,8 @@ def _efq_layout(mjm: mujoco.MjModel) -> dict:
     rownnz = np.array([len(row) + 1 for row in lower], dtype=int)
     rowadr = np.cumsum(rownnz) - rownnz
     colind = np.concatenate([np.array(sorted(row) + [i], dtype=int) for i, row in enumerate(lower)])
+    if size_only:
+      return {"size": len(colind), "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
     rowid = np.repeat(np.arange(nv, dtype=np.int64), rownnz)
     keys = rowid * nv + colind
     mrow = np.repeat(np.arange(nv, dtype=np.int64), mjm.M_rownnz)
@@ -665,6 +680,9 @@ def _efq_layout(mjm: mujoco.MjModel) -> dict:
       counts = np.bincount(udepth, weights=n).astype(int)
       factor_offsets = [0, *np.cumsum(counts[levels > 0])]
     level_offsets = [0, *np.cumsum(levels[levels > 0])]
+  if size_only:
+    return {"size": 0, "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
+
 
   def pairs(sources, diagonal):
     elems, triples = [], []
@@ -688,6 +706,37 @@ def _efq_layout(mjm: mujoco.MjModel) -> dict:
               eq_adr=eq_adr, eq_pair=eq_pair, eq_nrow=nrow, ten_adr=ten_adr, ten_pair=ten_pair,
               act_adr=act_adr, act_pair=act_pair, all_updates=updates, level_offsets=level_offsets,
               factor_elem=elements, factor_elem_offsets=factor_offsets)
+
+
+def _efm_inverse_parents(efm: dict) -> Optional[np.ndarray]:
+  """Return the elimination parents only when every factor row is a complete chain."""
+  rownnz, rowadr, colind = efm["rownnz"], efm["rowadr"], efm["colind"]
+  if not len(colind):
+    return None
+  parents = np.full(len(rownnz), -1, dtype=np.int32)
+  for i in range(len(rownnz)):
+    row = colind[rowadr[i] : rowadr[i] + rownnz[i]]
+    if not len(row) or row[-1] != i:
+      return None
+    if len(row) > 1:
+      parent = row[-2]
+      if parent >= i or rownnz[parent] != len(row) - 1 or not np.array_equal(
+        colind[rowadr[parent] : rowadr[parent] + rownnz[parent]], row[:-1]
+      ):
+        return None
+      parents[i] = parent
+  return parents
+
+
+def _efm_inverse_eligible(mjm: mujoco.MjModel, nworld: int) -> bool:
+  return (
+    nworld == 1
+    and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV
+    and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+    and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+    and not (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+  )
 
 
 def is_sparse(mjm: mujoco.MjModel) -> bool:
@@ -1285,30 +1334,25 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   else:
     opt.broadphase = types.BroadphaseType.SAP_SEGMENTED
 
-  m.nxn_geom_pair_filtered = m.nxn_geom_pair[nxn_include]
+  m.nxn_filtered_index = np.flatnonzero(nxn_include).astype(np.int32)
   m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
-  m.nxn_pairid_filtered = m.nxn_pairid[nxn_include]
 
-  if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_geom_pair_filtered.shape[0] > 0:
-    b1 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 0]]
-    b2 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 1]]
+  if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_filtered_index.size:
+    b1 = mjm.geom_bodyid[geom1[m.nxn_filtered_index]]
+    b2 = mjm.geom_bodyid[geom2[m.nxn_filtered_index]]
     t1 = mjm.body_treeid[b1]
     t2 = mjm.body_treeid[b2]
     order = np.lexsort((np.maximum(t1, t2), np.minimum(t1, t2)))
-    m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
-    m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+    m.nxn_filtered_index = m.nxn_filtered_index[order]
 
-  # count contact pair types
-  def geom_trid_index(i, j):
-    i, j = (j, i) if j < i else (i, j)
-    return (i * (2 * len(types.GeomType) - i - 1)) // 2 + j
-
-  m.geom_pair_type_count = tuple(
-    np.bincount(
-      [geom_trid_index(mjm.geom_type[geom1[i]], mjm.geom_type[geom2[i]]) for i in np.arange(len(geom1)) if nxn_include[i]],
-      minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
-    )
-  )
+  # Count precisely the included unordered contact and sensor pairs by geom type.
+  pair_type1 = mjm.geom_type[geom1[m.nxn_filtered_index]]
+  pair_type2 = mjm.geom_type[geom2[m.nxn_filtered_index]]
+  lo = np.minimum(pair_type1, pair_type2)
+  hi = np.maximum(pair_type1, pair_type2)
+  ntypes = len(types.GeomType)
+  pair_type_index = (lo * (2 * ntypes - lo - 1)) // 2 + hi
+  m.geom_pair_type_count = tuple(np.bincount(pair_type_index, minlength=ntypes * (ntypes + 1) // 2))
 
   # filter plugins for only geom plugins, drop the rest
   m.plugin, m.plugin_attr = [], []
@@ -1562,6 +1606,64 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     setattr(m, "efq_qH_" + name, value)
   m.efq_qH_level_offsets_host = tuple(int(x) for x in efq["level_offsets"])
   m.efq_qH_factor_elem_offsets_host = tuple(int(x) for x in efq["factor_elem_offsets"])
+  efm = _efq_layout(mjm, coupled=True)
+  m.efm_qH_coupled = efm["active"]
+  for name in (
+    "rownnz", "rowadr", "colind", "madr", "ten_adr", "ten_pair", "act_adr", "act_pair",
+    "all_updates", "level_offsets", "factor_elem", "factor_elem_offsets",
+  ):
+    setattr(m, "efm_qH_" + name, efm[name])
+  m.efm_qH_level_offsets_host = tuple(int(x) for x in efm["level_offsets"])
+  m.efm_qH_factor_elem_offsets_host = tuple(int(x) for x in efm["factor_elem_offsets"])
+  m.efm_qH_maxrow = 0
+  if m.efm_qH_coupled:
+    parent = np.full(mjm.nv, -1, dtype=int)
+    depth = np.ones(mjm.nv, dtype=int)
+    for i in range(mjm.nv):
+      adr, nnz = efm["rowadr"][i], efm["rownnz"][i]
+      if nnz > 1:
+        parent[i] = efm["colind"][adr + nnz - 2]
+        depth[i] += depth[parent[i]]
+    max_support = 2 * int(depth.max(initial=0))
+    for t in range(mjm.ntendon):
+      adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
+      closure = set()
+      for dof in mjm.ten_J_colind[adr : adr + nnz]:
+        dof = int(dof)
+        while dof >= 0 and dof not in closure:
+          closure.add(dof)
+          dof = parent[dof]
+      max_support = max(max_support, 2 * len(closure))
+    m.efm_qH_maxrow = min(mjm.nv, max_support)
+  m.efm_inverse_groups = np.zeros((0, 3), dtype=np.int32)
+  m.efm_inverse_colptr = np.zeros(0, dtype=np.int32)
+  m.efm_inverse_colrow = np.zeros(0, dtype=np.int32)
+  m.efm_inverse_perm = np.zeros(0, dtype=np.int32)
+  m.efm_inverse_offsets_host = ()
+  parents = _efm_inverse_parents(efm) if _efm_inverse_eligible(mjm, 1) else None
+  if parents is not None:
+    rownnz = np.asarray(efm["rownnz"], dtype=np.int32)
+    colind = np.asarray(efm["colind"], dtype=np.int32)
+    children = np.bincount(parents[parents >= 0], minlength=mjm.nv)
+    group_for = np.empty(mjm.nv, dtype=np.int32)
+    groups, group_depth = [], []
+    for i, parent in enumerate(parents):
+      if parent >= 0 and children[parent] == 1 and len(groups[group_for[parent]]) < 3:
+        group_for[i] = group_for[parent]
+        groups[group_for[i]].append(i)
+      else:
+        group_for[i] = len(groups)
+        groups.append([i])
+        group_depth.append(0 if parent < 0 else group_depth[group_for[parent]] + 1)
+    order = np.argsort(group_depth, kind="stable")
+    m.efm_inverse_groups = np.full((len(groups), 3), -1, dtype=np.int32)
+    for j, group in enumerate(order):
+      m.efm_inverse_groups[j, :len(groups[group])] = groups[group]
+    m.efm_inverse_offsets_host = tuple(int(x) for x in np.r_[0, np.cumsum(np.bincount(group_depth))])
+    m.efm_inverse_perm = np.argsort(colind, kind="stable").astype(np.int32)
+    rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), rownnz)
+    m.efm_inverse_colrow = rows[m.efm_inverse_perm]
+    m.efm_inverse_colptr = np.r_[0, np.cumsum(np.bincount(colind, minlength=mjm.nv))].astype(np.int32)
 
   # inv(M) is block diagonal per tree: one dense block per tree
   tree_area = mjm.tree_dofnum * mjm.tree_dofnum
@@ -1656,6 +1758,26 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         M_tile_offdiag[i // tile] = 1
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
+  # Include every tendon irrespective of its current or per-world armature value.
+  ten_pairs = {}
+  for t in range(mjm.ntendon):
+    adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
+    for i in range(nnz):
+      for j in range(i + 1):
+        ai, aj = adr + i, adr + j
+        di, dj = int(mjm.ten_J_colind[ai]), int(mjm.ten_J_colind[aj])
+        if di < dj:
+          di, dj, ai, aj = dj, di, aj, ai
+        madr = int(M_elemid[di, dj])
+        if madr >= 0:
+          ten_pairs.setdefault(madr, []).append((t, ai, aj))
+  m.ten_J_pair_madr = sorted(ten_pairs)
+  m.ten_J_pair, m.ten_J_pair_adr = [], [0]
+  for madr in m.ten_J_pair_madr:
+    m.ten_J_pair.extend(ten_pairs[madr])
+    m.ten_J_pair_adr.append(len(m.ten_J_pair))
+  if not m.ten_J_pair:
+    m.ten_J_pair = [(0, 0, 0)]
   m.M_tile_colmask = M_tile_colmask
   m.M_tile_offdiag = M_tile_offdiag
   # whether M and its reverse-elimination fill-in cover every tile holding real DOFs
@@ -2038,7 +2160,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_slide_hinge": len(m.jnt_limited_slide_hinge_adr),
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
-      "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
+      "nnxn_geom_pair_filtered": len(m.nxn_filtered_index),
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),
       "neq_jnt": len(m.eq_jnt_adr),
@@ -2072,6 +2194,19 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nqLD_fused_pairs": len(m.qLD_fused_pairs),
       "nqLD_all_updates": len(m.qLD_all_updates),
       "nqLD_level_offsets": len(m.qLD_level_offsets),
+      "nten_J_pair": len(m.ten_J_pair),
+      "nten_J_pair_adr": len(m.ten_J_pair_adr),
+      "nten_J_pair_madr": len(m.ten_J_pair_madr),
+      "nefm_qH": len(m.efm_qH_colind),
+      "nefm_qH_plus_1": len(m.efm_qH_ten_adr),
+      "nefm_qH_ten_pair": len(m.efm_qH_ten_pair),
+      "nefm_qH_act_pair": len(m.efm_qH_act_pair),
+      "nefm_qH_all_updates": len(m.efm_qH_all_updates),
+      "nefm_qH_level_offsets": len(m.efm_qH_level_offsets),
+      "nefm_qH_factor_elem": len(m.efm_qH_factor_elem),
+      "nefm_inverse_groups": len(m.efm_inverse_groups),
+      "nefm_inverse_colptr": len(m.efm_inverse_colptr),
+      "nefm_inverse": len(m.efm_inverse_perm),
       "nefq_qH": len(m.efq_qH_madr),
       "nefq_qH_plus_1": len(m.efq_qH_eq_adr),
       "nefq_group": len(m.efq_qH_eq_nrow),
@@ -2612,6 +2747,21 @@ def _resolve_batch_size(na: int | None, n: int | None, nworld: int, default: int
   return default
 
 
+def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
+  # A cuSOLVER handle and its private stream must be created before graph capture.
+  if (
+    d.qacc.device.is_cuda
+    and d.nworld == 1
+    and d.newton_row_capacity > 0
+    and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV
+    and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+    and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
+    and is_sparse(mjm)
+  ):
+    d._sparse_newton_backend = sparse_newton_cusolver.Backend()
+
+
 def _allocate_island_arrays(
   mjm: mujoco.MjModel,
   d: types.Data,
@@ -2802,6 +2952,7 @@ def make_data(
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
   nvmax: Optional[int] = None,
+  newton_row_capacity: Optional[int] = None,
 ) -> types.Data:
   """Creates a data object on device.
 
@@ -2817,6 +2968,8 @@ def make_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
+    newton_row_capacity: Sparse Newton workspace rows per world; defaults to
+                         min(njmax, nv, 2048). Exceeding it sets NEWTON_ROWS.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -2839,6 +2992,11 @@ def make_data(
 
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
+  if newton_row_capacity is None:
+    newton_row_capacity = min(njmax, mjm.nv, 2048)
+  if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
+    raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
+
 
   if nvmax < 0 or nvmax > mjm.nv:
     raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
@@ -2895,6 +3053,12 @@ def make_data(
   _lay = m_block_layout(mjm)
   qld_total = _lay["total"] + (mjm.nC if _lay["has_sparse"] else 0)
   sizes["qld_total"] = qld_total
+  efm = _efq_layout(mjm, coupled=True, size_only=True)
+  sizes["nefm_qH"] = efm["size"]
+  sizes["nefm_qH_nv"] = mjm.nv if sizes["nefm_qH"] else 0
+  sizes["nefm_inverse_data"] = (
+    sizes["nefm_qH"] if _efm_inverse_eligible(mjm, nworld) and _efm_inverse_parents(efm) is not None else 0
+  )
 
   if njmax_nnz is None:
     if is_sparse(mjm):
@@ -2942,6 +3106,7 @@ def make_data(
     "naconmax": naconmax,
     "naccdmax": naccdmax,
     "njmax": njmax,
+    "newton_row_capacity": newton_row_capacity,
     "nvmax": nvmax,
     "nvmax_pad": sizes["nvmax_pad"],
     "njmax_pad": sizes["njmax_pad"],
@@ -3007,6 +3172,7 @@ def make_data(
   d.dof_cdof.fill_(-1)
   d.cdof_dof.fill_(-1)
 
+  _init_sparse_newton_backend(mjm, d)
   warp_util.mark_batched(d)
   return d
 
@@ -3022,6 +3188,7 @@ def put_data(
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
   nvmax: Optional[int] = None,
+  newton_row_capacity: Optional[int] = None,
 ) -> types.Data:
   """Moves data from host to a device.
 
@@ -3038,6 +3205,8 @@ def put_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
+    newton_row_capacity: Sparse Newton workspace rows per world; defaults to
+                         min(njmax, nv, 2048). Exceeding it sets NEWTON_ROWS.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -3063,6 +3232,11 @@ def put_data(
 
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
+  if newton_row_capacity is None:
+    newton_row_capacity = min(njmax, mjm.nv, 2048)
+  if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
+    raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
+
 
   if nvmax < 0 or nvmax > mjm.nv:
     raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
@@ -3124,6 +3298,12 @@ def put_data(
   lay = m_block_layout(mjm)
   qld_total = lay["total"] + (mjm.nC if lay["has_sparse"] else 0)
   sizes["qld_total"] = qld_total
+  efm = _efq_layout(mjm, coupled=True, size_only=True)
+  sizes["nefm_qH"] = efm["size"]
+  sizes["nefm_qH_nv"] = mjm.nv if sizes["nefm_qH"] else 0
+  sizes["nefm_inverse_data"] = (
+    sizes["nefm_qH"] if _efm_inverse_eligible(mjm, nworld) and _efm_inverse_parents(efm) is not None else 0
+  )
 
   # MuJoCo's dense efc_J loads as sparse rows that keep their block's union support
   supports = list(_dense_J_supports(mjm, mjd)) if is_sparse(mjm) and not mujoco.mj_isSparse(mjm) and mjd.nefc else []
@@ -3249,6 +3429,7 @@ def put_data(
     "naconmax": naconmax,
     "naccdmax": naccdmax,
     "njmax": njmax,
+    "newton_row_capacity": newton_row_capacity,
     "nvmax": nvmax,
     "nvmax_pad": sizes["nvmax_pad"],
     "njmax_pad": sizes["njmax_pad"],
@@ -3256,6 +3437,7 @@ def put_data(
     # fields set after initialization:
     "solver_niter": None,
     "qLD": None,
+    "qLD64": None,
     "nacon": None,
     # island arrays
     "nisland": None,
@@ -3290,6 +3472,8 @@ def put_data(
     if f.name in d_kwargs:
       continue
     val = getattr(mjd, f.name, None)
+    if f.name in ("crb64", "M64", "qLDiagInv64", "qH64", "qHDiagInv64"):
+      val = getattr(mjd, f.name[:-2], None)
     if f.name == "efm_K_val" and val is not None and val.size != sizes["nefmK"]:
       val = efm_d.efm_K_val if efm_d else None
     elif f.name == "efm_L_val":
@@ -3319,7 +3503,7 @@ def put_data(
   # qLD = [packed block Cholesky | nC LDL region]. Block factors store their upper Cholesky
   # packed; the LDL region (present iff some block is sparse) holds MuJoCo's full L'DL factor (only
   # its sparse-block entries are read by the solve).
-  qLD = np.zeros(qld_total, dtype=np.float32)
+  qLD = np.zeros(qld_total, dtype=np.float64)
   if lay["total"]:
     Mfull = np.zeros((mjm.nv, mjm.nv))
     mujoco.mju_sym2dense(Mfull, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
@@ -3334,6 +3518,7 @@ def put_data(
   if lay["has_sparse"]:
     qLD[lay["total"] :] = mjd.qLD
   d.qLD = wp.array(np.full((nworld, qld_total), qLD), dtype=float)
+  d.qLD64 = wp.array(np.full((nworld, qld_total), qLD), dtype=wp.float64)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
   _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc)
@@ -3342,6 +3527,7 @@ def put_data(
   d.cdof_dof.fill_(-1)
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
+  _init_sparse_newton_backend(mjm, d)
   warp_util.mark_batched(d)
   return d
 

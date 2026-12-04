@@ -525,6 +525,77 @@ class SmoothTest(parameterized.TestCase):
 
     _assert_eq(d.M.numpy()[0], mjd.M, "M")
 
+  def test_mass_solve_preserves_small_parent_inertia(self):
+    """A small parent inertia must not disappear into a heavy child during assembly."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body>
+          <inertial pos="0 0 0" mass="1" diaginertia="1e-9 1e-9 1e-9"/>
+          <joint type="hinge" axis="0 0 1"/>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint type="hinge" axis="0 0 1"/>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mjw.crb(m, d)
+    mjw.factor_m(m, d)
+    rhs = wp.array([[1.0, 0.0]], dtype=float)
+    result = wp.zeros_like(rhs)
+    mjw.solve_m(m, d, result, rhs)
+    expected = np.zeros((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, np.array([[1.0, 0.0]]))
+    np.testing.assert_allclose(result.numpy(), expected, rtol=1e-5)
+
+  def test_joint_and_tendon_actuator_armature_retain_small_terms(self):
+    """Accumulate batched actuator and tendon armature before rounding the public mass."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body>
+          <inertial pos="0 0 0" mass="1" diaginertia="1e-9 1e-9 1e-9"/>
+          <joint name="j" armature="1e-9"/>
+        </body>
+      </worldbody>
+      <tendon><fixed name="t" armature="1e-9"><joint joint="j" coef="1"/></fixed></tendon>
+      <actuator>
+        <motor joint="j" armature="1"/>
+        <motor joint="j" armature="1e-9"/>
+        <motor tendon="t" armature="2"/>
+        <motor tendon="t" armature="1e-9"/>
+      </actuator>
+    </mujoco>
+    """
+    _, mjd, m, d = test_data.fixture(xml=xml, nworld=2)
+    mjw.crb(m, d)
+    mjw._src.smooth.tendon_armature(m, d)
+    actual = d.M64.numpy()
+    for w in range(d.nworld):
+      np.testing.assert_allclose(actual[w], mjd.M, rtol=0, atol=1e-14)
+    self.assertGreater(actual[0, 0] - float(d.M.numpy()[0, 0]), 4e-9)
+
+  def test_mass_solve_compact_free_body(self):
+    """The compact free-joint rows must each retain their own diagonal."""
+    xml = """
+    <mujoco><worldbody><body>
+      <freejoint/><geom type="sphere" size=".1" mass=".15"/>
+    </body></worldbody></mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mjw.crb(m, d)
+    mjw.factor_m(m, d)
+    values = np.array([[1., 2., 3., 4., 5., 6.]])
+    rhs = wp.array(values.astype(np.float32), dtype=float)
+    result = wp.zeros_like(rhs)
+    mjw.solve_m(m, d, result, rhs)
+    expected = np.zeros((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, values)
+    np.testing.assert_allclose(result.numpy(), expected, rtol=1e-5)
+
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_factor_m(self, jacobian):
     """Tests factor_m."""
@@ -1990,6 +2061,7 @@ class SmoothTest(parameterized.TestCase):
     matrices = np.asarray(matrices, dtype=np.float32)
     expected = np.asarray(expected)
     d.M.assign(matrices)
+    d.M64.assign(matrices.astype(np.float64))
     d.qLD.fill_(wp.inf)
     d.qLDiagInv.fill_(wp.inf)
     mjw.factor_m(m, d)
@@ -2025,6 +2097,7 @@ class SmoothTest(parameterized.TestCase):
           if block_adr[start] >= 0 and not awake[world, mjm.dof_treeid[start]]:
             asleep_factor[world, block_adr[start] : block_adr[start] + size * size] = True
       d.M.assign(values)
+      d.M64.assign(values.astype(np.float64))
       x.fill_(wp.inf)
       wp.capture_launch(capture.graph)
       np.testing.assert_allclose(x.numpy(), reference, atol=1e-5, rtol=1e-5)

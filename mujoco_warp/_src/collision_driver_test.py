@@ -1195,7 +1195,7 @@ class CollisionTest(parameterized.TestCase):
 
   def test_contact_exclude(self):
     """Tests contact exclude."""
-    _, _, m, _ = test_data.fixture(
+    mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
@@ -1220,6 +1220,15 @@ class CollisionTest(parameterized.TestCase):
     )
     self.assertEqual(m.nxn_geom_pair.numpy().shape[0], 3)
     np.testing.assert_equal(m.nxn_pairid.numpy()[:][:, 0], np.array([-2, -1, -1]))
+    mujoco.mj_collision(mjm, mjd)
+    mjw.kinematics(m, d)
+    mjw.collision(m, d)
+    self.assertEqual(mjd.ncon, 2)
+    self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
+    actual = {tuple(sorted(pair)) for pair in d.contact.geom.numpy()[:mjd.ncon]}
+    expected = {tuple(sorted(pair)) for pair in mjd.contact.geom[:mjd.ncon]}
+    self.assertEqual(actual, expected)
+    self.assertEqual(sum(m.geom_pair_type_count), 2)
 
   @parameterized.product(scale=[1.0, 0.001], sphere_pos=[(0, 0.15, 0), (1, 0.15, 0), (1.1, 0.1, 0), (0, 0.3, 0)])
   def test_sphere_capsule_scale(self, scale, sphere_pos):

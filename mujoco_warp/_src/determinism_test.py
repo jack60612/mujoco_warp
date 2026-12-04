@@ -243,7 +243,6 @@ _TREE_CASES = (
       "smooth._joint_tendon",
       "smooth._spatial_geom_tendon",
       "smooth._spatial_site_tendon",
-      "smooth._tendon_armature",
       "smooth._tendon_bias",
       "smooth._transmission",
       "solver._JTDACJ_sparse",
@@ -295,7 +294,7 @@ _TREE_CASES = (
   ),
   dict(
     testcase_name="dense_blocks",
-    overrides={"opt.jacobian": "DENSE"},
+    overrides={"opt.jacobian": "DENSE", "opt.integrator": "IMPLICITFAST", "opt.implicit_crosstree_iterations": 2},
     covers=("smooth._solve_LD_sparse_level",),
     sparse_blocks=True,
   ),

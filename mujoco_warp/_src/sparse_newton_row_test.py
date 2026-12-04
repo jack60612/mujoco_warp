@@ -1,0 +1,225 @@
+# Copyright 2025 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+import mujoco
+import numpy as np
+import pytest
+import warp as wp
+
+import mujoco_warp as mjw
+from mujoco_warp._src import solver
+from mujoco_warp._src import sparse_newton_cusolver
+from mujoco_warp._src import types
+
+
+def _model(nv):
+  bodies = []
+  for i in range(nv):
+    geom = '<geom type="sphere" size="0.05" pos="0.15 0 0" condim="3"/>' if i < 2 else ''
+    bodies.append(
+      f'<body pos="{0.4 * i} 0 0.045">'
+      '<inertial pos="0.15 0 0" mass="1" diaginertia="0.02 0.02 0.02"/>'
+      f'<joint name="j{i}" type="hinge" axis="0 1 0" damping="0.1" armature="0.01"/>'
+      f'{geom}</body>'
+    )
+  tendon = (
+    '<tendon><fixed damping="0.4"><joint joint="j0" coef="1"/>'
+    '<joint joint="j1" coef="-0.7"/></fixed></tendon>'
+  )
+  return mujoco.MjModel.from_xml_string(
+    '<mujoco><option timestep="0.002" integrator="discrete" solver="Newton" '
+    'cone="elliptic" jacobian="sparse" iterations="500" tolerance="1e-8"/>'
+    '<worldbody><geom type="plane" size="1000 1000 0.1"/>'
+    + ''.join(bodies) + '</worldbody>' + tendon + '</mujoco>'
+  )
+
+
+def _native_forward(mjm, qvel, qpos=None):
+  data = mujoco.MjData(mjm)
+  if qpos is not None:
+    data.qpos[:] = qpos
+  data.qvel[:] = qvel
+  mujoco.mj_forward(mjm, data)
+  return data
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_newton_dispatch_solves_and_reports_row_overflow(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    # The small multi-world model must use the v4 blocked solver, with independent states.
+    small = _model(2)
+    velocities = np.array([[0.15, -0.1], [-0.08, 0.2]], dtype=np.float32)
+    references = [_native_forward(small, velocity) for velocity in velocities]
+    sm = mjw.put_model(small)
+    sd = mjw.make_data(small, nworld=2, nconmax=4, njmax=16, njmax_nnz=128)
+    sd.qvel.assign(velocities)
+    assert not sparse_newton_cusolver.use_row_newton(sm, sd)
+    assert solver.create_solver_context(sm, sd).h.shape[1] > 0
+    mjw.forward(sm, sd)
+    for world, reference in enumerate(references):
+      np.testing.assert_allclose(sd.qacc.numpy()[world], reference.qacc, atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(sd.qfrc_constraint.numpy()[world], reference.qfrc_constraint, atol=3e-3, rtol=3e-3)
+    assert not np.any(sd.overflow.numpy())
+
+    # A genuine 1024-DOF, single-world model takes the row path and solves both contacts.
+    large = _model(1024)
+    velocity = np.zeros(large.nv, dtype=np.float32)
+    velocity[:2] = velocities[0]
+    reference = _native_forward(large, velocity)
+    assert reference.nefc > 3
+    model = mjw.put_model(large)
+    data = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128)
+    data.qvel.assign(velocity.reshape(1, -1))
+    assert data.newton_row_capacity == data.njmax
+    assert sparse_newton_cusolver.use_row_newton(model, data)
+    first = solver.create_solver_context(model, data)
+    second = solver.create_solver_context(model, data)
+    assert first.h.shape[1] == 0
+    assert first.sparse_gram is second.sparse_gram
+    mjw.forward(model, data)
+    np.testing.assert_allclose(data.qacc.numpy()[0], reference.qacc, atol=3e-3, rtol=3e-3)
+    np.testing.assert_allclose(data.qfrc_constraint.numpy()[0], reference.qfrc_constraint, atol=3e-3, rtol=3e-3)
+    assert data.nefc.numpy()[0] == reference.nefc
+    assert not np.any(data.overflow.numpy())
+    multiple = mjw.make_data(large, nworld=2, nconmax=4, njmax=16, njmax_nnz=128)
+    assert not sparse_newton_cusolver.use_row_newton(model, multiple)
+    assert solver.create_solver_context(model, multiple).h.shape[1] > 0
+
+    if device.startswith("cuda"):
+      captured = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128)
+      captured.qvel.assign(velocity.reshape(1, -1))
+      with wp.ScopedCapture() as capture:
+        mjw.forward(model, captured)
+      wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(captured.qacc.numpy()[0], reference.qacc, atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(captured.qfrc_constraint.numpy()[0], reference.qfrc_constraint, atol=3e-3, rtol=3e-3)
+      assert not np.any(captured.overflow.numpy())
+      next_qpos = np.zeros(large.nq, dtype=np.float32)
+      next_qpos[0] = 0.005
+      next_velocity = velocity.copy()
+      next_velocity[0] = -0.12
+      next_reference = _native_forward(large, next_velocity, next_qpos)
+      captured.qpos.assign(next_qpos.reshape(1, -1))
+      captured.qvel.assign(next_velocity.reshape(1, -1))
+      wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(captured.qacc.numpy()[0], next_reference.qacc, atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(captured.qfrc_constraint.numpy()[0], next_reference.qfrc_constraint, atol=3e-3, rtol=3e-3)
+      assert not np.any(captured.overflow.numpy())
+
+    # The exact active-row capacity must solve; one fewer row must stop with overflow.
+    exact = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128, newton_row_capacity=reference.nefc)
+    exact.qvel.assign(velocity.reshape(1, -1))
+    mjw.forward(model, exact)
+    np.testing.assert_allclose(exact.qacc.numpy()[0], reference.qacc, atol=3e-3, rtol=3e-3)
+    assert exact.nefc.numpy()[0] == reference.nefc
+    assert not np.any(exact.overflow.numpy())
+    limited = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128, newton_row_capacity=reference.nefc - 1)
+    assert sparse_newton_cusolver.use_row_newton(model, limited)
+    limited.qvel.assign(velocity.reshape(1, -1))
+    mjw.forward(model, limited)
+    assert limited.nefc.numpy()[0] == reference.nefc
+    assert limited.overflow.numpy()[0] & int(types.OverflowType.NEWTON_ROWS)
+    assert limited.solver_niter.numpy()[0] == 0
+    np.testing.assert_allclose(limited.qacc.numpy(), limited.qacc_smooth.numpy(), atol=1e-6, rtol=1e-6)
+    with pytest.raises(ValueError, match="newton_row_capacity"):
+      mjw.make_data(large, njmax=16, newton_row_capacity=17)
+    with pytest.raises(ValueError, match="newton_row_capacity"):
+      mjw.make_data(large, njmax=16, newton_row_capacity=0)
+    wide = mjw.make_data(large, nconmax=4, njmax=2050, njmax_nnz=128)
+    assert wide.newton_row_capacity == large.nv
+    override = mjw.make_data(large, nconmax=4, njmax=2050, njmax_nnz=128, newton_row_capacity=2050)
+    assert override.newton_row_capacity == 2050
+    imported = mjw.put_data(large, reference, nconmax=4, njmax=2050, njmax_nnz=128)
+    assert imported.newton_row_capacity == large.nv
+    over_2048 = _model(2050)
+    default_limit = mjw.make_data(over_2048, nconmax=4, njmax=2050, njmax_nnz=128)
+    assert default_limit.newton_row_capacity == 2048
+
+
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_sparse_support_sums_duplicate_jacobian_columns(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    nefc = wp.array([1], dtype=int)
+    rownnz = wp.array([[4]], dtype=int)
+    rowadr = wp.array([[0]], dtype=int)
+    colind = wp.array([[[64, 0, 32, 64]]], dtype=int)
+    jac = wp.array([[[1.0, 2.0, 3.0, 4.0]]], dtype=float)
+    factor_nnz = wp.array(np.ones(65, dtype=np.int32), dtype=int)
+    factor_adr = wp.array(np.arange(65, dtype=np.int32), dtype=int)
+    factor_col = wp.array(np.arange(65, dtype=np.int32), dtype=int)
+    factor = wp.zeros((1, 65), dtype=wp.float64)
+    columns = wp.zeros((1, 1, 65), dtype=int)
+    values = wp.zeros((1, 1, 65), dtype=wp.float64)
+    counts = wp.zeros((1, 1), dtype=int)
+    overflow = wp.zeros(1, dtype=int)
+    marks = wp.zeros((1, 1, 65), dtype=int)
+    cuda = device.startswith("cuda")
+    wp.launch(
+      solver._sparse_newton_support_warp if cuda else solver._sparse_newton_support,
+      dim=(1, 1, 32) if cuda else (1, 1),
+      inputs=[nefc, rownnz, rowadr, colind, jac, factor_nnz, factor_adr, factor_col, factor],
+      outputs=[columns, values, counts, overflow, marks],
+      block_dim=32 if cuda else 256,
+    )
+    np.testing.assert_array_equal(columns.numpy()[0, 0, :3], [0, 32, 64])
+    np.testing.assert_array_equal(values.numpy()[0, 0, :3], [2.0, 3.0, 5.0])
+    np.testing.assert_array_equal(counts.numpy(), [[3]])
+    assert not np.any(overflow.numpy())
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_row_curvature_uses_discrete_contact_impedance(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    nefc = wp.array([3], dtype=int)
+    done = wp.array([False], dtype=bool)
+    friction = np.array([[0.5, 0.3, 0.0, 0.0, 0.0]], dtype=np.float32)
+    D = np.array([[8.0, 2.0, 2.0]], dtype=np.float32)
+    residual = np.array([[-0.5, 0.3, -0.4]], dtype=np.float32)
+    indices = wp.empty((1, 3, 6), dtype=int)
+    weights = wp.empty((1, 3, 6), dtype=float)
+    wp.launch(
+      solver._sparse_newton_curvature,
+      dim=(1, 3, 6),
+      inputs=[
+        nefc, done, wp.array(friction, dtype=types.vec5), wp.array([3], dtype=int),
+        wp.array([[0, 1, 2]], dtype=int), wp.array([[0, 0, 0]], dtype=int),
+        wp.array([[int(types.ConstraintState.CONE)] * 3], dtype=int), wp.array(D, dtype=float),
+        wp.array(residual, dtype=float),
+      ],
+      outputs=[indices, weights],
+    )
+    W = np.zeros((3, 3))
+    for row, (columns, values) in enumerate(zip(indices.numpy()[0], weights.numpy()[0])):
+      for col, value in zip(columns, values):
+        if col >= 0:
+          W[row, col] += value
+    f = friction[0, :2].astype(np.float64)
+    r = residual[0].astype(np.float64)
+    mu = f[0] * np.sqrt(D[0, 0] / D[0, 1])
+    tangent = np.linalg.norm(f * r[1:])
+    grad_t = np.r_[0.0, f * f * r[1:] / tangent]
+    hess_t = np.diag(np.r_[0.0, f * f / tangent]) - np.outer(grad_t, grad_t) / tangent
+    grad_gap = np.array([mu, 0.0, 0.0]) - mu * grad_t
+    dm = D[0, 0] / (mu * mu * (1.0 + mu * mu))
+    expected = dm * (np.outer(grad_gap, grad_gap) - mu * (mu * r[0] - mu * tangent) * hess_t)
+    np.testing.assert_allclose(W.T @ W, expected, atol=2e-6, rtol=2e-6)

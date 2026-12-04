@@ -18,9 +18,12 @@ from typing import Optional
 import warp as wp
 
 from mujoco_warp._src import history
+from mujoco_warp._src import mass64
 from mujoco_warp._src import math
+from mujoco_warp._src import metric64
 from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
+from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.passive import _rod_hinge
@@ -3242,104 +3245,37 @@ def _eff_equality_rows(
       row0[worldid, group] = row
 
 
-@wp.kernel
-def _eff_equality_assemble(
-  rownnz: wp.array[int], rowadr: wp.array[int], colind: wp.array[int], madr: wp.array[int],
-  eq_adr: wp.array[int], eq_pair: wp.array[wp.vec3i], eq_nrow: wp.array[int],
-  ten_adr: wp.array[int], ten_pair: wp.array[wp.vec3i], ten_j: wp.array2d[float], ts: wp.array2d[float],
-  act_adr: wp.array[int], act_pair: wp.array[wp.vec3i], moment_nnz: wp.array2d[int],
-  moment_adr: wp.array2d[int], moment_col: wp.array2d[int],
-  moment: wp.array2d[float], act_s: wp.array2d[float],
-  j_nnz: wp.array2d[int], j_adr: wp.array2d[int], j_col: wp.array3d[int], jac: wp.array3d[float],
-  weight: wp.array2d[float], state: wp.array2d[int], metric: wp.array2d[float],
-  row0: wp.array2d[int], out: wp.array2d[float]
-):
-  worldid, i = wp.tid()
-  for adr in range(rowadr[i], rowadr[i] + rownnz[i]):
-    j = colind[adr]
-    value = float(0.0)
-    if madr[adr] >= 0:
-      value = metric[worldid, madr[adr]]
-    # qH already contains the rank-one diagonals.
-    for p in range(ten_adr[adr], ten_adr[adr + 1]):
-      pair = ten_pair[p]
-      value += ts[worldid, pair[0]] * ten_j[worldid, pair[1]] * ten_j[worldid, pair[2]]
-    for p in range(act_adr[adr], act_adr[adr + 1]):
-      pair = act_pair[p]
-      vi = float(0.0)
-      vj = float(0.0)
-      a = pair[0]
-      for k in range(moment_adr[worldid, a], moment_adr[worldid, a] + moment_nnz[worldid, a]):
-        if moment_col[worldid, k] == pair[1]:
-          vi = moment[worldid, k]
-        if moment_col[worldid, k] == pair[2]:
-          vj = moment[worldid, k]
-      value += act_s[worldid, a] * vi * vj
-    for p in range(eq_adr[adr], eq_adr[adr + 1]):
-      pair = eq_pair[p]
-      first = row0[worldid, pair[0]]
-      if first < 0:
-        continue
-      si = int(-1)
-      sj = int(-1)
-      for t in range(eq_nrow[pair[0]]):
-        r = first + t
-        if r >= j_nnz.shape[1]:
-          break
-        if state[worldid, r] != ConstraintState.QUADRATIC.value:
-          continue
-        base = j_adr[worldid, r]
-        count = j_nnz[worldid, r]
-        direct = int(0)
-        if si >= 0 and sj >= 0:
-          if si < count and sj < count:
-            if j_col[worldid, 0, base + si] == pair[1]:
-              if j_col[worldid, 0, base + sj] == pair[2]:
-                direct = 1
-        if direct == 0:
-          si = int(-1)
-          sj = int(-1)
-          for k in range(count):
-            if j_col[worldid, 0, base + k] == pair[1]:
-              si = k
-            if j_col[worldid, 0, base + k] == pair[2]:
-              sj = k
-        if si >= 0 and sj >= 0:
-          value += weight[worldid, r] * jac[worldid, 0, base + si] * jac[worldid, 0, base + sj]
-    out[worldid, adr] = value
-
-
 @event_scope
 def eff_equality_prec(m: Model, d: Data, H: wp.array, HLD: wp.array, diag_inv: wp.array, row0: wp.array):
   """Assemble and factor the discrete metric plus quadratic equality and friction rows."""
   row0.fill_(-1)
-  wp.launch(_eff_equality_rows, dim=(d.nworld, d.njmax),
-            inputs=[m.neq, m.ntendon, d.nefc, d.efc.type, d.efc.id, row0])
   wp.launch(
-    _eff_equality_assemble, dim=(d.nworld, m.nv),
-    inputs=[m.efq_qH_rownnz, m.efq_qH_rowadr, m.efq_qH_colind, m.efq_qH_madr,
-            m.efq_qH_eq_adr, m.efq_qH_eq_pair, m.efq_qH_eq_nrow,
-            m.efq_qH_ten_adr, m.efq_qH_ten_pair, d.ten_J, d.efm_ts,
-            m.efq_qH_act_adr, m.efq_qH_act_pair, d.moment_rownnz, d.moment_rowadr,
-            d.moment_colind, d.actuator_moment, d.efm_as,
-            d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
-            d.efc.D, d.efc.state, d.qH, row0, H],
+    _eff_equality_rows, dim=(d.nworld, d.njmax),
+    inputs=[m.neq, m.ntendon, d.nefc, d.efc.type, d.efc.id, row0],
   )
-  smooth._factor_equality_sparse(m, d, H, HLD, diag_inv)
+  wp.launch(
+    metric64.equality, dim=(d.nworld, m.nv),
+    inputs=[
+      m.opt.enableflags, m.dof_treeid, d.tree_awake,
+      m.efq_qH_rownnz, m.efq_qH_rowadr, m.efq_qH_colind, m.efq_qH_madr,
+      m.efq_qH_eq_adr, m.efq_qH_eq_pair, m.efq_qH_eq_nrow,
+      m.efq_qH_ten_adr, m.efq_qH_ten_pair, d.ten_J, d.efm_ts,
+      m.efq_qH_act_adr, m.efq_qH_act_pair, d.moment_rownnz, d.moment_rowadr,
+      d.moment_colind, d.actuator_moment, d.efm_as,
+      d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, d.efc.D, d.efc.state, d.qH64, row0,
+    ],
+    outputs=[H],
+  )
+  mass64.factor_general(m, d, H, HLD, diag_inv, "efq_qH_")
 
 
-def eff_solve_equality_prec(m: Model, d: Data, res: wp.array, vec: wp.array, HLD: wp.array,
-                            diag_inv: wp.array, done: wp.array):
-  """Apply the equality/friction factor to unfinished worlds."""
-  if m.opt.deterministic & DeterminismType.ATOMICS:
-    wp.launch(smooth._efq_solve, dim=d.nworld,
-              inputs=[m.efq_qH_rownnz, m.efq_qH_rowadr, m.efq_qH_colind, HLD, diag_inv, vec, done, res])
-  else:
-    block = m.block_dim.solve_LD_sparse_fused if res.device.is_cuda else 1
-    wp.launch(smooth._efq_solve_fused(m.nv, len(m.efq_qH_level_offsets_host) - 1),
-              dim=(d.nworld, block),
-              inputs=[m.efq_qH_all_updates, m.efq_qH_level_offsets, HLD, diag_inv, vec, done, res],
-              block_dim=block)
+def eff_solve_equality_prec(
+  m: Model, d: Data, res: wp.array, vec: wp.array, HLD: wp.array, diag_inv: wp.array, done: wp.array,
+):
+  """Apply the double-precision equality/friction factor to unfinished worlds."""
+  mass64.solve_general(m, d, HLD, diag_inv, res, vec, "efq_qH_", done=done)
+
+
 
 @cache_kernel
 def _eff_flex_stretch_stiff_vert(deterministic: bool = False):
@@ -3875,9 +3811,9 @@ def _eff_add_efmK_qH_diag(
   # Data in:
   efm_K_val_in: wp.array2d[float],
   # In:
-  qH_eff_in: wp.array2d[float],
+  qH_eff64_in: wp.array2d[wp.float64],
   # Out:
-  qH_eff_out: wp.array2d[float],
+  qH_eff64_out: wp.array2d[wp.float64],
 ):
   worldid, dofid = wp.tid()
   rownnz = efm_K_rownnz[dofid]
@@ -3906,7 +3842,7 @@ def _eff_add_efmK_qH_diag(
   idx = _find_csr_col(efm_K_rowadr[dofid], rownnz, dofid, efm_K_colind)
   if idx >= 0:
     diag = M_rowadr[dofid] + M_rownnz[dofid] - 1
-    qH_eff_out[worldid, diag] = qH_eff_in[worldid, diag] + efm_K_val_in[worldid, idx]
+    qH_eff64_out[worldid, diag] = qH_eff64_in[worldid, diag] + wp.float64(efm_K_val_in[worldid, idx])
 
 
 @wp.kernel
@@ -5239,7 +5175,39 @@ def eff_actuation(m: Model, d: Data):
       outputs=[d.qH],
     )
 
-  if smooth.skip_qacc_smooth(m, d):
+  wp.copy(d.qH64, d.M64)
+  wp.launch(metric64.add_diagonal, dim=(d.nworld, m.nv),
+            inputs=[m.M_rownnz, m.M_rowadr, d.efm_diag], outputs=[d.qH64])
+  owned = (
+    det_atomics
+    or wp.config.deterministic != wp.DeterministicMode.NOT_GUARANTEED
+    or metric64.add_tendon.module.options["deterministic"] != wp.DeterministicMode.NOT_GUARANTEED
+  )
+  wp.launch(
+    metric64.add_tendon_owned if owned else metric64.add_tendon,
+    dim=(d.nworld, m.nv if owned else m.ntendon),
+    inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, m.M_rownnz, m.M_rowadr, d.ten_J, d.efm_ts],
+    outputs=[d.qH64],
+  )
+  wp.launch(
+    metric64.add_actuator_owned if owned else metric64.add_actuator,
+    dim=(d.nworld, m.nv if owned else m.nactuator),
+    inputs=[m.M_rownnz, m.M_rowadr, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
+            d.actuator_moment, d.efm_as],
+    outputs=[d.qH64],
+  )
+  if m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
+    wp.launch(metric64.add_fluid, dim=(d.nworld, m.nC), inputs=[d.efm_fluid], outputs=[d.qH64])
+  if m.nflexrodedge > 0 and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
+    wp.launch(
+      metric64.add_rod_twist, dim=(d.nworld, m.nflex),
+      inputs=[m.opt.timestep, m.opt.disableflags, m.jnt_dofadr, m.flex_bendingadr, m.flex_bending,
+              m.flex_damping, m.flex_rigid, m.M_rownnz, m.M_rowadr, m.flex_rod_has_twist,
+              m.flex_rod_edgeadr, m.flex_rod_edgenum, m.flex_rodedge_jnt],
+      outputs=[d.qH64],
+    )
+
+  if smooth.skip_qacc_smooth(m, d) and not sparse_newton_cusolver.use_row_newton(m, d):
     return
 
   if m.efm_chol_active:
@@ -5274,7 +5242,7 @@ def eff_actuation(m: Model, d: Data):
   # keeping d.qH = M + efm_sdiag so regularize_constraint and Newton Hessian assembly
   # do not double-count efm_K).
   if m.nefmK > 0:
-    qH_eff = wp.clone(d.qH)
+    qH_eff64 = wp.clone(d.qH64)
     wp.launch(
       _eff_add_efmK_qH_diag,
       dim=(d.nworld, m.nv),
@@ -5297,16 +5265,48 @@ def eff_actuation(m: Model, d: Data):
         m.efm_K_rowadr,
         m.efm_K_colind,
         d.efm_K_val,
-        qH_eff,
+        qH_eff64,
       ],
-      outputs=[qH_eff],
+      outputs=[qH_eff64],
     )
   else:
-    qH_eff = d.qH
-  if m.M_tiles:
-    smooth._factor_blocks(m, d, qH_eff, d.qHLD, d.qHDiagInv)
-  if d.qHLD.shape[1] > m.qLD_block_total:
-    smooth._factor_i_sparse(m, d, qH_eff, d.qHLD[:, m.qLD_block_total :], d.qHDiagInv)
+    qH_eff64 = d.qH64
+  if not m.efm_qH_coupled or m.nflex:
+    mass64.factor_native(m, d, qH_eff64, d.qHLD64, d.qHDiagInv64)
+    wp.launch(mass64._demote(False), dim=d.qHLD.shape, inputs=[None, d.qHLD64], outputs=[d.qHLD])
+    wp.launch(mass64._demote(False), dim=d.qHDiagInv.shape, inputs=[None, d.qHDiagInv64], outputs=[d.qHDiagInv])
+  if m.efm_qH_coupled:
+    wp.launch(
+      metric64.coupled, dim=(d.nworld, m.nv),
+      inputs=[
+        m.opt.enableflags, m.dof_treeid, d.tree_awake,
+        m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, m.efm_qH_madr,
+        m.efm_qH_ten_adr, m.efm_qH_ten_pair, m.efm_qH_act_adr, m.efm_qH_act_pair,
+        d.ten_J, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
+        d.actuator_moment, qH_eff64, d.efm_ts, d.efm_as,
+      ],
+      outputs=[d.efm_qH64],
+    )
+    mass64.factor_general(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64, "efm_qH_")
+    if d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1]:
+      mass64.factor_inverse(m, d)
+
+
+def eff_solve_qH(
+  m: Model, d: Data, res: wp.array2d[float], vec: wp.array2d[float],
+  done: Optional[wp.array] = None, tree_active: Optional[wp.array] = None,
+  sparse_active: Optional[wp.array] = None,
+):
+  """Solve the factored effective metric, preserving done worlds and sleeping trees."""
+  if m.efm_qH_coupled:
+    if tree_active is None and d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1]:
+      mass64.solve_inverse(m, d, res, vec, done=done, sparse_active=sparse_active)
+      return
+    mass64.solve_general(m, d, d.efm_qHLD64, d.efm_qHDiagInv64, res, vec, "efm_qH_",
+                         done=done, tree_active=tree_active, sparse_active=sparse_active)
+  else:
+    mass64.solve_native(m, d, d.qHLD64, d.qHDiagInv64, res, vec,
+                        done=done, tree_active=tree_active, sparse_active=sparse_active)
 
 
 def eff_mul_m_scratch(m: Model, d: Data) -> tuple[Optional[tuple], Optional[tuple]]:
@@ -5755,7 +5755,7 @@ def eff_prec(
         inputs=[m.efm0_dofid],
         outputs=[res],
       )
-      smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch, tree_active=tree_active)
+      mass64.solve_native(m, d, d.qHLD64, d.qHDiagInv64, res, res, tree_active=tree_active)
       if has_rod_twist:
         wp.launch(
           _eff_twist_solve(has_tw_diag),
@@ -5844,7 +5844,7 @@ def eff_prec(
         inputs=[m.efm_dofid],
         outputs=[res],
       )
-      smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch, tree_active=tree_active)
+      mass64.solve_native(m, d, d.qHLD64, d.qHDiagInv64, res, res, tree_active=tree_active)
     if has_rod_twist:
       wp.launch(
         _eff_twist_solve(has_tw_diag),
@@ -5921,7 +5921,7 @@ def eff_prec(
       inputs=[m.efm_dofid],
       outputs=[res],
     )
-    smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, res, x_scratch=x_scratch, tree_active=tree_active)
+    mass64.solve_native(m, d, d.qHLD64, d.qHDiagInv64, res, res, tree_active=tree_active)
     if has_rod_twist:
       wp.launch(
         _eff_twist_solve(has_tw_diag),
@@ -5963,7 +5963,7 @@ def eff_prec(
       )
     return
 
-  smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, vec, x_scratch=x_scratch, tree_active=tree_active)
+  eff_solve_qH(m, d, res, vec, done=skip, tree_active=tree_active)
   if has_rod_twist:
     wp.launch(
       _eff_twist_solve(has_tw_diag),
@@ -6034,8 +6034,8 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
     or passive.flex_passive_contact(m)
     or not m.flex_interp_assemblable
   )
-  if not has_flex_any and not has_efm_tendon and not has_efm_actuator:
-    smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, qacc, rhs)
+  if not has_flex_any and (m.efm_qH_coupled or not (has_efm_tendon or has_efm_actuator)):
+    eff_solve_qH(m, d, qacc, rhs)
     if m.opt.enableflags & EnableBit.SLEEP:
       wp.launch(
         zero_sleeping_dofs,
