@@ -133,9 +133,21 @@ def create_solver_context(
       hfactor = wp.empty((nworld, nv_pad, nv_pad), dtype=float)
     ntiles = nv_pad // types.TILE_SIZE_JTDAJ_DENSE
     nwords = (ntiles + 63) // 64
-    # H tiles follow from M and the sparse J, except for the discrete integrator's metric terms;
-    # compacted solves run on a dense model and also detect them from H
-    structural = alloc_sparse_tiles and m.is_sparse and m.opt.integrator != types.IntegratorType.DISCRETE
+    # H tiles follow from M (plus coupled discrete metric terms) and sparse J;
+    # compacted solves run on a dense model and detect them from H
+    discrete_structural = (
+      m.opt.integrator == types.IntegratorType.DISCRETE
+      and m.ntendon == 0
+      and m.nactuator == 0
+      and m.nefmK == 0
+      and m.nflexrodedge == 0
+      and not m.has_flex_passive
+      and not m.efm0_active
+      and not m.has_fluid
+    )
+    structural = alloc_sparse_tiles and m.is_sparse and (
+      m.opt.integrator != types.IntegratorType.DISCRETE or discrete_structural
+    )
     h_tile_nz = wp.empty((nworld, ntiles, ntiles), dtype=int) if alloc_sparse_tiles and not structural else None
     h_row_mask = wp.empty((nworld, ntiles, nwords), dtype=wp.uint64) if alloc_sparse_tiles else None
     h_col_mask = wp.empty((nworld, ntiles, nwords), dtype=wp.uint64) if alloc_sparse_tiles else None
@@ -4611,6 +4623,11 @@ def _cholesky_factorize_solve(
         block_dim=m.block_dim.update_gradient_cholesky_blocked,
       )
     else:
+      chol_block_dim = (
+        max(m.block_dim.update_gradient_cholesky_blocked, 128)
+        if m.nv >= 256 and d.qacc.device.is_cuda
+        else m.block_dim.update_gradient_cholesky_blocked
+      )
       wp.launch_tiled(
         _update_gradient_cholesky_blocked_sparse_tiles(tile_size, m.nv_pad, m.nv),
         dim=d.nworld,
@@ -4629,7 +4646,7 @@ def _cholesky_factorize_solve(
           ctx.search_dot,
           ctx.newton_decrement,
         ],
-        block_dim=m.block_dim.update_gradient_cholesky_blocked,
+        block_dim=chol_block_dim,
       )
 
 
@@ -5728,7 +5745,218 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
   )
 
 
-def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False, grad: bool = True):
+@wp.kernel(enable_backward=False)
+def _solve_done_pre_factor(
+  # Model:
+  opt_tolerance: wp.array[float],
+  # Data in:
+  ctx_inertia_scale_in: wp.array[float],
+  ctx_grad_dot_in: wp.array[float],
+  ctx_improvement_in: wp.array[float],
+  ctx_alpha_in: wp.array[float],
+  ctx_done_in: wp.array[bool],
+  # Data out:
+  solver_niter_out: wp.array[int],
+  nsolving_out: wp.array[int],
+  ctx_done_out: wp.array[bool],
+):
+  """Mark Newton worlds already converged by step/gradient criteria before factoring H."""
+  worldid = wp.tid()
+  if ctx_done_in[worldid]:
+    return
+  tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
+  scale = ctx_inertia_scale_in[worldid]
+  alpha = ctx_alpha_in[worldid]
+  improvement = scale * ctx_improvement_in[worldid]
+  gradient = scale * wp.sqrt(ctx_grad_dot_in[worldid])
+  if (alpha == 0.0) or (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance):
+    solver_niter_out[worldid] += 1
+    ctx_done_out[worldid] = True
+    wp.atomic_add(nsolving_out, 0, -1)  # kernel_analyzer: ignore[atomic]
+
+
+def _update_gradient_newton_factor_solve(
+  m: types.Model, d: types.Data, ctx: SolverContext, compact: bool, is_discrete: bool
+):
+  # h = M + (efc_J.T * efc_D * active) @ efc_J
+  sc = _sparse_compact(ctx)
+  if m.is_sparse or sc:
+    mj = ctx.compact_m_full if sc else m
+    dj = ctx.compact_d_full if sc else d
+    m_mat = dj.qH if is_discrete else dj.M
+    wp.launch(
+      _update_gradient_init_h_sparse(sc),
+      dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
+      inputs=[
+        mj.nv,
+        mj.M_elemid,
+        d.nf,
+        m_mat,
+        d.efc.D,
+        d.efc.state,
+        d.dof_frictionadr,
+        dj.cdof_dof,
+        ctx.done,
+      ],
+      outputs=[ctx.h],
+    )
+
+    max_condim = 3
+    if m.opt.cone == types.ConeType.ELLIPTIC and m.nmaxcondim > 3:
+      max_condim = int(m.nmaxcondim)
+    elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+    threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
+    block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
+    jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, block_dim, 0, is_discrete, False)
+    groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
+    if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
+      # a group adds the upper triangle over its row support, not over all dofs
+      support = mj.max_efc_J_rownnz
+      entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
+      max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
+      jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, block_dim, max_records, is_discrete, True)
+    jtdaj_inputs = [
+      m.opt.impratio_invsqrt,
+      d.contact.friction,
+      d.contact.dim,
+      d.efc.id,
+      dj.efc.jtdaj_adr,
+      dj.efc.jtdaj_nrow,
+      dj.efc.jtdaj_nblock,
+      dj.efc.J_rownnz,
+      dj.efc.J_rowadr,
+      dj.efc.J_colind,
+      dj.efc.J,
+      d.efc.D,
+      d.efc.state,
+      dj.dof_cdof,
+      ctx.Jaref,
+      ctx.done,
+      groups_per_world,
+    ]
+    wp.launch(
+      jtdaj_kernel,
+      dim=(d.nworld, groups_per_world, threads_per_group),
+      inputs=jtdaj_inputs,
+      outputs=[ctx.h],
+      block_dim=block_dim,
+    )
+  else:
+    m_mat = d.qH if is_discrete else d.M
+    elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+    if compact:
+      # compact path: d.M is the dense 3D compact inertia block (nworld, nv_pad, nv_pad)
+      wp.launch_tiled(
+        _update_gradient_JTDAJ_dense_tiled_compact(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, elliptic),
+        dim=d.nworld,
+        inputs=[
+          d.nefc,
+          m_mat,
+          d.efc.J,
+          d.efc.D,
+          d.efc.state,
+          ctx.done,
+          ctx.cone_coef,
+          ctx.cone_weight,
+          ctx.cone_base,
+        ],
+        outputs=[ctx.h],
+        block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+      )
+    else:
+      wp.launch_tiled(
+        _update_gradient_JTDAJ_dense_tiled(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic),
+        dim=d.nworld,
+        inputs=[
+          m.nv,
+          m.M_colind,
+          m.M_hinit_i,
+          d.nefc,
+          m_mat,
+          d.efc.J,
+          d.efc.D,
+          d.efc.state,
+          ctx.done,
+          ctx.cone_coef,
+          ctx.cone_weight,
+          ctx.cone_base,
+        ],
+        outputs=[ctx.h],
+        block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+      )
+
+  det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+  if is_discrete:
+    wp.launch(
+      _add_tendon_metric_dense(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+      dim=(d.nworld, m.ntendon),
+      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J, d.efm_ts, ctx.done],
+      outputs=[ctx.h],
+    )
+    wp.launch(
+      _add_actuator_metric_dense(m.nv if det_atomics else 0, det_atomics),
+      dim=(d.nworld, m.nactuator),
+      inputs=[d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, d.efm_as, ctx.done],
+      outputs=[ctx.h],
+    )
+    if m.nefmK > 0:
+      wp.launch(
+        _add_efmK_metric_dense(m.nv if det_atomics else 0, det_atomics),
+        dim=(d.nworld, m.nv),
+        inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.efm_K_val, ctx.done],
+        outputs=[ctx.h],
+      )
+    if m.nflexrodedge > 0 and not (
+      (m.opt.disableflags & types.DisableBit.SPRING) and (m.opt.disableflags & types.DisableBit.DAMPER)
+    ):
+      wp.launch(
+        _add_rod_twist_metric_dense,
+        dim=(d.nworld, m.nflex),
+        inputs=[
+          m.opt.timestep,
+          m.opt.disableflags,
+          m.jnt_dofadr,
+          m.flex_bendingadr,
+          m.flex_bending,
+          m.flex_damping,
+          m.flex_rigid,
+          m.flex_rod_has_twist,
+          m.flex_rod_edgeadr,
+          m.flex_rod_edgenum,
+          m.flex_rodedge_jnt,
+          ctx.done,
+        ],
+        outputs=[ctx.h],
+      )
+    if passive.flex_passive_contact(m):
+      efm_con = ctx.efm_con if ctx.efm_con is not None else derivative.build_efm_contact(m, d)
+      efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = efm_con
+      wp.launch(
+        _add_flexcon_metric_dense(m.efm_con_max_dof if det_atomics else 0, det_atomics),
+        dim=d.naconmax,
+        inputs=[
+          d.contact.worldid,
+          d.nacon,
+          efm_con_dof,
+          efm_con_val,
+          efm_con_scale,
+          efm_con_nnz,
+          ctx.done,
+        ],
+        outputs=[ctx.h],
+      )
+
+  _cholesky_factorize_solve(m, d, ctx, compact=compact)
+
+
+def _update_gradient(
+  m: types.Model,
+  d: types.Data,
+  ctx: SolverContext,
+  compact: bool = False,
+  grad: bool = True,
+  nsolving: wp.array | None = None,
+):
   # grad = Ma - qfrc_smooth - qfrc_constraint (CG iterations set it in _update_qfrc_constraint)
   if m.opt.solver == types.SolverType.CG:
     if grad:
@@ -5771,6 +5999,16 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
         outputs=[ctx.sparse_grad64, ctx.grad, d.efc.Ma, ctx.grad_dot],
         block_dim=m.block_dim.update_gradient_grad,
       )
+      if nsolving is not None:
+        wp.launch(
+          _solve_done_pre_factor,
+          dim=d.nworld,
+          inputs=[m.opt.tolerance, ctx.inertia_scale, ctx.grad_dot, ctx.improvement, ctx.alpha, ctx.done],
+          outputs=[d.solver_niter, nsolving, ctx.done],
+        )
+        if m.opt.graph_conditional:
+          wp.capture_if(nsolving, on_true=_sparse_newton_update, m=m, d=d, ctx=ctx)
+          return
       _sparse_newton_update(m, d, ctx)
       return
     wp.launch(
@@ -5779,10 +6017,20 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
       inputs=[d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, d.nefc, ctx.done],
       outputs=[ctx.grad, ctx.grad_dot],
     )
+    if nsolving is not None:
+      wp.launch(
+        _solve_done_pre_factor,
+        dim=d.nworld,
+        inputs=[m.opt.tolerance, ctx.inertia_scale, ctx.grad_dot, ctx.improvement, ctx.alpha, ctx.done],
+        outputs=[d.solver_niter, nsolving, ctx.done],
+      )
 
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   if not compact and sparse_newton_cusolver.use_row_newton(m, d):
-    _sparse_newton_update(m, d, ctx)
+    if nsolving is not None and m.opt.graph_conditional and d.qacc.device.is_cuda:
+      wp.capture_if(nsolving, on_true=_sparse_newton_update, m=m, d=d, ctx=ctx)
+    else:
+      _sparse_newton_update(m, d, ctx)
     return
   if m.opt.solver == types.SolverType.CG:
     if is_discrete:
@@ -5803,175 +6051,18 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
     else:
       smooth.solve_m(m, d, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch, tree_active=ctx.tree_active)
   elif m.opt.solver == types.SolverType.NEWTON:
-    # h = M + (efc_J.T * efc_D * active) @ efc_J
-    sc = _sparse_compact(ctx)
-    if m.is_sparse or sc:
-      mj = ctx.compact_m_full if sc else m
-      dj = ctx.compact_d_full if sc else d
-      m_mat = dj.qH if is_discrete else dj.M
-      wp.launch(
-        _update_gradient_init_h_sparse(sc),
-        dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
-        inputs=[
-          mj.nv,
-          mj.M_elemid,
-          d.nf,
-          m_mat,
-          d.efc.D,
-          d.efc.state,
-          d.dof_frictionadr,
-          dj.cdof_dof,
-          ctx.done,
-        ],
-        outputs=[ctx.h],
-      )
-
-      max_condim = 3
-      if m.opt.cone == types.ConeType.ELLIPTIC and m.nmaxcondim > 3:
-        max_condim = int(m.nmaxcondim)
-      elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-      threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
-      block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
-      jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, block_dim, 0, is_discrete, False)
-      groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
-      if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
-        # a group adds the upper triangle over its row support, not over all dofs
-        support = mj.max_efc_J_rownnz
-        entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
-        max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
-        jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, block_dim, max_records, is_discrete, True)
-      jtdaj_inputs = [
-        m.opt.impratio_invsqrt,
-        d.contact.friction,
-        d.contact.dim,
-        d.efc.id,
-        dj.efc.jtdaj_adr,
-        dj.efc.jtdaj_nrow,
-        dj.efc.jtdaj_nblock,
-        dj.efc.J_rownnz,
-        dj.efc.J_rowadr,
-        dj.efc.J_colind,
-        dj.efc.J,
-        d.efc.D,
-        d.efc.state,
-        dj.dof_cdof,
-        ctx.Jaref,
-        ctx.done,
-        groups_per_world,
-      ]
-      wp.launch(
-        jtdaj_kernel,
-        dim=(d.nworld, groups_per_world, threads_per_group),
-        inputs=jtdaj_inputs,
-        outputs=[ctx.h],
-        block_dim=block_dim,
+    if nsolving is not None and m.opt.graph_conditional and d.qacc.device.is_cuda:
+      wp.capture_if(
+        nsolving,
+        on_true=_update_gradient_newton_factor_solve,
+        m=m,
+        d=d,
+        ctx=ctx,
+        compact=compact,
+        is_discrete=is_discrete,
       )
     else:
-      m_mat = d.qH if is_discrete else d.M
-      elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-      if compact:
-        # compact path: d.M is the dense 3D compact inertia block (nworld, nv_pad, nv_pad)
-        wp.launch_tiled(
-          _update_gradient_JTDAJ_dense_tiled_compact(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, elliptic),
-          dim=d.nworld,
-          inputs=[
-            d.nefc,
-            m_mat,
-            d.efc.J,
-            d.efc.D,
-            d.efc.state,
-            ctx.done,
-            ctx.cone_coef,
-            ctx.cone_weight,
-            ctx.cone_base,
-          ],
-          outputs=[ctx.h],
-          block_dim=m.block_dim.update_gradient_JTDAJ_dense,
-        )
-      else:
-        wp.launch_tiled(
-          _update_gradient_JTDAJ_dense_tiled(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic),
-          dim=d.nworld,
-          inputs=[
-            m.nv,
-            m.M_colind,
-            m.M_hinit_i,
-            d.nefc,
-            m_mat,
-            d.efc.J,
-            d.efc.D,
-            d.efc.state,
-            ctx.done,
-            ctx.cone_coef,
-            ctx.cone_weight,
-            ctx.cone_base,
-          ],
-          outputs=[ctx.h],
-          block_dim=m.block_dim.update_gradient_JTDAJ_dense,
-        )
-
-    det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-    if is_discrete:
-      wp.launch(
-        _add_tendon_metric_dense(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
-        dim=(d.nworld, m.ntendon),
-        inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J, d.efm_ts, ctx.done],
-        outputs=[ctx.h],
-      )
-      wp.launch(
-        _add_actuator_metric_dense(m.nv if det_atomics else 0, det_atomics),
-        dim=(d.nworld, m.nactuator),
-        inputs=[d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, d.efm_as, ctx.done],
-        outputs=[ctx.h],
-      )
-      if m.nefmK > 0:
-        wp.launch(
-          _add_efmK_metric_dense(m.nv if det_atomics else 0, det_atomics),
-          dim=(d.nworld, m.nv),
-          inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.efm_K_val, ctx.done],
-          outputs=[ctx.h],
-        )
-      if m.nflexrodedge > 0 and not (
-        (m.opt.disableflags & types.DisableBit.SPRING) and (m.opt.disableflags & types.DisableBit.DAMPER)
-      ):
-        wp.launch(
-          _add_rod_twist_metric_dense,
-          dim=(d.nworld, m.nflex),
-          inputs=[
-            m.opt.timestep,
-            m.opt.disableflags,
-            m.jnt_dofadr,
-            m.flex_bendingadr,
-            m.flex_bending,
-            m.flex_damping,
-            m.flex_rigid,
-            m.flex_rod_has_twist,
-            m.flex_rod_edgeadr,
-            m.flex_rod_edgenum,
-            m.flex_rodedge_jnt,
-            ctx.done,
-          ],
-          outputs=[ctx.h],
-        )
-      if passive.flex_passive_contact(m):
-        efm_con = ctx.efm_con if ctx.efm_con is not None else derivative.build_efm_contact(m, d)
-        efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = efm_con
-        wp.launch(
-          _add_flexcon_metric_dense(m.efm_con_max_dof if det_atomics else 0, det_atomics),
-          dim=d.naconmax,
-          inputs=[
-            d.contact.worldid,
-            d.nacon,
-            efm_con_dof,
-            efm_con_val,
-            efm_con_scale,
-            efm_con_nnz,
-            ctx.done,
-          ],
-          outputs=[ctx.h],
-        )
-
-    _cholesky_factorize_solve(m, d, ctx, compact=compact)
+      _update_gradient_newton_factor_solve(m, d, ctx, compact, is_discrete)
   else:
     raise ValueError(f"Unknown solver type: {m.opt.solver}")
 
@@ -6387,7 +6478,7 @@ def _solver_iteration(
       _update_efc_force(m, d, ctx)
     cg = m.opt.solver == types.SolverType.CG
     _update_qfrc_constraint(m, d, ctx, write_grad=cg)
-    _update_gradient(m, d, ctx, compact=compact, grad=not cg)
+    _update_gradient(m, d, ctx, compact=compact, grad=not cg, nsolving=None if cg else nsolving)
 
   # Hager-Zhang conjugate direction update
   if m.opt.solver == types.SolverType.CG:
@@ -6633,8 +6724,15 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
       inputs=[d.nefc, d.newton_row_capacity],
       outputs=[ctx.done, nsolving, d.overflow],
     )
+  if run_qacc_smooth and m.opt.integrator == types.IntegratorType.DISCRETE and m.opt.solver == types.SolverType.NEWTON:
+    wp.launch(
+      _solve_skip_empty_efc,
+      dim=d.nworld,
+      inputs=[d.nefc],
+      outputs=[ctx.done, nsolving],
+    )
   _update_gradient(m, d, ctx, compact=compact)
-  if run_qacc_smooth and m.opt.integrator == types.IntegratorType.DISCRETE:
+  if run_qacc_smooth and m.opt.integrator == types.IntegratorType.DISCRETE and m.opt.solver != types.SolverType.NEWTON:
     wp.launch(
       _solve_skip_empty_efc,
       dim=d.nworld,
