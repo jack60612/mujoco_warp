@@ -81,17 +81,35 @@ def _add(world: int, nefc: wp.array[int], rhs: wp.array2d[wp.float32], x: wp.arr
     x[world, i] += wp.float64(rhs[world, i])
 
 
+_RESIDUAL_SPLIT_K = 16
+
+
 @wp.kernel
-def _residual(world: int, nefc: wp.array[int], h: wp.array3d[wp.float64],
-              b: wp.array2d[wp.float64], x: wp.array2d[wp.float64],
-              rhs: wp.array2d[wp.float32], residual64: wp.array2d[wp.float64]):
+def _residual_split(world: int, nefc: wp.array[int], h: wp.array3d[wp.float64],
+                    x: wp.array2d[wp.float64], partials: wp.array2d[wp.float64]):
+  chunk, row = wp.tid()
+  n = nefc[world]
+  acc = wp.float64(0.0)
+  if row < n:
+    start = (chunk * n) // _RESIDUAL_SPLIT_K
+    end = ((chunk + 1) * n) // _RESIDUAL_SPLIT_K
+    for col in range(start, end):
+      acc += h[world, col, row] * x[world, col]
+  partials[chunk, row] = acc
+
+
+@wp.kernel
+def _residual_finish(world: int, nefc: wp.array[int], b: wp.array2d[wp.float64],
+                     partials: wp.array2d[wp.float64], rhs: wp.array2d[wp.float32],
+                     residual64: wp.array2d[wp.float64]):
   row = wp.tid()
   n = nefc[world]
   value = wp.float64(0.0)
   if row < n:
-    value = b[world, row]
-    for col in range(n):
-      value -= h[world, col, row] * x[world, col]
+    acc = wp.float64(0.0)
+    for chunk in range(_RESIDUAL_SPLIT_K):
+      acc += partials[chunk, row]
+    value = b[world, row] - acc
   residual64[world, row] = value
   rhs[world, row] = wp.float32(value)
 
@@ -175,6 +193,7 @@ class Solver:
     self.rhs = wp.empty((worlds, capacity), dtype=wp.float32)
     self.original = wp.empty((worlds, capacity), dtype=wp.float64)
     self.residual64 = wp.empty((worlds, capacity), dtype=wp.float64)
+    self.residual_partials = wp.empty((_RESIDUAL_SPLIT_K, capacity), dtype=wp.float64)
     self.info = wp.empty((worlds, 4), dtype=int)
     self.flags = [wp.empty((worlds,), dtype=int) for _ in self.buckets]
     self.refine_count = wp.empty((worlds,), dtype=int)
@@ -210,8 +229,10 @@ class Solver:
           wp.launch(_add, dim=size, inputs=[world, nefc, self.rhs], outputs=[x])
           wp.launch(_reset_refinement, dim=1, inputs=[world], outputs=[self.refine_count])
           def update_state(advance):
-            wp.launch(_residual, dim=size, inputs=[world, nefc, h, self.original, x],
-                      outputs=[self.rhs, self.residual64], block_dim=32)
+            wp.launch(_residual_split, dim=(_RESIDUAL_SPLIT_K, size), inputs=[world, nefc, h, x],
+                      outputs=[self.residual_partials], block_dim=128)
+            wp.launch(_residual_finish, dim=size, inputs=[world, nefc, self.original, self.residual_partials],
+                      outputs=[self.rhs, self.residual64], block_dim=128)
             wp.launch_tiled(_refinement_state, dim=1,
                             inputs=[world, advance, nefc, self.residual64, self.original, self.info],
                             outputs=[self.refine_count, self.refine_active, overflow], block_dim=256)
