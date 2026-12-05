@@ -963,6 +963,70 @@ def mul_m_warp_kernel(check_skip: bool):
   return _mul_m_warp
 
 
+@wp.func_native(snippet="""
+  double sum = value;
+#if defined(__CUDA_ARCH__)
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffffu, sum, offset);
+  }
+#endif
+  return sum;
+""")
+def _warp_sum_f64(value: wp.float64) -> wp.float64:
+  ...
+
+
+@cache_kernel
+def mul_m64_warp_kernel(check_skip: bool):
+  @wp.kernel(module="unique", grid_stride=False)
+  def _mul_m64_warp(
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    M64_in: wp.array2d[wp.float64],
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    res64: wp.array2d[wp.float64],
+  ):
+    """Double-precision sparse matmul: one warp per DOF, deterministic warp reduction."""
+    worldid, dofid, lane = wp.tid()
+
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+
+    acc = wp.float64(0.0)
+    start = M_mulm_rowadr[dofid]
+    end = M_mulm_rowadr[dofid + 1]
+    for k in range(start + lane, end, 32):
+      col, madr = mul_m_indices(M_mulm_entry[k])
+      acc += M64_in[worldid, madr] * wp.float64(vec[worldid, col])
+
+    acc = _warp_sum_f64(acc)
+    if lane == 0:
+      res64[worldid, dofid] = acc
+
+  return _mul_m64_warp
+
+
+def mul_m64(
+  m: Model,
+  d: Data,
+  res64: wp.array2d[wp.float64],
+  vec: wp.array2d[float],
+  skip: Optional[wp.array] = None,
+):
+  """Double-precision M64 @ vec for sparse CUDA models."""
+  check_skip = skip is not None
+  skip = skip or wp.empty(0, dtype=bool)
+  wp.launch(
+    mul_m64_warp_kernel(check_skip),
+    dim=(d.nworld, m.nv, 32),
+    inputs=[m.M_mulm_rowadr, m.M_mulm_entry, d.M64, vec, skip],
+    outputs=[res64],
+    block_dim=128,
+  )
+
+
 @cache_kernel
 def mul_m_kernel(check_skip: bool):
   @wp.kernel(module="unique", grid_stride=False)
