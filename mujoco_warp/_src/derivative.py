@@ -5320,6 +5320,125 @@ def eff_mul_m_scratch(m: Model, d: Data) -> tuple[Optional[tuple], Optional[tupl
   return efm_con, flex_scratch
 
 
+@cache_kernel
+def _eff_mul_diag64(check_skip: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    efm_diag_in: wp.array2d[float],
+    vec_in: wp.array2d[float],
+    skip: wp.array[bool],
+    res_out: wp.array2d[wp.float64],
+  ):
+    worldid, dofid = wp.tid()
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+    res_out[worldid, dofid] += wp.float64(efm_diag_in[worldid, dofid]) * wp.float64(vec_in[worldid, dofid])
+
+  return kernel
+
+
+@cache_kernel
+def _eff_mul_add_tendon64(check_skip: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    ten_J_rownnz: wp.array[int],
+    ten_J_rowadr: wp.array[int],
+    ten_J_colind: wp.array[int],
+    ten_J_in: wp.array2d[float],
+    efm_ts_in: wp.array2d[float],
+    vec_in: wp.array2d[float],
+    skip: wp.array[bool],
+    res_out: wp.array2d[wp.float64],
+  ):
+    worldid, t = wp.tid()
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+    s = wp.float64(efm_ts_in[worldid, t])
+    if s == wp.float64(0.0):
+      return
+    rowadr = ten_J_rowadr[t]
+    rownnz = ten_J_rownnz[t]
+    dot = wp.float64(0.0)
+    for j in range(rownnz):
+      sparseid = rowadr + j
+      dot += wp.float64(ten_J_in[worldid, sparseid]) * wp.float64(vec_in[worldid, ten_J_colind[sparseid]])
+    dot *= s
+    for j in range(rownnz):
+      sparseid = rowadr + j
+      wp.atomic_add(res_out, worldid, ten_J_colind[sparseid], dot * wp.float64(ten_J_in[worldid, sparseid]))
+
+  return kernel
+
+
+@cache_kernel
+def _eff_mul_add_actuator64(check_skip: bool):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    moment_rownnz_in: wp.array2d[int],
+    moment_rowadr_in: wp.array2d[int],
+    moment_colind_in: wp.array2d[int],
+    actuator_moment_in: wp.array2d[float],
+    efm_as_in: wp.array2d[float],
+    vec_in: wp.array2d[float],
+    skip: wp.array[bool],
+    res_out: wp.array2d[wp.float64],
+  ):
+    worldid, a = wp.tid()
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+    s = wp.float64(efm_as_in[worldid, a])
+    if s == wp.float64(0.0):
+      return
+    rowadr = moment_rowadr_in[worldid, a]
+    rownnz = moment_rownnz_in[worldid, a]
+    dot = wp.float64(0.0)
+    for j in range(rownnz):
+      sparseid = rowadr + j
+      dot += wp.float64(actuator_moment_in[worldid, sparseid]) * wp.float64(vec_in[worldid, moment_colind_in[worldid, sparseid]])
+    dot *= s
+    for j in range(rownnz):
+      sparseid = rowadr + j
+      wp.atomic_add(res_out, worldid, moment_colind_in[worldid, sparseid], dot * wp.float64(actuator_moment_in[worldid, sparseid]))
+
+  return kernel
+
+
+def eff_mul_m64(
+  m: Model,
+  d: Data,
+  res64: wp.array2d[wp.float64],
+  vec: wp.array2d[float],
+  skip: Optional[wp.array] = None,
+):
+  """Double-precision M_hat @ vec for the row-Newton discrete path (nflex=0, nefmK=0)."""
+  support.mul_m64(m, d, res64, vec, skip=skip)
+  check_skip = skip is not None
+  skip_arr = skip if check_skip else m.body_is_free
+  wp.launch(
+    _eff_mul_diag64(check_skip),
+    dim=(d.nworld, m.nv),
+    inputs=[d.efm_diag, vec, skip_arr],
+    outputs=[res64],
+  )
+  if m.ntendon > 0:
+    wp.launch(
+      _eff_mul_add_tendon64(check_skip),
+      dim=(d.nworld, m.ntendon),
+      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J, d.efm_ts, vec, skip_arr],
+      outputs=[res64],
+    )
+  if m.nactuator > 0:
+    wp.launch(
+      _eff_mul_add_actuator64(check_skip),
+      dim=(d.nworld, m.nactuator),
+      inputs=[d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, d.efm_as, vec, skip_arr],
+      outputs=[res64],
+    )
+
+
 @event_scope
 def eff_mul_m(
   m: Model,

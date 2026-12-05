@@ -262,6 +262,91 @@ class TreeMassTest(absltest.TestCase):
         expected = splu(_metric(m, multiple, world).tocsc()).solve(rhs2_np[world].astype(np.float64))
         np.testing.assert_allclose(actual[world], expected, rtol=2e-6, atol=2e-6)
 
+  def test_pivot_failure_sets_overflow_under_capture(self):
+    """Captured pivot failures set bad flags, overflow bit, and finite fallback outputs."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA articulated factor")
+    with wp.ScopedDevice("cuda:0"):
+      model = _model()
+      cpu = mujoco.MjData(model)
+      mujoco.mj_forward(model, cpu)
+      m = mjw.put_model(model)
+      d = mjw.put_data(model, cpu, njmax=16, nconmax=16)
+      self.assertIsNotNone(d._tree_mass_workspace)
+      m.opt.warn_overflow &= ~types.OverflowType.NEWTON_REFINEMENT
+      mjw.forward(m, d)
+      with wp.ScopedCapture() as capture:
+        ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+      self.assertTrue(ready)
+
+      d.overflow.zero_()
+      wp.capture_launch(capture.graph)
+      wp.synchronize()
+      self.assertEqual(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_REFINEMENT), 0)
+
+      efm_diag = d.efm_diag.numpy()
+      efm_diag[0, model.jnt_dofadr[model.joint("root").id]] = -1e6
+      d.efm_diag.assign(efm_diag)
+      d.overflow.zero_()
+      wp.capture_launch(capture.graph)
+      wp.synchronize()
+      self.assertTrue(np.any(d._tree_mass_workspace.bad_body.numpy() != 0))
+      self.assertTrue(bool(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_REFINEMENT)))
+      self.assertTrue(np.all(np.isfinite(d.efm_qHDiagInv64.numpy())))
+      self.assertTrue(np.all(np.isfinite(d.efm_qHLD64.numpy())))
+
+      mjw.forward(m, d)
+      efm_ts = d.efm_ts.numpy()
+      efm_ts[0, 0] = -1e6
+      d.efm_ts.assign(efm_ts)
+      d.overflow.zero_()
+      wp.capture_launch(capture.graph)
+      wp.synchronize()
+      self.assertTrue(np.any(d._tree_mass_workspace.bad_rank.numpy() != 0))
+      self.assertTrue(bool(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_REFINEMENT)))
+      self.assertTrue(np.all(np.isfinite(d.efm_qHDiagInv64.numpy())))
+      self.assertTrue(np.all(np.isfinite(d.efm_qHLD64.numpy())))
+
+  def test_rank_zero_dormant_tree_matches_sparse_factor(self):
+    """Rank-zero dormant tree matches the native f64 sparse factor and inverse under capture."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA articulated factor")
+    with wp.ScopedDevice("cuda:0"):
+      model = _model(tendons=False, actuators=False)
+      cpu = mujoco.MjData(model)
+      mujoco.mj_forward(model, cpu)
+      m = mjw.put_model(model)
+      d = mjw.put_data(model, cpu, njmax=16, nconmax=16)
+      self.assertIsNotNone(d._tree_mass_workspace)
+      self.assertEqual(d._tree_mass_workspace.rank, 0)
+      self.assertEqual(d._tree_mass_workspace.active_count, 0)
+      mjw.forward(m, d)
+      rhs_np = np.random.default_rng(42).standard_normal((1, model.nv)).astype(np.float32)
+      rhs = wp.array(rhs_np, dtype=float)
+      result = wp.empty_like(rhs)
+      with wp.ScopedCapture() as capture:
+        ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+        mass64.solve_inverse(m, d, result, rhs)
+      self.assertTrue(ready)
+      reference = wp.empty_like(d.efm_qHLD64)
+      reference_diag = wp.empty_like(d.efm_qHDiagInv64)
+      reference_inverse = wp.empty_like(d.efm_inverse64)
+      baseline = dataclasses.replace(
+        d, efm_qHLD64=reference, efm_qHDiagInv64=reference_diag, efm_inverse64=reference_inverse,
+      )
+      d.overflow.zero_()
+      wp.capture_launch(capture.graph)
+      mass64.factor_general(m, d, d.efm_qH64, reference, reference_diag, "efm_qH_")
+      mass64.factor_inverse(m, baseline)
+      wp.synchronize()
+      np.testing.assert_allclose(d.efm_qHLD64.numpy(), reference.numpy(), rtol=2e-9, atol=2e-10)
+      np.testing.assert_allclose(d.efm_qHDiagInv64.numpy(), reference_diag.numpy(), rtol=2e-9, atol=2e-10)
+      np.testing.assert_allclose(d.efm_inverse64.numpy(), reference_inverse.numpy(), rtol=2e-9, atol=2e-10)
+      expected = splu(_metric(m, d).tocsc()).solve(rhs_np[0].astype(np.float64))
+      np.testing.assert_allclose(result.numpy()[0], expected, rtol=2e-6, atol=2e-6)
+      self.assertEqual(int(d.overflow.numpy()[0]), 0)
+      self.assertTrue(np.all(d._tree_mass_workspace.bad_body.numpy() == 0))
+
 
 if __name__ == "__main__":
   absltest.main()

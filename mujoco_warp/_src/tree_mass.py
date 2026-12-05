@@ -24,6 +24,7 @@ import warp as wp
 from mujoco_warp._src import mass64
 from mujoco_warp._src import mass_f64
 from mujoco_warp._src.types import ObjType
+from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import vec10
 from mujoco_warp._src.warp_util import cache_kernel
 
@@ -62,6 +63,7 @@ class Workspace:
   source_scale: wp.array
   joint_armature: wp.array
   tendon_armature: wp.array
+  tendon_has_armature: wp.array
   bar: wp.array
   gain: wp.array
   transition: wp.array
@@ -83,6 +85,15 @@ class Workspace:
 
 def _rank_sources(mjm, actuator_dofs, mass_parent):
   """Return exact rank terms, including the ancestor-masked tendon armature."""
+  import mujoco
+
+  tendon_has_armature = [float(mjm.tendon_armature[t]) != 0.0 for t in range(mjm.ntendon)]
+  for a in range(mjm.nactuator):
+    if int(mjm.actuator_trntype[a]) == int(mujoco.mjtTrn.mjTRN_TENDON):
+      tid = int(mjm.actuator_trnid[a, 0])
+      if 0 <= tid < mjm.ntendon:
+        tendon_has_armature[tid] = True
+
   sources = []
   for t in range(mjm.ntendon):
     start = int(mjm.ten_J_rowadr[t])
@@ -91,6 +102,9 @@ def _rank_sources(mjm, actuator_dofs, mass_parent):
     if not jac:
       continue
     sources.append((0, t, 1, jac))  # effective tendon damping and stiffness
+
+    if not tendon_has_armature[t]:
+      continue
 
     # M stores tendon armature only at ancestor-related pairs. For a tree,
     # the sum of root-to-leaf outer products minus (children-1) outer products
@@ -121,7 +135,7 @@ def _rank_sources(mjm, actuator_dofs, mass_parent):
     if len(dofs) > 1:
       # -2 marks an actuator moment, whose sparse row addresses are dynamic.
       sources.append((2, actuator, 1, {dof: -2 for dof in dofs}))
-  return sources
+  return sources, tendon_has_armature
 
 
 def _actuator_dofs(mjm, actuator):
@@ -207,11 +221,11 @@ def create(mjm, d):
     if dofs is None:
       return None
     actuator_dofs.append(sorted(set(int(j) for j in dofs)))
-  sources = _rank_sources(mjm, actuator_dofs, mass_parent)
+  sources, tendon_has_armature = _rank_sources(mjm, actuator_dofs, mass_parent)
   rank = len(sources)
   # A warp's dense suffix solve uses this much shared memory. CUDA devices
   # provide at least 48 KiB per block; larger ranks use the standard factor.
-  if not rank or 8 * (rank * rank + 3 * rank) + 4 > 48 * 1024:
+  if rank and 8 * (rank * rank + 3 * rank) + 4 > 48 * 1024:
     return None
 
   n, nb = mjm.nv, mjm.nbody
@@ -313,7 +327,7 @@ def create(mjm, d):
     ints(act_ptr), ints(act_id), ints(colptr), ints(mrow[perm]), ints(perm), ints(mrow),
     ints(active), ints(active_index), ints(inv_map), ints(selected), ints(selected_ptr), ints(jac_map.ravel()),
     ints([s[0] for s in sources]), ints([s[1] for s in sources]), ints([s[2] for s in sources]),
-    doubles(n), doubles(mjm.ntendon),
+    doubles(n), doubles(mjm.ntendon), ints([int(x) for x in tendon_has_armature]),
     doubles(nb * 36), doubles(nb * 36), doubles(nb * 36), doubles(nb * 36), doubles(nb * 36),
     doubles((1, n)), wp.zeros(nb, dtype=int, device=device),
     doubles(log_depth * nb * 36), doubles((1, nnz)),
@@ -327,19 +341,24 @@ def _armatures(
   jnt_actuatorid: wp.array[int], dof_jntid: wp.array[int], dof_armature: wp.array2d[float],
   tendon_actuatorid: wp.array[int], tendon_armature: wp.array2d[float],
   trntype: wp.array[int], trnid: wp.array[wp.vec2i], actuator_armature: wp.array2d[float],
-  actuator_gear: wp.array2d[wp.spatial_vector], joint_out: wp.array[wp.float64],
-  tendon_out: wp.array[wp.float64],
+  actuator_gear: wp.array2d[wp.spatial_vector], tendon_has_armature: wp.array[int],
+  joint_out: wp.array[wp.float64], tendon_out: wp.array[wp.float64], bad_body: wp.array[int],
 ):
   i = wp.tid()
+  if i == 0:
+    bad_body[0] = 0
   if i < dof_jntid.shape[0]:
     j = dof_jntid[i]
     joint_out[i] = wp.float64(dof_armature[0, i]) + mass_f64._actuator_armature(
       trntype, trnid, actuator_armature, actuator_gear, 0, int(ObjType.JOINT), j, jnt_actuatorid[j],
     )
   if i < tendon_actuatorid.shape[0]:
-    tendon_out[i] = wp.float64(tendon_armature[0, i]) + mass_f64._actuator_armature(
+    arm = wp.float64(tendon_armature[0, i]) + mass_f64._actuator_armature(
       trntype, trnid, actuator_armature, actuator_gear, 0, int(ObjType.TENDON), i, tendon_actuatorid[i],
     )
+    tendon_out[i] = arm
+    if arm != wp.float64(0.0) and tendon_has_armature[i] == 0:
+      wp.atomic_or(bad_body, 0, 1)
 
 
 @wp.func_native(snippet='''
@@ -393,7 +412,12 @@ def _armatures(
  }
  __syncwarp();
  for(int k=d-1;k>=0;--k) {
-   if(lane==0) {double p=D[k*6+k]; if(!(p>0.0) || !isfinite(p))err[node]=1; D[k*6+k]=1.0/p;outD[first+k]=1.0/p;}
+   if(lane==0) {
+     double p=D[k*6+k];
+     double inv=(p>0.0 && isfinite(p)) ? (1.0/p) : 0.0;
+     if(!(inv>0.0) || !isfinite(inv)) {err[node]=1; inv=1.0;}
+     D[k*6+k]=inv; outD[first+k]=inv;
+   }
    __syncwarp();
    if(lane<k) LL[k*6+lane]=D[k*6+lane]*D[k*6+k];
    __syncwarp();
@@ -588,9 +612,9 @@ def _rank_solve(rank: int):
    if(lane==0) {{
      int pivot=k;double best=fabs(M[k*R+k]);
      for(int r=k+1;r<R;++r){{double v=fabs(M[r*R+k]);if(v>best){{best=v;pivot=r;}}}}
-     if(!(best>0.0) || !isfinite(best))failure=1;
      if(pivot!=k) {{for(int c=k;c<R;++c){{double x=M[k*R+c];M[k*R+c]=M[pivot*R+c];M[pivot*R+c]=x;}}
        double x=rhs[k];rhs[k]=rhs[pivot];rhs[pivot]=x;}}
+     if(!(best>0.0) || !isfinite(best)) {{failure=1; M[k*R+k]=1.0;}}
    }}
    __syncwarp();
    for(int r=lane;r<R;r+=32)if(r>k)fac[r]=M[r*R+k]/M[k*R+k];
@@ -600,9 +624,17 @@ def _rank_solve(rank: int):
    __syncwarp();
  }}
  if(lane==0){{
-   for(int r=R-1;r>=0;--r){{double v=rhs[r];for(int c=r+1;c<R;++c)v-=M[r*R+c]*answer[c];answer[r]=v/M[r*R+r];}}
+   for(int r=R-1;r>=0;--r){{
+     double v=rhs[r];for(int c=r+1;c<R;++c)v-=M[r*R+c]*answer[c];
+     double piv=M[r*R+r];
+     if(!(fabs(piv)>0.0) || !isfinite(piv)){{failure=1;answer[r]=0.0;}}
+     else {{double a_r=v/piv; if(!isfinite(a_r)){{failure=1;a_r=0.0;}} answer[r]=a_r;}}
+   }}
    double v=0.0;for(int r=0;r<R;++r)v+=z[index*R+r]*answer[r];
-   dd[index]=d[index]/(1.0+d[index]*v);errors[row]=failure;
+   double denom=1.0+d[index]*v;
+   double inv_d=(denom>0.0 && isfinite(denom)) ? (d[index]/denom) : 0.0;
+   if(!(inv_d>0.0) || !isfinite(inv_d)){{failure=1;inv_d=(d[index]>0.0 && isfinite(d[index])) ? d[index] : 1.0;}}
+   dd[index]=inv_d;errors[row]=failure;
  }}
  __syncwarp();
  for(int r=lane;r<R;r+=32)co[row*R+r]=answer[r];
@@ -668,14 +700,46 @@ def _factor_diagonal(rowadr: wp.array[int], rownnz: wp.array[int], diag: wp.arra
   factor[0, rowadr[i] + rownnz[i] - 1] = wp.float64(1.0) / diag[0, i]
 
 
+@cache_kernel
+def _report_pivot_errors(warn_overflow: int):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    nbody: int,
+    active_count: int,
+    bad_body: wp.array[int],
+    bad_rank: wp.array[int],
+    overflow: wp.array[int],
+  ):
+    i = wp.tid()
+    body_bad = 0
+    if i < nbody:
+      body_bad = int(bad_body[i] != 0)
+    rank_bad = 0
+    if i < active_count:
+      rank_bad = int(bad_rank[i] != 0)
+    if body_bad != 0 or rank_bad != 0:
+      prev = wp.atomic_or(overflow, 0, wp.static(int(OverflowType.NEWTON_REFINEMENT)))
+      if wp.static(bool(warn_overflow & OverflowType.NEWTON_REFINEMENT)):
+        if (prev & wp.static(int(OverflowType.NEWTON_REFINEMENT))) == 0:
+          wp.printf(
+            "TreeMass factorization failed (bad_body=%d, bad_rank=%d at idx=%d). "
+            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NEWTON_REFINEMENT (or = 0 for all)\n",
+            body_bad,
+            rank_bad,
+            i,
+          )
+
+  return kernel
+
+
 def factor(m, d, factor, diag):
   """Construct the coupled factor and its inverse in the production CSR order."""
   w = d._tree_mass_workspace
   wp.launch(
     _armatures, dim=max(m.nv, m.ntendon),
     inputs=[m.jnt_actuatorid, m.dof_jntid, m.dof_armature, m.tendon_actuatorid, m.tendon_armature,
-            m.actuator_trntype, m.actuator_trnid, m.actuator_armature, m.actuator_gear],
-    outputs=[w.joint_armature, w.tendon_armature],
+            m.actuator_trntype, m.actuator_trnid, m.actuator_armature, m.actuator_gear, w.tendon_has_armature],
+    outputs=[w.joint_armature, w.tendon_armature, w.bad_body],
   )
   for start, count in w.levels:
     wp.launch(_body_level, dim=(count, 32), inputs=[start, w.group_ptr, w.group_body, m.body_dofnum, m.body_dofadr,
@@ -690,28 +754,36 @@ def factor(m, d, factor, diag):
   wp.launch(_base_inverse, dim=w.base_inverse.shape[1], inputs=[m.nbody, w.log_depth, w.m_row, m.M_colind,
             m.dof_bodyid, m.body_dofadr, m.body_parentid, w.depth, w.up, w.prefix, w.gain,
             w.local_inverse, w.projected], outputs=[w.base_inverse])
-  wp.launch(_jacobian, dim=(m.nv, w.rank), inputs=[w.rank, w.jac_map, w.source_kind, w.source_id, w.source_scale,
-            d.ten_J, d.efm_ts, w.tendon_armature, d.efm_as, d.actuator_moment, d.moment_rownnz,
-            d.moment_rowadr, d.moment_colind], outputs=[w.jac, w.scale])
-  wp.launch(_transform, dim=(m.nv, w.rank), inputs=[w.m_colptr, w.m_colrow, w.m_perm, w.base_inverse, w.jac],
-            outputs=[w.transformed])
-  shape = (w.active_count, w.rank, w.rank)
-  wp.launch(_suffix_init, dim=shape, inputs=[w.active, w.transformed, w.diagonal], outputs=[w.sums0])
-  source, target, stride = w.sums0, w.sums1, 1
-  while stride < w.active_count:
-    wp.launch(_suffix_scan, dim=shape, inputs=[stride, w.active_count, source], outputs=[target])
-    source, target = target, source
-    stride *= 2
   wp.copy(diag, w.diagonal)
-  wp.launch(_rank_solve(w.rank), dim=(w.active_count, 32), inputs=[w.active_count, w.active, w.transformed, source,
-            w.diagonal, w.scale], outputs=[w.coefficients, diag, w.bad_rank], block_dim=32)
-  wp.launch(_row_prefix, dim=(m.nv, w.rank), inputs=[m.M_rowadr, m.M_rownnz, m.M_colind, w.base_inverse, w.diagonal,
-            w.transformed, w.selected_ptr, w.selected, m.efm_qH_colind], outputs=[w.row_sums])
   wp.launch(_inverse_init, dim=d.efm_inverse64.shape[1], inputs=[w.inverse_map, w.base_inverse], outputs=[d.efm_inverse64])
-  wp.launch(_inverse_correct, dim=w.correction_count, inputs=[w.rank, w.selected, m.efm_qH_colind, w.active_index,
-            w.row_sums, w.coefficients], outputs=[d.efm_inverse64])
+  if w.rank > 0:
+    wp.launch(_jacobian, dim=(m.nv, w.rank), inputs=[w.rank, w.jac_map, w.source_kind, w.source_id, w.source_scale,
+              d.ten_J, d.efm_ts, w.tendon_armature, d.efm_as, d.actuator_moment, d.moment_rownnz,
+              d.moment_rowadr, d.moment_colind], outputs=[w.jac, w.scale])
+    wp.launch(_transform, dim=(m.nv, w.rank), inputs=[w.m_colptr, w.m_colrow, w.m_perm, w.base_inverse, w.jac],
+              outputs=[w.transformed])
+    shape = (w.active_count, w.rank, w.rank)
+    wp.launch(_suffix_init, dim=shape, inputs=[w.active, w.transformed, w.diagonal], outputs=[w.sums0])
+    source, target, stride = w.sums0, w.sums1, 1
+    while stride < w.active_count:
+      wp.launch(_suffix_scan, dim=shape, inputs=[stride, w.active_count, source], outputs=[target])
+      source, target = target, source
+      stride *= 2
+    wp.launch(_rank_solve(w.rank), dim=(w.active_count, 32), inputs=[w.active_count, w.active, w.transformed, source,
+              w.diagonal, w.scale], outputs=[w.coefficients, diag, w.bad_rank], block_dim=32)
+    if w.correction_count > 0:
+      wp.launch(_row_prefix, dim=(m.nv, w.rank), inputs=[m.M_rowadr, m.M_rownnz, m.M_colind, w.base_inverse, w.diagonal,
+                w.transformed, w.selected_ptr, w.selected, m.efm_qH_colind], outputs=[w.row_sums])
+      wp.launch(_inverse_correct, dim=w.correction_count, inputs=[w.rank, w.selected, m.efm_qH_colind, w.active_index,
+                w.row_sums, w.coefficients], outputs=[d.efm_inverse64])
   offsets = m.efm_inverse_offsets_host
   for start, end in zip(offsets[:-1], offsets[1:]):
     wp.launch_tiled(mass64._inverse_build, dim=end - start, inputs=[start, m.efm_inverse_groups, m.efm_qH_rowadr,
                     m.efm_qH_rownnz, m.efm_qH_colind, d.efm_inverse64], outputs=[factor], block_dim=128)
   wp.launch(_factor_diagonal, dim=m.nv, inputs=[m.efm_qH_rowadr, m.efm_qH_rownnz, diag], outputs=[factor])
+  wp.launch(
+    _report_pivot_errors(int(m.opt.warn_overflow)),
+    dim=max(m.nbody, w.active_count),
+    inputs=[m.nbody, w.active_count, w.bad_body, w.bad_rank],
+    outputs=[d.overflow],
+  )
