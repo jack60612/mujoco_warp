@@ -914,6 +914,55 @@ def mul_m_indices(entry: wp.uint64):
   return wp.int32(entry), wp.int32(entry >> wp.uint64(32))
 
 
+@wp.func_native(snippet="""
+  float sum = value;
+#if defined(__CUDA_ARCH__)
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffffu, sum, offset);
+  }
+#endif
+  return sum;
+""")
+def _warp_sum_f32(value: float) -> float:
+  ...
+
+
+@cache_kernel
+def mul_m_warp_kernel(check_skip: bool):
+  @wp.kernel(module="unique", grid_stride=False)
+  def _mul_m_warp(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    M_in: wp.array2d[float],
+    # In:
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    # Out:
+    res: wp.array2d[float],
+  ):
+    """Sparse matmul: one warp per DOF, coalesced gather + warp reduction."""
+    worldid, dofid, lane = wp.tid()
+
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+
+    acc = float(0.0)
+    start = M_mulm_rowadr[dofid]
+    end = M_mulm_rowadr[dofid + 1]
+    for k in range(start + lane, end, 32):
+      col, madr = mul_m_indices(M_mulm_entry[k])
+      acc += M_in[worldid, madr] * vec[worldid, col]
+
+    acc = _warp_sum_f32(acc)
+    if lane == 0:
+      res[worldid, dofid] = acc
+
+  return _mul_m_warp
+
+
 @cache_kernel
 def mul_m_kernel(check_skip: bool):
   @wp.kernel(module="unique", grid_stride=False)
@@ -1008,6 +1057,14 @@ def mul_m(
       dim=(d.nworld, m.nv),
       inputs=[M, vec, skip],
       outputs=[res],
+    )
+  elif M.device.is_cuda and m.nv >= 128:
+    wp.launch(
+      mul_m_warp_kernel(check_skip),
+      dim=(d.nworld, m.nv, 32),
+      inputs=[m.M_mulm_rowadr, m.M_mulm_entry, M, vec, skip],
+      outputs=[res],
+      block_dim=128,
     )
   else:
     wp.launch(
