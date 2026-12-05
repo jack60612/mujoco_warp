@@ -63,6 +63,7 @@ class Workspace:
   source_scale: wp.array
   joint_armature: wp.array
   tendon_armature: wp.array
+  tendon_has_armature: wp.array
   bar: wp.array
   gain: wp.array
   transition: wp.array
@@ -84,6 +85,15 @@ class Workspace:
 
 def _rank_sources(mjm, actuator_dofs, mass_parent):
   """Return exact rank terms, including the ancestor-masked tendon armature."""
+  import mujoco
+
+  tendon_has_armature = [float(mjm.tendon_armature[t]) != 0.0 for t in range(mjm.ntendon)]
+  for a in range(mjm.nactuator):
+    if int(mjm.actuator_trntype[a]) == int(mujoco.mjtTrn.mjTRN_TENDON):
+      tid = int(mjm.actuator_trnid[a, 0])
+      if 0 <= tid < mjm.ntendon:
+        tendon_has_armature[tid] = True
+
   sources = []
   for t in range(mjm.ntendon):
     start = int(mjm.ten_J_rowadr[t])
@@ -92,6 +102,9 @@ def _rank_sources(mjm, actuator_dofs, mass_parent):
     if not jac:
       continue
     sources.append((0, t, 1, jac))  # effective tendon damping and stiffness
+
+    if not tendon_has_armature[t]:
+      continue
 
     # M stores tendon armature only at ancestor-related pairs. For a tree,
     # the sum of root-to-leaf outer products minus (children-1) outer products
@@ -122,7 +135,7 @@ def _rank_sources(mjm, actuator_dofs, mass_parent):
     if len(dofs) > 1:
       # -2 marks an actuator moment, whose sparse row addresses are dynamic.
       sources.append((2, actuator, 1, {dof: -2 for dof in dofs}))
-  return sources
+  return sources, tendon_has_armature
 
 
 def _actuator_dofs(mjm, actuator):
@@ -208,7 +221,7 @@ def create(mjm, d):
     if dofs is None:
       return None
     actuator_dofs.append(sorted(set(int(j) for j in dofs)))
-  sources = _rank_sources(mjm, actuator_dofs, mass_parent)
+  sources, tendon_has_armature = _rank_sources(mjm, actuator_dofs, mass_parent)
   rank = len(sources)
   # A warp's dense suffix solve uses this much shared memory. CUDA devices
   # provide at least 48 KiB per block; larger ranks use the standard factor.
@@ -314,7 +327,7 @@ def create(mjm, d):
     ints(act_ptr), ints(act_id), ints(colptr), ints(mrow[perm]), ints(perm), ints(mrow),
     ints(active), ints(active_index), ints(inv_map), ints(selected), ints(selected_ptr), ints(jac_map.ravel()),
     ints([s[0] for s in sources]), ints([s[1] for s in sources]), ints([s[2] for s in sources]),
-    doubles(n), doubles(mjm.ntendon),
+    doubles(n), doubles(mjm.ntendon), ints([int(x) for x in tendon_has_armature]),
     doubles(nb * 36), doubles(nb * 36), doubles(nb * 36), doubles(nb * 36), doubles(nb * 36),
     doubles((1, n)), wp.zeros(nb, dtype=int, device=device),
     doubles(log_depth * nb * 36), doubles((1, nnz)),
@@ -328,19 +341,24 @@ def _armatures(
   jnt_actuatorid: wp.array[int], dof_jntid: wp.array[int], dof_armature: wp.array2d[float],
   tendon_actuatorid: wp.array[int], tendon_armature: wp.array2d[float],
   trntype: wp.array[int], trnid: wp.array[wp.vec2i], actuator_armature: wp.array2d[float],
-  actuator_gear: wp.array2d[wp.spatial_vector], joint_out: wp.array[wp.float64],
-  tendon_out: wp.array[wp.float64],
+  actuator_gear: wp.array2d[wp.spatial_vector], tendon_has_armature: wp.array[int],
+  joint_out: wp.array[wp.float64], tendon_out: wp.array[wp.float64], bad_body: wp.array[int],
 ):
   i = wp.tid()
+  if i == 0:
+    bad_body[0] = 0
   if i < dof_jntid.shape[0]:
     j = dof_jntid[i]
     joint_out[i] = wp.float64(dof_armature[0, i]) + mass_f64._actuator_armature(
       trntype, trnid, actuator_armature, actuator_gear, 0, int(ObjType.JOINT), j, jnt_actuatorid[j],
     )
   if i < tendon_actuatorid.shape[0]:
-    tendon_out[i] = wp.float64(tendon_armature[0, i]) + mass_f64._actuator_armature(
+    arm = wp.float64(tendon_armature[0, i]) + mass_f64._actuator_armature(
       trntype, trnid, actuator_armature, actuator_gear, 0, int(ObjType.TENDON), i, tendon_actuatorid[i],
     )
+    tendon_out[i] = arm
+    if arm != wp.float64(0.0) and tendon_has_armature[i] == 0:
+      wp.atomic_or(bad_body, 0, 1)
 
 
 @wp.func_native(snippet='''
@@ -720,8 +738,8 @@ def factor(m, d, factor, diag):
   wp.launch(
     _armatures, dim=max(m.nv, m.ntendon),
     inputs=[m.jnt_actuatorid, m.dof_jntid, m.dof_armature, m.tendon_actuatorid, m.tendon_armature,
-            m.actuator_trntype, m.actuator_trnid, m.actuator_armature, m.actuator_gear],
-    outputs=[w.joint_armature, w.tendon_armature],
+            m.actuator_trntype, m.actuator_trnid, m.actuator_armature, m.actuator_gear, w.tendon_has_armature],
+    outputs=[w.joint_armature, w.tendon_armature, w.bad_body],
   )
   for start, count in w.levels:
     wp.launch(_body_level, dim=(count, 32), inputs=[start, w.group_ptr, w.group_body, m.body_dofnum, m.body_dofadr,
