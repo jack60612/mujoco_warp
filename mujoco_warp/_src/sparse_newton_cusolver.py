@@ -167,7 +167,10 @@ class Solver:
     self.handle = self.backend.handle
     self.worlds = worlds
     self.capacity = capacity
-    self.buckets = sorted({min(capacity, n) for n in (1024, 2048, 4096, capacity)})
+    self.buckets = sorted({
+      min(capacity, n)
+      for n in (256, 512, 640, 768, 832, 896, 960, 1024, 1152, 1280, 1536, 2048, 4096, capacity)
+    })
     self.matrix = wp.empty((worlds * capacity * capacity,), dtype=wp.float32)
     self.rhs = wp.empty((worlds, capacity), dtype=wp.float32)
     self.original = wp.empty((worlds, capacity), dtype=wp.float64)
