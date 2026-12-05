@@ -3021,7 +3021,7 @@ def make_data(
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
     newton_row_capacity: Sparse Newton workspace rows per world; defaults to
-                         min(njmax, nv, 2048). Exceeding it sets NEWTON_ROWS.
+                         min(njmax, 2048) when nv > 0. Exceeding it sets NEWTON_ROWS.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -3045,7 +3045,7 @@ def make_data(
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
   if newton_row_capacity is None:
-    newton_row_capacity = min(njmax, mjm.nv, 2048)
+    newton_row_capacity = min(njmax, 2048) if mjm.nv else 0
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
     raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
 
@@ -3258,7 +3258,7 @@ def put_data(
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
     newton_row_capacity: Sparse Newton workspace rows per world; defaults to
-                         min(njmax, nv, 2048). Exceeding it sets NEWTON_ROWS.
+                         min(njmax, 2048) when nv > 0. Exceeding it sets NEWTON_ROWS.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -3285,7 +3285,7 @@ def put_data(
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
   if newton_row_capacity is None:
-    newton_row_capacity = min(njmax, mjm.nv, 2048)
+    newton_row_capacity = min(njmax, 2048) if mjm.nv else 0
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
     raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
 

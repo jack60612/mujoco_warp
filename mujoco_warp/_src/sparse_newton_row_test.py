@@ -140,11 +140,13 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
     with pytest.raises(ValueError, match="newton_row_capacity"):
       mjw.make_data(large, njmax=16, newton_row_capacity=0)
     wide = mjw.make_data(large, nconmax=4, njmax=2050, njmax_nnz=128)
-    assert wide.newton_row_capacity == large.nv
+    assert wide.newton_row_capacity == 2048
+    medium = mjw.make_data(large, nconmax=4, njmax=large.nv + 64, njmax_nnz=128)
+    assert medium.newton_row_capacity == large.nv + 64
     override = mjw.make_data(large, nconmax=4, njmax=2050, njmax_nnz=128, newton_row_capacity=2050)
     assert override.newton_row_capacity == 2050
     imported = mjw.put_data(large, reference, nconmax=4, njmax=2050, njmax_nnz=128)
-    assert imported.newton_row_capacity == large.nv
+    assert imported.newton_row_capacity == 2048
     over_2048 = _model(2050)
     default_limit = mjw.make_data(over_2048, nconmax=4, njmax=2050, njmax_nnz=128)
     assert default_limit.newton_row_capacity == 2048
