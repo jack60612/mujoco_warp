@@ -21,8 +21,8 @@ import warp as wp
 from mujoco_warp._src import types
 from mujoco_warp._src.types import OverflowType
 
-# Preserve the production large-model row-space and inverse threshold.
-MIN_ROW_NEWTON_NV = 1024
+# Preserve the production medium/large-model row-space and inverse threshold.
+MIN_ROW_NEWTON_NV = 256
 
 
 def use_row_newton(m: types.Model, d: types.Data) -> bool:
