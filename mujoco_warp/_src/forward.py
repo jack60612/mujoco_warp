@@ -2941,7 +2941,10 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     island.island(m, d)
   smooth.transmission(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_build(m, d)
+    if sleep_enabled and m.nmocap == 0 and m.nflex == 0 and d.nworld == 1 and m.opt.graph_conditional:
+      wp.capture_if(d.ntree_awake, on_true=derivative.eff_build, m=m, d=d)
+    else:
+      derivative.eff_build(m, d)
 
 
 @wp.kernel
@@ -3003,27 +3006,69 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
   ``fwd_position``. Keep it false when equality waking may have changed the active trees.
   """
-  wp.launch(
-    _actuator_velocity,
-    dim=(d.nworld, m.nactuator),
-    inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
-    outputs=[d.actuator_velocity],
-  )
+  def _run_velocity():
+    wp.launch(
+      _actuator_velocity,
+      dim=(d.nworld, m.nactuator),
+      inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
+      outputs=[d.actuator_velocity],
+    )
 
-  wp.launch(
-    _tendon_velocity,
-    dim=(d.nworld, m.ntendon),
-    inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d.ten_J],
-    outputs=[d.ten_velocity],
-  )
+    wp.launch(
+      _tendon_velocity,
+      dim=(d.nworld, m.ntendon),
+      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d.ten_J],
+      outputs=[d.ten_velocity],
+    )
 
-  if not skip_com_vel:
-    smooth.com_vel(m, d)
-  passive.passive(m, d)
-  smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
-  smooth.tendon_bias(m, d, d.qfrc_bias)
-  if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_shift(m, d)
+    if not skip_com_vel:
+      smooth.com_vel(m, d)
+    passive.passive(m, d)
+    smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
+    smooth.tendon_bias(m, d, d.qfrc_bias)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      derivative.eff_shift(m, d)
+
+  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  can_guard_vel = (
+    sleep_enabled
+    and m.nmocap == 0
+    and d.nworld == 1
+    and m.opt.graph_conditional
+    and m.nflex == 0
+    and not m.has_fluid
+    and not m.flg_adhesion
+    and m.callback.passive is None
+    and cfrc_int_in is None
+  )
+  if can_guard_vel:
+    # Preallocate rne scratch outside wp.capture_if so zero allocations occur inside the conditional body.
+    cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+
+    def _run_velocity_guarded():
+      wp.launch(
+        _actuator_velocity,
+        dim=(d.nworld, m.nactuator),
+        inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
+        outputs=[d.actuator_velocity],
+      )
+      wp.launch(
+        _tendon_velocity,
+        dim=(d.nworld, m.ntendon),
+        inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d.ten_J],
+        outputs=[d.ten_velocity],
+      )
+      if not skip_com_vel:
+        smooth.com_vel(m, d)
+      passive.passive(m, d)
+      smooth.rne(m, d, cfrc_int_in=cfrc_body)
+      smooth.tendon_bias(m, d, d.qfrc_bias)
+      if m.opt.integrator == IntegratorType.DISCRETE:
+        derivative.eff_shift(m, d)
+
+    wp.capture_if(d.ntree_awake, on_true=_run_velocity_guarded)
+  else:
+    _run_velocity()
 
 
 @wp.kernel

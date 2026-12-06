@@ -466,54 +466,79 @@ def _flex_edges(
 @event_scope
 def kinematics1(m: Model, d: Data):
   """Computes body poses and joint anchors and axes."""
-  wp.launch(
-    _kinematics_branch,
-    dim=(d.nworld, m.nbranch),
-    inputs=[
-      m.qpos0,
-      m.body_parentid,
-      m.body_mocapid,
-      m.body_jntnum,
-      m.body_jntadr,
-      m.body_pos,
-      m.body_quat,
-      m.jnt_type,
-      m.jnt_qposadr,
-      m.jnt_pos,
-      m.jnt_axis,
-      m.body_branches,
-      m.body_branch_start,
-      d.qpos,
-      d.mocap_pos,
-      d.mocap_quat,
-    ],
-    outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],
-  )
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+
+  def _run():
+    wp.launch(
+      _kinematics_branch,
+      dim=(d.nworld, m.nbranch),
+      inputs=[
+        m.qpos0,
+        m.body_parentid,
+        m.body_mocapid,
+        m.body_jntnum,
+        m.body_jntadr,
+        m.body_pos,
+        m.body_quat,
+        m.jnt_type,
+        m.jnt_qposadr,
+        m.jnt_pos,
+        m.jnt_axis,
+        m.body_branches,
+        m.body_branch_start,
+        d.qpos,
+        d.mocap_pos,
+        d.mocap_quat,
+      ],
+      outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],
+    )
+
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @event_scope
 def kinematics2(m: Model, d: Data):
   """Computes global body inertial frames, geoms, and sites from body poses."""
-  wp.launch(
-    _compute_body_inertial_frames,
-    dim=(d.nworld, m.nbody),
-    inputs=[m.body_ipos, m.body_iquat, d.xpos, d.xquat],
-    outputs=[d.xipos, d.xiquat],
-  )
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
 
-  wp.launch(
-    _geom_local_to_global,
-    dim=(d.nworld, m.ngeom),
-    inputs=[m.body_rootid, m.body_weldid, m.body_mocapid, m.geom_bodyid, m.geom_pos, m.geom_quat, d.xpos, d.xquat],
-    outputs=[d.geom_xpos, d.geom_xquat],
-  )
+  def _run():
+    wp.launch(
+      _compute_body_inertial_frames,
+      dim=(d.nworld, m.nbody),
+      inputs=[m.body_ipos, m.body_iquat, d.xpos, d.xquat],
+      outputs=[d.xipos, d.xiquat],
+    )
 
-  wp.launch(
-    _site_local_to_global,
-    dim=(d.nworld, m.nsite),
-    inputs=[m.site_bodyid, m.site_pos, m.site_quat, d.xpos, d.xquat],
-    outputs=[d.site_xpos, d.site_xquat],
-  )
+    wp.launch(
+      _geom_local_to_global,
+      dim=(d.nworld, m.ngeom),
+      inputs=[
+        m.body_rootid,
+        m.body_weldid,
+        m.body_mocapid,
+        m.geom_bodyid,
+        m.geom_pos,
+        m.geom_quat,
+        d.xpos,
+        d.xquat,
+      ],
+      outputs=[d.geom_xpos, d.geom_xquat],
+    )
+
+    wp.launch(
+      _site_local_to_global,
+      dim=(d.nworld, m.nsite),
+      inputs=[m.site_bodyid, m.site_pos, m.site_quat, d.xpos, d.xquat],
+      outputs=[d.site_xpos, d.site_xquat],
+    )
+
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @event_scope
@@ -1113,39 +1138,56 @@ def com_pos(m: Model, d: Data):
   positions over each subtree, divides by total mass, and computes composite inertias and motion
   degrees of freedom in the subtree CoM frame.
   """
-  wp.launch(
-    _subtree_com,
-    dim=(d.nworld, m.nbody),
-    inputs=[m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos],
-    outputs=[d.subtree_com],
-  )
-  if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
-    wp.launch_tiled(
-      _subtree_com_world_tiled,
-      dim=d.nworld,
-      inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1]],
-      outputs=[d.subtree_com],
-      block_dim=WORLD_SUM_BLOCK,
-    )
-  else:
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+
+  def _run():
     wp.launch(
-      _subtree_com_world,
-      dim=d.nworld,
-      inputs=[m.nbody, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.subtree_com],
+      _subtree_com,
+      dim=(d.nworld, m.nbody),
+      inputs=[m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos],
       outputs=[d.subtree_com],
     )
-  wp.launch(
-    _cinert,
-    dim=(d.nworld, m.nbody),
-    inputs=[m.body_rootid, m.body_mass, m.body_inertia, d.xipos, d.xiquat, d.subtree_com],
-    outputs=[d.cinert],
-  )
-  wp.launch(
-    _cdof,
-    dim=(d.nworld, m.njnt),
-    inputs=[m.body_rootid, m.jnt_type, m.jnt_dofadr, m.jnt_bodyid, d.xquat, d.xanchor, d.xaxis, d.subtree_com],
-    outputs=[d.cdof],
-  )
+    if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
+      wp.launch_tiled(
+        _subtree_com_world_tiled,
+        dim=d.nworld,
+        inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1]],
+        outputs=[d.subtree_com],
+        block_dim=WORLD_SUM_BLOCK,
+      )
+    else:
+      wp.launch(
+        _subtree_com_world,
+        dim=d.nworld,
+        inputs=[m.nbody, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.subtree_com],
+        outputs=[d.subtree_com],
+      )
+    wp.launch(
+      _cinert,
+      dim=(d.nworld, m.nbody),
+      inputs=[m.body_rootid, m.body_mass, m.body_inertia, d.xipos, d.xiquat, d.subtree_com],
+      outputs=[d.cinert],
+    )
+    wp.launch(
+      _cdof,
+      dim=(d.nworld, m.njnt),
+      inputs=[
+        m.body_rootid,
+        m.jnt_type,
+        m.jnt_dofadr,
+        m.jnt_bodyid,
+        d.xquat,
+        d.xanchor,
+        d.xaxis,
+        d.subtree_com,
+      ],
+      outputs=[d.cdof],
+    )
+
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @wp.func
@@ -3304,25 +3346,32 @@ def com_vel(m: Model, d: Data):
   derivative for each body.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
-  wp.launch(_comvel_root, dim=(d.nworld, 6), inputs=[], outputs=[d.cvel])
 
-  wp.launch(
-    _comvel_branch(enable_sleep),
-    dim=(d.nworld, m.nbranch),
-    inputs=[
-      m.body_jntnum,
-      m.body_jntadr,
-      m.body_dofadr,
-      m.body_treeid,
-      m.jnt_type,
-      m.body_branches,
-      m.body_branch_start,
-      d.qvel,
-      d.cdof,
-      d.tree_awake,
-    ],
-    outputs=[d.cvel, d.cdof_dot],
-  )
+  def _run():
+    wp.launch(_comvel_root, dim=(d.nworld, 6), inputs=[], outputs=[d.cvel])
+
+    wp.launch(
+      _comvel_branch(enable_sleep),
+      dim=(d.nworld, m.nbranch),
+      inputs=[
+        m.body_jntnum,
+        m.body_jntadr,
+        m.body_dofadr,
+        m.body_treeid,
+        m.jnt_type,
+        m.body_branches,
+        m.body_branch_start,
+        d.qvel,
+        d.cdof,
+        d.tree_awake,
+      ],
+      outputs=[d.cvel, d.cdof_dot],
+    )
+
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @cache_kernel
@@ -5630,115 +5679,122 @@ def tendon(m: Model, d: Data, wrap_geom_xpos: Optional[wp.array] = None):
   if not m.ntendon:
     return
 
-  d.ten_length.zero_()
-  d.ten_J.zero_()
-
   # Cartesian 3D points for geom wrap points
   if wrap_geom_xpos is None:
     wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
 
-  # process joint tendons
-  wp.launch(
-    _joint_tendon(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-    dim=(d.nworld, m.wrap_jnt_adr.size),
-    inputs=[
-      m.jnt_qposadr,
-      m.jnt_dofadr,
-      m.ten_J_rownnz,
-      m.ten_J_rowadr,
-      m.ten_J_colind,
-      m.wrap_objid,
-      m.wrap_prm,
-      m.tendon_jnt_adr,
-      m.wrap_jnt_adr,
-      d.qpos,
-    ],
-    outputs=[d.ten_J, d.ten_length],
-  )
+  def _run_tendon():
+    d.ten_length.zero_()
+    d.ten_J.zero_()
 
-  spatial_site = m.wrap_site_pair_adr.size > 0
-  spatial_geom = m.wrap_geom_adr.size > 0
-
-  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  # process spatial site tendons
-  wp.launch(
-    _spatial_site_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
-    dim=(d.nworld, m.wrap_site_pair_adr.size),
-    inputs=[
-      m.body_parentid,
-      m.body_rootid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.site_bodyid,
-      m.ten_J_rownnz,
-      m.ten_J_rowadr,
-      m.ten_J_colind,
-      m.wrap_objid,
-      m.tendon_site_pair_adr,
-      m.wrap_site_pair_adr,
-      m.wrap_site_pair_lca,
-      m.wrap_pulley_scale,
-      d.site_xpos,
-      d.subtree_com,
-      d.cdof,
-    ],
-    outputs=[d.ten_J, d.ten_length],
-  )
-
-  # process spatial geom tendons
-  wp.launch(
-    _spatial_geom_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
-    dim=(d.nworld, m.wrap_geom_adr.size),
-    inputs=[
-      m.body_parentid,
-      m.body_rootid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.geom_bodyid,
-      m.geom_size,
-      m.site_bodyid,
-      m.ten_J_rownnz,
-      m.ten_J_rowadr,
-      m.ten_J_colind,
-      m.wrap_type,
-      m.wrap_objid,
-      m.wrap_prm,
-      m.tendon_geom_adr,
-      m.wrap_geom_adr,
-      m.wrap_geom_lca,
-      m.wrap_pulley_scale,
-      d.geom_xpos,
-      d.geom_xquat,
-      d.site_xpos,
-      d.subtree_com,
-      d.cdof,
-    ],
-    outputs=[d.ten_J, d.ten_length, wrap_geom_xpos],
-  )
-
-  if spatial_site or spatial_geom:
-    # wrap path: count points per (world, tendon), scan per world, then write per (world, tendon)
+    # process joint tendons
     wp.launch(
-      _spatial_tendon_wrapnum,
-      dim=(d.nworld, m.ntendon),
-      inputs=[m.tendon_type, m.tendon_adr, m.tendon_num, m.wrap_type, m.tendon_geom_wrapadr, wrap_geom_xpos],
-      outputs=[d.ten_wrapnum],
-    )
-    wp.launch(_spatial_tendon_wrapadr, dim=d.nworld, inputs=[m.ntendon, d.ten_wrapnum], outputs=[d.ten_wrapadr])
-    wp.launch(
-      _spatial_tendon_wrap,
-      dim=(d.nworld, m.ntendon),
+      _joint_tendon(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+      dim=(d.nworld, m.wrap_jnt_adr.size),
       inputs=[
-        m.tendon_type,
-        m.tendon_adr,
-        m.tendon_num,
+        m.jnt_qposadr,
+        m.jnt_dofadr,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
+        m.wrap_objid,
+        m.wrap_prm,
+        m.tendon_jnt_adr,
+        m.wrap_jnt_adr,
+        d.qpos,
+      ],
+      outputs=[d.ten_J, d.ten_length],
+    )
+
+    spatial_site = m.wrap_site_pair_adr.size > 0
+    spatial_geom = m.wrap_geom_adr.size > 0
+
+    det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+    # process spatial site tendons
+    wp.launch(
+      _spatial_site_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+      dim=(d.nworld, m.wrap_site_pair_adr.size),
+      inputs=[
+        m.body_parentid,
+        m.body_rootid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.site_bodyid,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
+        m.wrap_objid,
+        m.tendon_site_pair_adr,
+        m.wrap_site_pair_adr,
+        m.wrap_site_pair_lca,
+        m.wrap_pulley_scale,
+        d.site_xpos,
+        d.subtree_com,
+        d.cdof,
+      ],
+      outputs=[d.ten_J, d.ten_length],
+    )
+
+    # process spatial geom tendons
+    wp.launch(
+      _spatial_geom_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+      dim=(d.nworld, m.wrap_geom_adr.size),
+      inputs=[
+        m.body_parentid,
+        m.body_rootid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.geom_bodyid,
+        m.geom_size,
+        m.site_bodyid,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
         m.wrap_type,
         m.wrap_objid,
-        m.tendon_geom_wrapadr,
+        m.wrap_prm,
+        m.tendon_geom_adr,
+        m.wrap_geom_adr,
+        m.wrap_geom_lca,
+        m.wrap_pulley_scale,
+        d.geom_xpos,
+        d.geom_xquat,
         d.site_xpos,
-        d.ten_wrapadr,
-        d.ten_wrapnum,
-        wrap_geom_xpos,
+        d.subtree_com,
+        d.cdof,
       ],
-      outputs=[d.wrap_obj, d.wrap_xpos],
+      outputs=[d.ten_J, d.ten_length, wrap_geom_xpos],
     )
+
+    if spatial_site or spatial_geom:
+      # wrap path: count points per (world, tendon), scan per world, then write per (world, tendon)
+      wp.launch(
+        _spatial_tendon_wrapnum,
+        dim=(d.nworld, m.ntendon),
+        inputs=[m.tendon_type, m.tendon_adr, m.tendon_num, m.wrap_type, m.tendon_geom_wrapadr, wrap_geom_xpos],
+        outputs=[d.ten_wrapnum],
+      )
+      wp.launch(_spatial_tendon_wrapadr, dim=d.nworld, inputs=[m.ntendon, d.ten_wrapnum], outputs=[d.ten_wrapadr])
+      wp.launch(
+        _spatial_tendon_wrap,
+        dim=(d.nworld, m.ntendon),
+        inputs=[
+          m.tendon_type,
+          m.tendon_adr,
+          m.tendon_num,
+          m.wrap_type,
+          m.wrap_objid,
+          m.tendon_geom_wrapadr,
+          d.site_xpos,
+          d.ten_wrapadr,
+          d.ten_wrapnum,
+          wrap_geom_xpos,
+        ],
+        outputs=[d.wrap_obj, d.wrap_xpos],
+      )
+
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run_tendon)
+  else:
+    _run_tendon()

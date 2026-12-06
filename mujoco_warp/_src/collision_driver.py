@@ -450,7 +450,13 @@ def _sap_pair_margin(npair_margin: int, npair_gap: int):
 
 
 @cache_kernel
-def _sap_project(opt_broadphase: int, ngeom_dataid: int, ngeom_pair_margin: int, check_woke: bool = False):
+def _sap_project(
+  opt_broadphase: int,
+  ngeom_dataid: int,
+  ngeom_pair_margin: int,
+  check_woke: bool = False,
+  skip_asleep: bool = False,
+):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def sap_project(
     # Model:
@@ -463,6 +469,7 @@ def _sap_project(opt_broadphase: int, ngeom_dataid: int, ngeom_pair_margin: int,
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     nworld_in: int,
+    ntree_awake_in: wp.array[int],
     # In:
     direction_in: wp.vec3,
     geom_pair_margin_in: wp.array2d[float],
@@ -471,16 +478,24 @@ def _sap_project(opt_broadphase: int, ngeom_dataid: int, ngeom_pair_margin: int,
     projection_lower_out: wp.array2d[float],
     projection_upper_out: wp.array2d[float],
     sort_index_out: wp.array2d[int],
-    segmented_index_out: wp.array[int],
+    segmented_start_out: wp.array[int],
+    segmented_end_out: wp.array[int],
   ):
     worldid, geomid = wp.tid()
+
+    if wp.static(skip_asleep):
+      if ntree_awake_in[worldid] == 0:
+        if wp.static(opt_broadphase == BroadphaseType.SAP_SEGMENTED):
+          if geomid == 0:
+            segmented_start_out[worldid] = worldid * ngeom
+            segmented_end_out[worldid] = worldid * ngeom
+        return
 
     sort_index_out[worldid, geomid] = geomid
     if wp.static(opt_broadphase == BroadphaseType.SAP_SEGMENTED):
       if geomid == 0:
-        segmented_index_out[worldid] = worldid * ngeom
-        if worldid == nworld_in - 1:
-          segmented_index_out[nworld_in] = nworld_in * ngeom
+        segmented_start_out[worldid] = worldid * ngeom
+        segmented_end_out[worldid] = (worldid + 1) * ngeom
 
     if wp.static(check_woke):
       if woke_in[0] == 0:
@@ -516,6 +531,32 @@ def _sap_project(opt_broadphase: int, ngeom_dataid: int, ngeom_pair_margin: int,
       projection_upper_out[worldid, geomid] = MJ_MAXVAL
 
   return sap_project
+
+
+@cache_kernel
+def _sap_range_sleep():
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # In:
+    n: int,
+    lower_in: wp.array2d[float],
+    upper_in: wp.array2d[float],
+    sort_index_in: wp.array2d[int],
+    ntree_awake_in: wp.array[int],
+    # Out:
+    range_out: wp.array2d[int],
+  ):
+    worldid, sortedid = wp.tid()
+    if ntree_awake_in[worldid] == 0:
+      range_out[worldid, sortedid] = 0
+      return
+    idx = sort_index_in[worldid, sortedid]
+    upper = upper_in[worldid, idx]
+    limit = sap_binary_search(lower_in[worldid], upper, sortedid + 1, n)
+    limit = wp.min(n - 1, limit)
+    range_out[worldid, sortedid] = limit - sortedid
+
+  return kernel
 
 
 def _skip_sleep_pair(incremental: bool):
@@ -896,22 +937,26 @@ def sap_broadphase(
     sort_index = wp.empty((d.nworld, m.ngeom, 2), dtype=int)
     range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
     cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
-    segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
+    seg_len = d.nworld if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0
+    segmented_start = wp.empty(seg_len, dtype=int)
+    segmented_end = wp.empty(seg_len, dtype=int)
 
     # largest margin + gap of the explicit contact pairs containing each geom, per world only if the
     # pair margins or gaps are batched
     npair_margin, npair_gap = m.pair_margin.shape[0], m.pair_gap.shape[0]
     ngeom_pair_margin = d.nworld if max(npair_margin, npair_gap) > 1 else 1
     geom_pair_margin = wp.zeros((ngeom_pair_margin, m.ngeom), dtype=float)
-    wp.launch(
-      _sap_pair_margin(npair_margin, npair_gap),
-      dim=(ngeom_pair_margin, m.npair),
-      inputs=[m.pair_geom1, m.pair_geom2, m.pair_margin, m.pair_gap],
-      outputs=[geom_pair_margin],
-    )
+    if m.npair > 0:
+      wp.launch(
+        _sap_pair_margin(npair_margin, npair_gap),
+        dim=(ngeom_pair_margin, m.npair),
+        inputs=[m.pair_geom1, m.pair_geom2, m.pair_margin, m.pair_gap],
+        outputs=[geom_pair_margin],
+      )
 
+    skip_asleep = enable_sleep and not incremental and m.nmocap == 0 and m.opt.broadphase == BroadphaseType.SAP_SEGMENTED
     wp.launch(
-      kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0], ngeom_pair_margin, check_woke),
+      kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0], ngeom_pair_margin, check_woke, skip_asleep),
       dim=(d.nworld, m.ngeom),
       inputs=[
         m.ngeom,
@@ -922,6 +967,7 @@ def sap_broadphase(
         m.geom_gap,
         d.geom_xpos,
         d.nworld,
+        d.ntree_awake,
         direction,
         geom_pair_margin,
         woke_in,
@@ -930,7 +976,8 @@ def sap_broadphase(
         projection_lower.reshape((-1, m.ngeom)),
         projection_upper,
         sort_index.reshape((-1, m.ngeom)),
-        segmented_index,
+        segmented_start,
+        segmented_end,
       ],
     )
 
@@ -944,15 +991,33 @@ def sap_broadphase(
       )
     else:
       wp.utils.segmented_sort_pairs(
-        projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom)), nworldgeom, segmented_index
+        projection_lower.reshape((-1, m.ngeom)),
+        sort_index.reshape((-1, m.ngeom)),
+        nworldgeom,
+        segmented_start,
+        segmented_end,
       )
 
-    wp.launch(
-      kernel=sap_range,
-      dim=(d.nworld, m.ngeom),
-      inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
-      outputs=[range_],
-    )
+    if skip_asleep:
+      wp.launch(
+        kernel=_sap_range_sleep(),
+        dim=(d.nworld, m.ngeom),
+        inputs=[
+          m.ngeom,
+          projection_lower.reshape((-1, m.ngeom)),
+          projection_upper,
+          sort_index.reshape((-1, m.ngeom)),
+          d.ntree_awake,
+        ],
+        outputs=[range_],
+      )
+    else:
+      wp.launch(
+        kernel=sap_range,
+        dim=(d.nworld, m.ngeom),
+        inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
+        outputs=[range_],
+      )
 
     # scan is used for load balancing among the threads
     wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
