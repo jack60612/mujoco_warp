@@ -3626,14 +3626,30 @@ def put_data(
   # its sparse-block entries are read by the solve).
   qLD = np.zeros(qld_total, dtype=np.float64)
   if lay["total"]:
-    Mfull = np.zeros((mjm.nv, mjm.nv))
-    mujoco.mju_sym2dense(Mfull, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+    rowadr = mjm.M_rowadr
+    rownnz = mjm.M_rownnz
+    colind = mjm.M_colind
+    M_val = mjd.M
     for size, starts in list(lay["scalar_tiles"].items()) + list(lay["gather_tiles"].items()):
       for start in starts:
         off = lay["dof_adr"][start]
         if off < 0:
           continue
-        blk = Mfull[start : start + size, start : start + size]
+        blk = np.zeros((size, size), dtype=np.float64)
+        for r in range(size):
+          i = start + r
+          adr = int(rowadr[i])
+          nnz = int(rownnz[i])
+          if nnz == 0:
+            continue
+          cols = colind[adr : adr + nnz] - start
+          vals = M_val[adr : adr + nnz]
+          mask = (cols >= 0) & (cols < size)
+          if np.any(mask):
+            c = cols[mask]
+            v = vals[mask]
+            blk[r, c] = v
+            blk[c, r] = v
         if blk.any():
           qLD[off : off + size * size] = np.linalg.cholesky(blk).T.reshape(-1)
   if lay["has_sparse"]:

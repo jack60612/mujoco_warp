@@ -3352,6 +3352,60 @@ class IOTest(parameterized.TestCase):
     _assert_eq(result.moment_colind, mjd.moment_colind, "moment_colind")
     _assert_eq(result.actuator_moment, mjd.actuator_moment, "actuator_moment")
 
+  def test_put_data_sparse_block_qld_no_dense_m(self):
+    """put_data factors small dense blocks directly from sparse CSR M without allocating nv x nv."""
+    from unittest import mock
+
+    # Combine a free body (6-DOF dense block) with a 2-link hinge chain (2-DOF dense block)
+    # and a deep sparse chain (> dense block threshold) to exercise mixed dense + sparse qLD.
+    chain = "".join(
+      f'<body pos="0 0 0.1"><joint name="h{i}" type="hinge" axis="0 1 0"/><geom size="0.02"/>'
+      for i in range(40)
+    ) + "</body>" * 40
+    xml = f"""
+    <mujoco>
+      <worldbody>
+        <body pos="1 0 0.5"><freejoint/><geom size="0.05" mass="0.3"/></body>
+        <body pos="-1 0 0.5">
+          <joint name="a0" type="hinge" axis="1 0 0"/>
+          <geom type="capsule" size="0.04" fromto="0 0 0 0 0 0.2"/>
+          <body pos="0 0 0.2">
+            <joint name="a1" type="hinge" axis="0 1 0"/>
+            <geom type="capsule" size="0.04" fromto="0 0 0 0.2 0 0"/>
+          </body>
+        </body>
+        {chain}
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+
+    # Compute exact reference qLD via dense mju_sym2dense + Cholesky.
+    from mujoco_warp._src import io as mjw_io
+
+    lay = mjw_io.m_block_layout(mjm)
+    self.assertGreater(lay["total"], 0)
+    Mfull = np.zeros((mjm.nv, mjm.nv), dtype=np.float64)
+    mujoco.mju_sym2dense(Mfull, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+    ref_qLD = np.zeros(lay["total"] + (mjm.nC if lay["has_sparse"] else 0), dtype=np.float64)
+    for size, starts in list(lay["scalar_tiles"].items()) + list(lay["gather_tiles"].items()):
+      for start in starts:
+        off = lay["dof_adr"][start]
+        if off < 0:
+          continue
+        blk = Mfull[start : start + size, start : start + size]
+        if blk.any():
+          ref_qLD[off : off + size * size] = np.linalg.cholesky(blk).T.reshape(-1)
+    if lay["has_sparse"]:
+      ref_qLD[lay["total"] :] = mjd.qLD
+
+    # Verify put_data produces bit-exact qLD64 without invoking mujoco.mju_sym2dense.
+    with mock.patch.object(mujoco, "mju_sym2dense", side_effect=AssertionError("must not densify nv x nv")):
+      d = mjwarp.put_data(mjm, mjd)
+    np.testing.assert_allclose(d.qLD64.numpy()[0], ref_qLD, rtol=0.0, atol=0.0)
+
 
 if __name__ == "__main__":
   wp.init()
