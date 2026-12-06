@@ -516,6 +516,8 @@ class CollisionContext:
   ncollision_inc: wp.array = None
   woke: wp.array = None
   awake_prev: wp.array = None
+  sap_sort_index: wp.array = None
+  sap_cumulative_sum: wp.array = None
   nsdf: wp.array = None
   sdf_collisionid: wp.array = None
   nccd: wp.array = None
