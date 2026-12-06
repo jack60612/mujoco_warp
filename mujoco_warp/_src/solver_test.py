@@ -474,54 +474,6 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(nsolving.numpy()[0], 0)
     self.assertEqual(overflow.numpy()[0], 0)
 
-  def test_cg_initial_gradient_stop(self):
-    grad = wp.array([[1.0e-2], [1.0e-7]], dtype=float)
-    mgrad = wp.array([[1.0e-5], [1.0e-7]], dtype=float)
-    done = wp.zeros(2, dtype=bool)
-    nsolving = wp.array([2], dtype=int)
-    search = wp.zeros((2, 1), dtype=float)
-    wp.launch_tiled(
-      solver._solve_init_search_cg_tiled,
-      dim=2,
-      inputs=[
-        1, wp.array([1.0e-6], dtype=float), wp.ones(2, dtype=float),
-        grad, wp.array([1.0e-4, 1.0e-14], dtype=float), mgrad,
-      ],
-      outputs=[search, wp.zeros(2, dtype=float), wp.zeros_like(grad), wp.zeros_like(mgrad), done, nsolving],
-      block_dim=32,
-    )
-    np.testing.assert_array_equal(done.numpy(), [False, True])
-    self.assertEqual(nsolving.numpy()[0], 1)
-    np.testing.assert_allclose(search.numpy(), -mgrad.numpy())
-
-  @parameterized.named_parameters(
-    ("continue", 1.0, 1.0, 2, False, False),
-    ("zero_alpha", 0.0, 1.0, 2, True, False),
-    ("gradient_met", 1.0, 1.0e-7, 2, True, False),
-    ("cap", 1.0, 1.0, 1, True, True),
-  )
-  def test_cg_gradient_stop(self, alpha, grad, cap, expected, capped):
-    niter, overflow, done = wp.zeros(1, dtype=int), wp.zeros(1, dtype=int), wp.zeros(1, dtype=bool)
-    nsolving = wp.ones(1, dtype=int)
-    vector = wp.array([[grad]], dtype=float)
-    wp.launch_tiled(
-      solver._solve_search_update_cg_tiled(types.OverflowType.NONE),
-      dim=1,
-      inputs=[
-        1, wp.array([1.0e-6], dtype=float), cap, wp.ones(1, dtype=float),
-        vector, wp.zeros_like(vector), wp.zeros_like(vector), wp.zeros_like(vector),
-        wp.zeros_like(vector), wp.array([alpha], dtype=float), done,
-      ],
-      outputs=[
-        niter, overflow, wp.zeros_like(vector), wp.zeros(1, dtype=float),
-        wp.zeros_like(vector), wp.zeros_like(vector), nsolving, done,
-      ],
-      block_dim=32,
-    )
-    self.assertEqual(bool(done.numpy()[0]), expected)
-    self.assertEqual(bool(overflow.numpy()[0] & types.OverflowType.ITERATIONS), capped)
-    self.assertEqual(nsolving.numpy()[0], int(not expected))
-
   def test_solve_cg_finalize_iterations_overflow(self):
     """CG records overflow when iteration limit reached without convergence."""
     solver_niter = wp.zeros(1, dtype=int)
@@ -542,6 +494,7 @@ class SolverTest(parameterized.TestCase):
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
+        wp.array([0.0], dtype=float),
         wp.array([1.0], dtype=float),
         done,
       ],
@@ -582,6 +535,7 @@ class SolverTest(parameterized.TestCase):
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
+        wp.array([0.0], dtype=float),
         wp.array([0.0], dtype=float),
         done,
       ],
@@ -629,6 +583,7 @@ class SolverTest(parameterized.TestCase):
         prev_grad,
         prev_Mgrad,
         search,
+        wp.zeros(3, dtype=float),
         wp.ones(3, dtype=float),
         done,
       ],
@@ -4480,11 +4435,11 @@ class CompactSolverTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-2, rtol=1e-3)
 
 
-class SkipUnconstrainedComponentsTest(absltest.TestCase):
-  def test_row_free_warm_start_without_skip(self):
+class RowFreeWarmStartTest(absltest.TestCase):
+  def test_row_free_warm_start(self):
     xml = """
     <mujoco>
-      <option integrator="discrete" solver="CG" iterations="0"/>
+      <option integrator="discrete" solver="Newton" iterations="0"/>
       <worldbody>
         <body><joint name="constrained" type="slide" frictionloss="1"/><geom size=".1" mass="1"/></body>
         <body pos="1 0 0"><joint name="free" type="slide"/><geom size=".1" mass="1"/></body>
@@ -4492,46 +4447,12 @@ class SkipUnconstrainedComponentsTest(absltest.TestCase):
     </mujoco>
     """
     _, _, m, d = test_data.fixture(xml=xml)
-    self.assertFalse(m.opt.skip_unconstrained_trees)
     d.qacc_constraint.fill_(7.0)
     d.solver_niter.fill_(1)
     mjw.forward(m, d)
     self.assertGreater(d.nefc.numpy()[0], 0)
     np.testing.assert_allclose(d.qacc.numpy()[0, 0], d.qacc_smooth.numpy()[0, 0] + 7.0)
     np.testing.assert_allclose(d.qacc.numpy()[0, 1], d.qacc_smooth.numpy()[0, 1])
-
-  def test_discrete_metric_components(self):
-    bodies = "".join(
-      f'<body pos="{i * 0.5} 0 {0.08 if i == 0 else 1}">'
-      f'<freejoint/><geom size=".1"/><site name="s{i}"/></body>'
-      for i in range(4)
-    )
-    xml = f"""
-    <mujoco>
-      <option integrator="discrete" solver="CG" iterations="500" tolerance="1e-8"/>
-      <worldbody><geom type="plane" size="3 3 .1"/>{bodies}</worldbody>
-      <tendon>
-        <spatial damping="2"><site site="s0"/><site site="s1"/></spatial>
-        <spatial damping="2"><site site="s2"/><site site="s3"/></spatial>
-      </tendon>
-    </mujoco>
-    """
-    _, _, m, d = test_data.fixture(xml=xml, nworld=2)
-    _, _, ref_m, ref_d = test_data.fixture(xml=xml, nworld=2)
-    qpos = d.qpos.numpy()
-    qpos[1, 2] = 1.0
-    d.qpos.assign(qpos)
-    ref_d.qpos.assign(qpos)
-    self.assertFalse(m.opt.skip_unconstrained_trees)
-    m.opt.skip_unconstrained_trees = True
-    mjw.forward(m, d)
-    mjw.forward(ref_m, ref_d)
-    actual = d.qacc.numpy()
-    smooth = d.qacc_smooth.numpy()
-    np.testing.assert_array_equal(actual[0, 12:], smooth[0, 12:])
-    np.testing.assert_array_equal(actual[1], smooth[1])
-    np.testing.assert_allclose(actual[0, :12], ref_d.qacc.numpy()[0, :12], rtol=1e-5, atol=1e-5)
-    self.assertGreater(np.max(np.abs(actual[0, 6:12] - smooth[0, 6:12])), 1e-5)
 
 
 if __name__ == "__main__":

@@ -105,11 +105,6 @@ def create_solver_context(
   alloc_cg = m.opt.solver == types.SolverType.CG
   alloc_mgrad = alloc_cg or sparse_newton
   alloc_incremental = _use_incremental(m)
-  alloc_efq = (
-    m.efq_qH_active and alloc_mgrad and m.opt.integrator == types.IntegratorType.DISCRETE
-    and m.is_sparse and not m.nflex and not (m.opt.enableflags & types.EnableBit.SLEEP)
-    and not (0 < d.nvmax < nv)
-  )
   alloc_cone_rows = alloc_h and m.opt.cone == types.ConeType.ELLIPTIC and not m.is_sparse and dense_hessian
   alloc_solve_ld_scratch = (
     alloc_mgrad and d.qLD.shape[1] > m.qLD_block_total and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
@@ -186,10 +181,6 @@ def create_solver_context(
     quad_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     solve_ld_scratch=wp.empty((nworld, nv_pad), dtype=float) if alloc_solve_ld_scratch else None,
-    efq_H=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=wp.float64) if alloc_efq else None,
-    efq_HLD=wp.empty((nworld, m.efq_qH_madr.shape[0]), dtype=wp.float64) if alloc_efq else None,
-    efq_diag_inv=wp.empty((nworld, nv), dtype=wp.float64) if alloc_efq else None,
-    efq_row0=wp.empty((nworld, m.efq_qH_eq_nrow.shape[0]), dtype=int) if alloc_efq else None,
     tw_diag=wp.empty((nworld, nv), dtype=float) if alloc_tw_diag else None,
     h_tile_nz=h_tile_nz,
     h_row_mask=h_row_mask,
@@ -2150,6 +2141,7 @@ def _solve_init_search_cg_tiled(
   # Model:
   nv: int,
   opt_tolerance: wp.array[float],
+  opt_integrator: int,
   # In:
   ctx_inertia_scale_in: wp.array[float],
   ctx_grad_in: wp.array2d[float],
@@ -2166,6 +2158,7 @@ def _solve_init_search_cg_tiled(
   worldid, tid = wp.tid()
 
   local_search_dot = float(0.0)
+  local_grad_mgrad = float(0.0)
   BLOCK_DIM = wp.block_dim()
 
   for dofid in range(tid, nv, BLOCK_DIM):
@@ -2174,19 +2167,25 @@ def _solve_init_search_cg_tiled(
     search = -1.0 * mgrad
     ctx_search_out[worldid, dofid] = search
     local_search_dot += search * search
+    local_grad_mgrad += grad * mgrad
 
     ctx_prev_grad_out[worldid, dofid] = grad
     ctx_prev_Mgrad_out[worldid, dofid] = mgrad
 
   search_dot_tile = wp.tile(local_search_dot, preserve_type=True)
   search_dot_sum = wp.tile_reduce(wp.add, search_dot_tile)
+  grad_mgrad_tile = wp.tile(local_grad_mgrad, preserve_type=True)
+  grad_mgrad_sum = wp.tile_reduce(wp.add, grad_mgrad_tile)
 
   if tid == 0:
     ctx_search_dot_out[worldid] = search_dot_sum[0]
     if not ctx_done_out[worldid]:
       tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
       scale = ctx_inertia_scale_in[worldid]
-      if scale * wp.sqrt(wp.max(0.0, ctx_grad_dot_in[worldid])) < tolerance:
+      flg_gap = wp.max(0.0, 0.5 * scale * grad_mgrad_sum[0]) < tolerance
+      if flg_gap and (
+        opt_integrator != int(types.IntegratorType.DISCRETE.value) or scale * wp.sqrt(ctx_grad_dot_in[worldid]) < tolerance
+      ):
         ctx_done_out[worldid] = True
         wp.atomic_sub(nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
 
@@ -4934,27 +4933,6 @@ def _jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min
   return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
 
 
-@wp.kernel(module="unique")
-def _zero_inactive_gradient(
-  nv: int,
-  dof_treeid: wp.array[int],
-  tree_active: wp.array2d[int],
-  grad: wp.array2d[float],
-  grad_dot: wp.array[float],
-):
-  worldid, tid = wp.tid()
-  local_dot = float(0.0)
-  for dofid in range(tid, nv, wp.block_dim()):
-    value = grad[worldid, dofid]
-    if tree_active[worldid, dof_treeid[dofid]] == 0:
-      value = 0.0
-      grad[worldid, dofid] = 0.0
-    local_dot += value * value
-  total = wp.tile_reduce(wp.add, wp.tile(local_dot, preserve_type=True))
-  if tid == 0:
-    grad_dot[worldid] = total[0]
-
-
 @wp.kernel
 def _sparse_newton_support(
   nefc: wp.array[int], rownnz: wp.array2d[int], rowadr: wp.array2d[int],
@@ -5987,14 +5965,6 @@ def _update_gradient(
         outputs=[ctx.grad, ctx.grad_dot],
         block_dim=m.block_dim.update_gradient_grad,
       )
-    if ctx.tree_active is not None:
-      wp.launch_tiled(
-        _zero_inactive_gradient,
-        dim=d.nworld,
-        inputs=[m.nv, m.dof_treeid, ctx.tree_active],
-        outputs=[ctx.grad, ctx.grad_dot],
-        block_dim=m.block_dim.update_gradient_grad,
-      )
   else:
     wp.launch(
       _update_gradient_zero_grad_dot(False),
@@ -6065,9 +6035,7 @@ def _update_gradient(
     return
   if m.opt.solver == types.SolverType.CG:
     if is_discrete:
-      if ctx.efq_HLD is not None:
-        derivative.eff_solve_equality_prec(m, d, ctx.Mgrad, ctx.grad, ctx.efq_HLD, ctx.efq_diag_inv, ctx.done)
-      elif m.nefmK > 0 or m.nflexrodhinge > 0 or m.efm0_active or (m.opt.enableflags & types.EnableBit.SLEEP):
+      if m.nefmK > 0 or m.nflexrodhinge > 0 or m.efm0_active or (m.opt.enableflags & types.EnableBit.SLEEP):
         derivative.eff_prec(
           m,
           d,
@@ -6075,12 +6043,11 @@ def _update_gradient(
           ctx.grad,
           x_scratch=ctx.solve_ld_scratch,
           tw_diag=ctx.tw_diag,
-          tree_active=ctx.tree_active,
         )
       else:
-        derivative.eff_solve_qH(m, d, ctx.Mgrad, ctx.grad, done=ctx.done, tree_active=ctx.tree_active)
+        derivative.eff_solve_qH(m, d, ctx.Mgrad, ctx.grad, done=ctx.done)
     else:
-      smooth.solve_m(m, d, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch, tree_active=ctx.tree_active)
+      smooth.solve_m(m, d, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch)
   elif m.opt.solver == types.SolverType.NEWTON:
     if nsolving is not None and m.opt.graph_conditional and d.qacc.device.is_cuda:
       wp.capture_if(
@@ -6233,6 +6200,7 @@ def _solve_search_update_cg_tiled(warn_overflow: int):
     ctx_prev_grad_in: wp.array2d[float],
     ctx_prev_Mgrad_in: wp.array2d[float],
     ctx_search_in: wp.array2d[float],
+    ctx_improvement_in: wp.array[float],
     ctx_alpha_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Data out:
@@ -6270,8 +6238,9 @@ def _solve_search_update_cg_tiled(warn_overflow: int):
     tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
     scale = ctx_inertia_scale_in[worldid]
     alpha = ctx_alpha_in[worldid]
+    improvement = scale * ctx_improvement_in[worldid]
     gradient = scale * wp.sqrt(sums[4])
-    done = (alpha == 0.0) or (gradient < tolerance)
+    done = (alpha == 0.0) or (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance)
     stop = done or niter == opt_iterations
 
     if tid == 0:
@@ -6526,6 +6495,7 @@ def _solver_iteration(
         ctx.prev_grad,
         ctx.prev_Mgrad,
         ctx.search,
+        ctx.improvement,
         ctx.alpha,
         ctx.done,
       ],
@@ -6618,9 +6588,6 @@ def init_context(
   if isinstance(ctx, SolverContext) and not compact and sparse_newton_cusolver.use_row_newton(m, d):
     _sparse_newton_prepare(m, d, ctx)
   _update_constraint(m, d, ctx)
-  if isinstance(ctx, SolverContext) and ctx.efq_HLD is not None:
-    derivative.eff_equality_prec(m, d, ctx.efq_H, ctx.efq_HLD, ctx.efq_diag_inv, ctx.efq_row0)
-
 
   if grad:
     _update_gradient(m, d, ctx, compact=compact)
@@ -6674,18 +6641,6 @@ def _start_row_free_components(
     qacc[worldid, dofid] = qacc_smooth[worldid, dofid]
 
 
-@wp.kernel
-def _pin_row_free_force(
-  dof_treeid: wp.array[int],
-  tree_active: wp.array2d[int],
-  qfrc_smooth: wp.array2d[float],
-  Ma: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  if tree_active[worldid, dof_treeid[dofid]] == 0:
-    Ma[worldid, dofid] = qfrc_smooth[worldid, dofid]
-
-
 def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
   """Finds forces that satisfy constraints."""
   if m.opt.integrator == types.IntegratorType.DISCRETE:
@@ -6707,18 +6662,13 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
     inputs=[d.nefc, d.nf, d.solver_niter, d.qacc_warmstart, d.qacc_smooth, d.qacc_constraint],
     outputs=[d.qacc, d.qfrc_constraint],
   )
-  skip_components = m.opt.skip_unconstrained_trees and m.opt.solver == types.SolverType.CG
   start_row_free = (
     warmstart and run_qacc_smooth and not compact and m.ntree > 1
     and m.opt.integrator == types.IntegratorType.DISCRETE
   )
-  if skip_components or start_row_free:
-    if compact:
-      raise ValueError("skip_unconstrained_trees does not support compact sleeping solves")
+  if start_row_free:
     tree_active = wp.empty((d.nworld, m.ntree), dtype=int)
     island.direct_dsu(m, d, wp.empty((d.nworld, m.ntree), dtype=int), tree_active)
-    if skip_components:
-      ctx.tree_active = tree_active
     wp.launch(
       _start_row_free_components,
       dim=(d.nworld, m.nv),
@@ -6735,13 +6685,6 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
 
   #  context
   init_context(m, d, ctx, grad=False, compact=compact)
-  if ctx.tree_active is not None:
-    wp.launch(
-      _pin_row_free_force,
-      dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, ctx.tree_active, d.qfrc_smooth],
-      outputs=[d.efc.Ma],
-    )
 
   if ctx.nsolving is not None:
     nsolving = ctx.nsolving
@@ -6776,7 +6719,7 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
     wp.launch_tiled(
       _solve_init_search_cg_tiled,
       dim=d.nworld,
-      inputs=[m.nv, m.opt.tolerance, ctx.inertia_scale, ctx.grad, ctx.grad_dot, ctx.Mgrad],
+      inputs=[m.nv, m.opt.tolerance, m.opt.integrator, ctx.inertia_scale, ctx.grad, ctx.grad_dot, ctx.Mgrad],
       outputs=[ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad, ctx.done, nsolving],
       block_dim=m.block_dim.solve_init_search_cg,
     )

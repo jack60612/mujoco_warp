@@ -13,13 +13,12 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Double precision assembly for the discrete effective and equality metrics."""
+"""Double precision assembly for the discrete effective metric."""
 
 import warp as wp
 
 from mujoco_warp._src import support
 from mujoco_warp._src.types import ROD_HINGE_SIZE
-from mujoco_warp._src.types import ConstraintState
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 
@@ -186,50 +185,4 @@ def coupled(
       value = backbone[w, madr[adr]]
     value += _coupling(w, adr, ten_adr, ten_pair, act_adr, act_pair, ten_J, moment_nnz,
                        moment_adr, moment_col, moment, ts, acts)
-    out[w, adr] = value
-
-
-@wp.kernel
-def equality(
-  enableflags: int, treeid: wp.array[int], awake: wp.array2d[int],
-  rownnz: wp.array[int], rowadr: wp.array[int], colind: wp.array[int], madr: wp.array[int],
-  eq_adr: wp.array[int], eq_pair: wp.array[wp.vec3i], eq_nrow: wp.array[int],
-  ten_adr: wp.array[int], ten_pair: wp.array[wp.vec3i], ten_J: wp.array2d[float], ts: wp.array2d[float],
-  act_adr: wp.array[int], act_pair: wp.array[wp.vec3i], moment_nnz: wp.array2d[int],
-  moment_adr: wp.array2d[int], moment_col: wp.array2d[int], moment: wp.array2d[float], acts: wp.array2d[float],
-  Jnnz: wp.array2d[int], Jadr: wp.array2d[int], Jcol: wp.array3d[int], J: wp.array3d[float],
-  D: wp.array2d[float], state: wp.array2d[int], metric: wp.array2d[wp.float64],
-  row0: wp.array2d[int], out: wp.array2d[wp.float64],
-):
-  w, i = wp.tid()
-  for adr in range(rowadr[i], rowadr[i] + rownnz[i]):
-    j = colind[adr]
-    if (enableflags & EnableBit.SLEEP) and (awake[w, treeid[i]] == 0 or awake[w, treeid[j]] == 0):
-      out[w, adr] = wp.float64(1.0) if i == j else wp.float64(0.0)
-      continue
-    value = wp.float64(0.0)
-    if madr[adr] >= 0:
-      value = metric[w, madr[adr]]
-    value += _coupling(w, adr, ten_adr, ten_pair, act_adr, act_pair, ten_J, moment_nnz,
-                       moment_adr, moment_col, moment, ts, acts)
-    for p in range(eq_adr[adr], eq_adr[adr + 1]):
-      pair = eq_pair[p]
-      first = row0[w, pair[0]]
-      if first < 0:
-        continue
-      for t in range(eq_nrow[pair[0]]):
-        row = first + t
-        if row >= Jnnz.shape[1]:
-          break
-        if state[w, row] != ConstraintState.QUADRATIC.value:
-          continue
-        left = wp.float64(0.0)
-        right = wp.float64(0.0)
-        for k in range(Jnnz[w, row]):
-          idx = Jadr[w, row] + k
-          if Jcol[w, 0, idx] == pair[1]:
-            left = wp.float64(J[w, 0, idx])
-          if Jcol[w, 0, idx] == pair[2]:
-            right = wp.float64(J[w, 0, idx])
-        value += wp.float64(D[w, row]) * left * right
     out[w, adr] = value
