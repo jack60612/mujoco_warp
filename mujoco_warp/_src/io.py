@@ -812,7 +812,36 @@ def _lowest_common_ancestor(body_parentid: np.ndarray, body1: int, body2: int) -
   return int(body1)
 
 
-def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
+def _encode_geom_pairs(pairs: Optional[np.ndarray]) -> np.ndarray:
+  """Normalize unordered (g1, g2) geom pairs into sorted unique int64 keys."""
+  if pairs is None:
+    return np.zeros((0,), dtype=np.int64)
+  arr = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+  if arr.size == 0:
+    return np.zeros((0,), dtype=np.int64)
+  lo = np.minimum(arr[:, 0], arr[:, 1])
+  hi = np.maximum(arr[:, 0], arr[:, 1])
+  valid = (lo >= 0) & (lo < hi)
+  if not np.any(valid):
+    return np.zeros((0,), dtype=np.int64)
+  return np.unique((lo[valid] << np.int64(32)) | hi[valid])
+
+
+def _csr_madr(mjm: mujoco.MjModel, row: int, col: int) -> int:
+  adr = int(mjm.M_rowadr[row])
+  nnz = int(mjm.M_rownnz[row])
+  cols = mjm.M_colind[adr : adr + nnz]
+  pos = int(np.searchsorted(cols, col))
+  if pos < nnz and int(cols[pos]) == col:
+    return adr + pos
+  return -1
+
+
+def put_model(
+  mjm: mujoco.MjModel,
+  batch_sizes: dict[str, int] | None = None,
+  geom_exclude_pairs: Optional[np.ndarray] = None,
+) -> types.Model:
   """Creates a model on device.
 
   Args:
@@ -1278,81 +1307,124 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.body_isdofancestor = body_isdofancestor
 
   # precalculated geom pairs
-  geom1, geom2, nxn_pairid_contact = _nxn_pairid_contact(mjm)
-  m.nxn_geom_pair = np.stack((geom1, geom2), axis=1)
-  m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (geom1, geom2, nxn_pairid_contact), body_isdofancestor[:, : mjm.nv])
+  m.exclude_signature = np.sort(np.asarray(mjm.exclude_signature, dtype=np.int32))
+  geom_exclude_sig = _encode_geom_pairs(geom_exclude_pairs)
+  m.geom_exclude_signature = geom_exclude_sig
+  if mjm.npair > 0:
+    p1 = np.asarray(mjm.pair_geom1, dtype=np.int64)
+    p2 = np.asarray(mjm.pair_geom2, dtype=np.int64)
+    pkeys = (np.minimum(p1, p2) << np.int64(32)) | np.maximum(p1, p2)
+    porder = np.argsort(pkeys, kind="stable")
+    m.pair_signature = pkeys[porder]
+    m.pair_signature_id = porder.astype(np.int32)
+  else:
+    m.pair_signature = np.zeros((0,), dtype=np.int64)
+    m.pair_signature_id = np.zeros((0,), dtype=np.int32)
 
   sensor_collision_adr = np.nonzero(is_collision_sensor)[0]
   collision_sensor_adr = np.full(mjm.nsensor, -1)
   collision_sensor_adr[sensor_collision_adr] = np.arange(len(sensor_collision_adr))
 
-  nxn_pairid_collision = -1 * np.ones(len(geom1), dtype=int)
-  pairids = []
-  sensor_collision_start_adr = []
-  for i in range(sensor_collision_adr.size):
-    sensorid = sensor_collision_adr[i]
-    objtype = mjm.sensor_objtype[sensorid]
-    objid = mjm.sensor_objid[sensorid]
-    reftype = mjm.sensor_reftype[sensorid]
-    refid = mjm.sensor_refid[sensorid]
-
-    # get lists of geoms to collide
-    if objtype == types.ObjType.BODY:
-      n1 = mjm.body_geomnum[objid]
-      id1 = mjm.body_geomadr[objid]
-    else:
-      n1 = 1
-      id1 = objid
-    if reftype == types.ObjType.BODY:
-      n2 = mjm.body_geomnum[refid]
-      id2 = mjm.body_geomadr[refid]
-    else:
-      n2 = 1
-      id2 = refid
-
-    # collide all pairs
-    for geom1id in range(id1, id1 + n1):
-      for geom2id in range(id2, id2 + n2):
-        pairid = math.upper_tri_index(mjm.ngeom, min(geom1id, geom2id), max(geom1id, geom2id))
-
-        if pairid in pairids:
-          sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
-        else:
-          npairids = len(pairids)
-          nxn_pairid_collision[pairid] = npairids
-          sensor_collision_start_adr.append(npairids)
-          pairids.append(pairid)
-
-  m.nsensorcollision = (nxn_pairid_collision >= 0).sum()
-  m.sensor_collision_start_adr = np.array(sensor_collision_start_adr)
-  nxn_include = (nxn_pairid_contact > -2) | (nxn_pairid_collision >= 0)
-
-  if nxn_include.sum() < 250_000:
-    opt.broadphase = types.BroadphaseType.NXN
-  elif mjm.ngeom < 1000:
-    opt.broadphase = types.BroadphaseType.SAP_TILE
-  else:
+  sparse_sap = (mjm.ngeom >= 1000) and (sensor_collision_adr.size == 0)
+  if sparse_sap:
     opt.broadphase = types.BroadphaseType.SAP_SEGMENTED
+    m.nsensorcollision = 0
+    m.sensor_collision_start_adr = np.zeros((0,), dtype=np.int32)
+    m.nxn_geom_pair = np.zeros((0, 2), dtype=np.int32)
+    m.nxn_filtered_index = np.zeros((0,), dtype=np.int32)
+    m.nxn_pairid = np.zeros((0, 2), dtype=np.int32)
+    m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, None, body_isdofancestor[:, : mjm.nv])
+    ntypes = len(types.GeomType)
+    colliding = (mjm.geom_contype != 0) | (mjm.geom_conaffinity != 0)
+    if mjm.npair > 0:
+      colliding = colliding.copy()
+      colliding[mjm.pair_geom1] = True
+      colliding[mjm.pair_geom2] = True
+    type_counts = np.bincount(mjm.geom_type[colliding], minlength=ntypes).astype(np.int64)
+    pair_counts = [0] * (ntypes * (ntypes + 1) // 2)
+    for t1 in range(ntypes):
+      c1 = int(type_counts[t1])
+      if c1 == 0:
+        continue
+      for t2 in range(t1, ntypes):
+        c2 = int(type_counts[t2])
+        if c2 == 0:
+          continue
+        idx = (t1 * (2 * ntypes - t1 - 1)) // 2 + t2
+        pair_counts[idx] = (c1 * (c1 - 1)) // 2 if t1 == t2 else c1 * c2
+    m.geom_pair_type_count = tuple(pair_counts)
+  else:
+    geom1, geom2, nxn_pairid_contact = _nxn_pairid_contact(mjm, geom_exclude_sig)
+    m.nxn_geom_pair = np.stack((geom1, geom2), axis=1)
+    m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (geom1, geom2, nxn_pairid_contact), body_isdofancestor[:, : mjm.nv])
 
-  m.nxn_filtered_index = np.flatnonzero(nxn_include).astype(np.int32)
-  m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
+    nxn_pairid_collision = -1 * np.ones(len(geom1), dtype=int)
+    pairids = []
+    sensor_collision_start_adr = []
+    for i in range(sensor_collision_adr.size):
+      sensorid = sensor_collision_adr[i]
+      objtype = mjm.sensor_objtype[sensorid]
+      objid = mjm.sensor_objid[sensorid]
+      reftype = mjm.sensor_reftype[sensorid]
+      refid = mjm.sensor_refid[sensorid]
 
-  if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_filtered_index.size:
-    b1 = mjm.geom_bodyid[geom1[m.nxn_filtered_index]]
-    b2 = mjm.geom_bodyid[geom2[m.nxn_filtered_index]]
-    t1 = mjm.body_treeid[b1]
-    t2 = mjm.body_treeid[b2]
-    order = np.lexsort((np.maximum(t1, t2), np.minimum(t1, t2)))
-    m.nxn_filtered_index = m.nxn_filtered_index[order]
+      # get lists of geoms to collide
+      if objtype == types.ObjType.BODY:
+        n1 = mjm.body_geomnum[objid]
+        id1 = mjm.body_geomadr[objid]
+      else:
+        n1 = 1
+        id1 = objid
+      if reftype == types.ObjType.BODY:
+        n2 = mjm.body_geomnum[refid]
+        id2 = mjm.body_geomadr[refid]
+      else:
+        n2 = 1
+        id2 = refid
 
-  # Count precisely the included unordered contact and sensor pairs by geom type.
-  pair_type1 = mjm.geom_type[geom1[m.nxn_filtered_index]]
-  pair_type2 = mjm.geom_type[geom2[m.nxn_filtered_index]]
-  lo = np.minimum(pair_type1, pair_type2)
-  hi = np.maximum(pair_type1, pair_type2)
-  ntypes = len(types.GeomType)
-  pair_type_index = (lo * (2 * ntypes - lo - 1)) // 2 + hi
-  m.geom_pair_type_count = tuple(np.bincount(pair_type_index, minlength=ntypes * (ntypes + 1) // 2))
+      # collide all pairs
+      for geom1id in range(id1, id1 + n1):
+        for geom2id in range(id2, id2 + n2):
+          pairid = math.upper_tri_index(mjm.ngeom, min(geom1id, geom2id), max(geom1id, geom2id))
+
+          if pairid in pairids:
+            sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
+          else:
+            npairids = len(pairids)
+            nxn_pairid_collision[pairid] = npairids
+            sensor_collision_start_adr.append(npairids)
+            pairids.append(pairid)
+
+    m.nsensorcollision = (nxn_pairid_collision >= 0).sum()
+    m.sensor_collision_start_adr = np.array(sensor_collision_start_adr)
+    nxn_include = (nxn_pairid_contact > -2) | (nxn_pairid_collision >= 0)
+
+    if nxn_include.sum() < 250_000:
+      opt.broadphase = types.BroadphaseType.NXN
+    elif mjm.ngeom < 1000:
+      opt.broadphase = types.BroadphaseType.SAP_TILE
+    else:
+      opt.broadphase = types.BroadphaseType.SAP_SEGMENTED
+
+    m.nxn_filtered_index = np.flatnonzero(nxn_include).astype(np.int32)
+    m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
+
+    if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_filtered_index.size:
+      b1 = mjm.geom_bodyid[geom1[m.nxn_filtered_index]]
+      b2 = mjm.geom_bodyid[geom2[m.nxn_filtered_index]]
+      t1 = mjm.body_treeid[b1]
+      t2 = mjm.body_treeid[b2]
+      order = np.lexsort((np.maximum(t1, t2), np.minimum(t1, t2)))
+      m.nxn_filtered_index = m.nxn_filtered_index[order]
+
+    # Count precisely the included unordered contact and sensor pairs by geom type.
+    pair_type1 = mjm.geom_type[geom1[m.nxn_filtered_index]]
+    pair_type2 = mjm.geom_type[geom2[m.nxn_filtered_index]]
+    lo = np.minimum(pair_type1, pair_type2)
+    hi = np.maximum(pair_type1, pair_type2)
+    ntypes = len(types.GeomType)
+    pair_type_index = (lo * (2 * ntypes - lo - 1)) // 2 + hi
+    m.geom_pair_type_count = tuple(np.bincount(pair_type_index, minlength=ntypes * (ntypes + 1) // 2))
 
   # filter plugins for only geom plugins, drop the rest
   m.plugin, m.plugin_attr = [], []
@@ -1729,8 +1801,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_all_updates = all_updates_flat if all_updates_flat else [(0, 0, 0)]
   m.qLD_level_offsets = level_offsets
 
-  # M_elemid maps (row, col) -> madr index in the native CSR M layout
-  M_elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32)
+  # M_elemid maps (row, col) -> madr index in the native CSR M layout; omit the O(nv^2)
+  # table on large discrete models where CSR binary search handles any dense fallback.
+  build_m_elemid = not (mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and mjm.nv > 4096)
+  M_elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32) if build_m_elemid else np.zeros((0, 0), dtype=np.int32)
   # M_hinit_i: row index of each CSR entry (its madr is the flat index). The dense Newton H-init
   # uses (M_hinit_i, M_colind) to scatter M's upper triangle into the dense H tile from CSR.
   M_hinit_i = np.zeros(mjm.nC, dtype=np.int32)
@@ -1745,7 +1819,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     for k in range(rownnz):
       madr = rowadr + k
       col = int(mjm.M_colind[madr])
-      M_elemid[i, col] = madr
+      if build_m_elemid:
+        M_elemid[i, col] = madr
       M_hinit_i[madr] = i
       if col // tile < i // tile:
         M_tile_colmask[i // tile, col // tile // 64] |= np.uint64(1) << np.uint64(col // tile % 64)
@@ -1763,7 +1838,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         di, dj = int(mjm.ten_J_colind[ai]), int(mjm.ten_J_colind[aj])
         if di < dj:
           di, dj, ai, aj = dj, di, aj, ai
-        madr = int(M_elemid[di, dj])
+        madr = int(M_elemid[di, dj]) if build_m_elemid else _csr_madr(mjm, di, dj)
         if madr >= 0:
           ten_pairs.setdefault(madr, []).append((t, ai, aj))
   m.ten_J_pair_madr = sorted(ten_pairs)
@@ -1794,7 +1869,18 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     dofs = starts[:, None] + np.arange(sz)[None, :]  # (nblock, sz) global dof per block row
     gi = dofs[:, :, None]  # (nblock, sz, 1)
     gj = dofs[:, None, :]  # (nblock, 1, sz)
-    elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]  # (nblock, sz, sz), -1 if absent
+    if build_m_elemid:
+      elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]  # (nblock, sz, sz), -1 if absent
+    else:
+      elemid = np.full((len(starts), sz, sz), -1, dtype=np.int32)
+      for bi, start in enumerate(starts):
+        for r in range(sz):
+          row = int(start + r)
+          for c in range(r + 1):
+            madr = _csr_madr(mjm, row, int(start + c))
+            if madr >= 0:
+              elemid[bi, r, c] = madr
+              elemid[bi, c, r] = madr
     elemid = np.where(elemid >= 0, elemid, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
 
@@ -2156,6 +2242,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
       "nnxn_geom_pair_filtered": len(m.nxn_filtered_index),
+      "ngeom_exclude": len(m.geom_exclude_signature),
+      "nM_elemid": m.M_elemid.shape[0],
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),
       "neq_jnt": len(m.eq_jnt_adr),
@@ -2389,7 +2477,9 @@ def _body_isdofancestor(mjm: mujoco.MjModel) -> np.ndarray:
   return body_isdofancestor
 
 
-def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _nxn_pairid_contact(
+  mjm: mujoco.MjModel, geom_exclude_signature: Optional[np.ndarray] = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
   """Returns the geom pairs and their contact pair id: -1 without a pair, -2 if filtered."""
   filterparent = not (mjm.opt.disableflags & types.DisableBit.FILTERPARENT)
 
@@ -2417,6 +2507,14 @@ def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np
 
   nxn_pairid_contact = -1 * np.ones(len(geom1), dtype=int)
   nxn_pairid_contact[~(mask & ~self_collision & ~no_dofs & ~parent_child_collision & ~exclude)] = -2
+  if geom_exclude_signature is not None and len(geom_exclude_signature):
+    g1 = (geom_exclude_signature >> np.int64(32)).astype(np.int64)
+    g2 = (geom_exclude_signature & np.int64(0xFFFFFFFF)).astype(np.int64)
+    valid = (g1 >= 0) & (g2 < mjm.ngeom) & (g1 < g2)
+    if np.any(valid):
+      g1v, g2v = g1[valid], g2[valid]
+      idx = (g1v * (2 * mjm.ngeom - g1v - 1)) // 2 + (g2v - g1v - 1)
+      nxn_pairid_contact[idx] = -2
 
   # contact pairs
   for i in range(mjm.npair):
@@ -2468,19 +2566,43 @@ def _calculate_max_contact_nnz(
     body_isdofancestor: The result of `_body_isdofancestor`, if the caller already has it.
   """
   # a rigid contact row spans the dofs that move either body of a geom pair that can collide
-  geom1, geom2, nxn_pairid_contact = nxn_pair or _nxn_pairid_contact(mjm)
-  contact = nxn_pairid_contact > -2
-  weld = np.unique(mjm.body_weldid)
-  index = np.zeros(mjm.nbody, dtype=int)
-  index[weld] = np.arange(weld.size)
-  if body_isdofancestor is None:
-    body_isdofancestor = _body_isdofancestor(mjm)
-  moves = body_isdofancestor[weld].astype(np.float32)
-  ndof = moves.sum(axis=1)
-  union = ndof[:, None] + ndof[None, :] - moves @ moves.T
-  body1 = index[mjm.body_weldid[mjm.geom_bodyid[geom1[contact]]]]
-  body2 = index[mjm.body_weldid[mjm.geom_bodyid[geom2[contact]]]]
-  max_contact_nnz = int(union[body1, body2].max(initial=0))
+  if nxn_pair is None and mjm.ngeom >= 1000:
+    colliding = (mjm.geom_contype != 0) | (mjm.geom_conaffinity != 0)
+    if mjm.npair > 0:
+      colliding = colliding.copy()
+      colliding[mjm.pair_geom1] = True
+      colliding[mjm.pair_geom2] = True
+    welds = np.unique(mjm.body_weldid[mjm.geom_bodyid[colliding]])
+    if welds.size < 2:
+      max_contact_nnz = 0
+    else:
+      if body_isdofancestor is not None:
+        ndof = body_isdofancestor[welds].sum(axis=1)
+      else:
+        ndof = np.empty(welds.size, dtype=np.int32)
+        for idx, b in enumerate(welds):
+          da = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
+          c = 0
+          while da >= 0:
+            c += 1
+            da = int(mjm.dof_parentid[da])
+          ndof[idx] = c
+      top2 = np.partition(ndof, -2)[-2:]
+      max_contact_nnz = int(min(int(top2[0]) + int(top2[1]), mjm.nv))
+  else:
+    geom1, geom2, nxn_pairid_contact = nxn_pair or _nxn_pairid_contact(mjm)
+    contact = nxn_pairid_contact > -2
+    weld = np.unique(mjm.body_weldid)
+    index = np.zeros(mjm.nbody, dtype=int)
+    index[weld] = np.arange(weld.size)
+    if body_isdofancestor is None:
+      body_isdofancestor = _body_isdofancestor(mjm)
+    moves = body_isdofancestor[weld].astype(np.float32)
+    ndof = moves.sum(axis=1)
+    union = ndof[:, None] + ndof[None, :] - moves @ moves.T
+    body1 = index[mjm.body_weldid[mjm.geom_bodyid[geom1[contact]]]]
+    body2 = index[mjm.body_weldid[mjm.geom_bodyid[geom2[contact]]]]
+    max_contact_nnz = int(union[body1, body2].max(initial=0))
 
   if mjm.nflex == 0:
     return max_contact_nnz
@@ -2682,7 +2804,7 @@ def _efc_rownnz(mjm: mujoco.MjModel) -> list[tuple[int, int]]:
 
 
 def _max_efc_J_rownnz(
-  mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray], body_isdofancestor: np.ndarray
+  mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray] | None, body_isdofancestor: np.ndarray
 ) -> int:
   """Returns an upper bound on the number of non-zeros in one constraint Jacobian row.
 

@@ -168,19 +168,15 @@ def test_sparse_support_sums_duplicate_jacobian_columns(device):
     factor_nnz = wp.array(np.ones(65, dtype=np.int32), dtype=int)
     factor_adr = wp.array(np.arange(65, dtype=np.int32), dtype=int)
     factor_col = wp.array(np.arange(65, dtype=np.int32), dtype=int)
-    factor = wp.zeros((1, 65), dtype=wp.float64)
     columns = wp.zeros((1, 1, 65), dtype=int)
     values = wp.zeros((1, 1, 65), dtype=wp.float64)
     counts = wp.zeros((1, 1), dtype=int)
     overflow = wp.zeros(1, dtype=int)
-    marks = wp.zeros((1, 1, 65), dtype=int)
-    cuda = device.startswith("cuda")
     wp.launch(
-      solver._sparse_newton_support_warp if cuda else solver._sparse_newton_support,
-      dim=(1, 1, 32) if cuda else (1, 1),
-      inputs=[nefc, rownnz, rowadr, colind, jac, factor_nnz, factor_adr, factor_col, factor],
-      outputs=[columns, values, counts, overflow, marks],
-      block_dim=32 if cuda else 256,
+      solver._sparse_newton_support,
+      dim=(1, 1),
+      inputs=[nefc, rownnz, rowadr, colind, jac, factor_nnz, factor_adr, factor_col],
+      outputs=[columns, values, counts, overflow],
     )
     np.testing.assert_array_equal(columns.numpy()[0, 0, :3], [0, 32, 64])
     np.testing.assert_array_equal(values.numpy()[0, 0, :3], [2.0, 3.0, 5.0])

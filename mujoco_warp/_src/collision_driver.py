@@ -548,6 +548,88 @@ def _skip_sleep_pair(incremental: bool):
   return func
 
 
+@wp.func
+def _bsearch_int32(arr: wp.array[int], key: int) -> bool:
+  lo = int(0)
+  hi = arr.shape[0] - 1
+  while lo <= hi:
+    mid = (lo + hi) >> 1
+    v = arr[mid]
+    if v == key:
+      return True
+    elif v < key:
+      lo = mid + 1
+    else:
+      hi = mid - 1
+  return False
+
+
+@wp.func
+def _bsearch_int64(arr: wp.array[wp.int64], key: wp.int64) -> int:
+  lo = int(0)
+  hi = arr.shape[0] - 1
+  while lo <= hi:
+    mid = (lo + hi) >> 1
+    v = arr[mid]
+    if v == key:
+      return mid
+    elif v < key:
+      lo = mid + 1
+    else:
+      hi = mid - 1
+  return -1
+
+
+@wp.func
+def _sap_filter_pair_contact(
+  g1: int,
+  g2: int,
+  filterparent: bool,
+  has_pairs: bool,
+  has_body_excludes: bool,
+  has_geom_excludes: bool,
+  body_parentid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  geom_bodyid: wp.array[int],
+  geom_contype: wp.array[int],
+  geom_conaffinity: wp.array[int],
+  exclude_signature: wp.array[int],
+  geom_exclude_signature: wp.array[wp.int64],
+  pair_signature: wp.array[wp.int64],
+  pair_signature_id: wp.array[int],
+) -> int:
+  lo = wp.min(g1, g2)
+  hi = wp.max(g1, g2)
+  key64 = (wp.int64(lo) << wp.int64(32)) | wp.int64(hi)
+  if has_pairs:
+    pos = _bsearch_int64(pair_signature, key64)
+    if pos >= 0:
+      return pair_signature_id[pos]
+
+  b1 = geom_bodyid[lo]
+  b2 = geom_bodyid[hi]
+  w1 = body_weldid[b1]
+  w2 = body_weldid[b2]
+  if w1 == w2:
+    return -2
+  if body_dofnum[w1] == 0 and body_dofnum[w2] == 0:
+    return -2
+  if filterparent and w1 != 0 and w2 != 0:
+    if w1 == body_weldid[body_parentid[w2]] or w2 == body_weldid[body_parentid[w1]]:
+      return -2
+  if ((geom_contype[lo] & geom_conaffinity[hi]) | (geom_contype[hi] & geom_conaffinity[lo])) == 0:
+    return -2
+  if has_body_excludes:
+    bkey = (wp.min(b1, b2) << 16) + wp.max(b1, b2)
+    if _bsearch_int32(exclude_signature, bkey):
+      return -2
+  if has_geom_excludes:
+    if _bsearch_int64(geom_exclude_signature, key64) >= 0:
+      return -2
+  return -1
+
+
 @cache_kernel
 def _sap_broadphase(
   opt_broadphase_filter: int,
@@ -561,13 +643,24 @@ def _sap_broadphase(
   enable_sleep: bool = False,
   incremental: bool = False,
   check_woke: bool = False,
+  use_nxn_table: bool = True,
+  filterparent: bool = True,
+  has_pairs: bool = False,
+  has_body_excludes: bool = False,
+  has_geom_excludes: bool = False,
+  no_mocap: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     ngeom: int,
+    body_parentid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
     geom_type: wp.array[int],
     geom_bodyid: wp.array[int],
+    geom_contype: wp.array[int],
+    geom_conaffinity: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_aabb: wp.array3d[wp.vec3],
     geom_rbound: wp.array2d[float],
@@ -575,11 +668,16 @@ def _sap_broadphase(
     geom_gap: wp.array2d[float],
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
+    exclude_signature: wp.array[int],
+    geom_exclude_signature: wp.array[wp.int64],
+    pair_signature: wp.array[wp.int64],
+    pair_signature_id: wp.array[int],
     nxn_pairid: wp.array[wp.vec2i],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
     body_awake_in: wp.array2d[int],
+    ntree_awake_in: wp.array[int],
     nworld_in: int,
     naconmax_in: int,
     # In:
@@ -598,6 +696,9 @@ def _sap_broadphase(
     worldgeomid = wp.tid()
     if wp.static(check_woke):
       if woke_in[0] == 0:
+        return
+    if wp.static(enable_sleep and not incremental and no_mocap):
+      if nworld_in == 1 and ntree_awake_in[0] == 0:
         return
 
     nworldgeom = nworld_in * ngeom
@@ -619,25 +720,7 @@ def _sap_broadphase(
       geom1 = sort_index_in[worldid, i]
       geom2 = sort_index_in[worldid, j]
 
-      # find linear index of (geom1, geom2) in upper triangular nxn_pairid
-      if geom2 < geom1:
-        idx = upper_tri_index(ngeom, geom2, geom1)
-      else:
-        idx = upper_tri_index(ngeom, geom1, geom2)
-
       worldgeomid += nsweep_in
-      pairid = nxn_pairid[idx]
-      if pairid[0] < -1 and pairid[1] < 0:
-        continue
-
-      type1 = geom_type[geom1]
-      type2 = geom_type[geom2]
-
-      if wp.static(ngeom_dataid > 1):
-        dataid_id = worldid % ngeom_dataid
-        if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
-          continue
-
       if wp.static(enable_sleep):
         if wp.static(_skip_sleep_pair(incremental))(
           geom_bodyid,
@@ -647,6 +730,46 @@ def _sap_broadphase(
           geom1,
           geom2,
         ):
+          continue
+
+      if wp.static(use_nxn_table):
+        # find linear index of (geom1, geom2) in upper triangular nxn_pairid
+        if geom2 < geom1:
+          idx = upper_tri_index(ngeom, geom2, geom1)
+        else:
+          idx = upper_tri_index(ngeom, geom1, geom2)
+        pairid = nxn_pairid[idx]
+        if pairid[0] < -1 and pairid[1] < 0:
+          continue
+      else:
+        cid = _sap_filter_pair_contact(
+          geom1,
+          geom2,
+          wp.static(filterparent),
+          wp.static(has_pairs),
+          wp.static(has_body_excludes),
+          wp.static(has_geom_excludes),
+          body_parentid,
+          body_weldid,
+          body_dofnum,
+          geom_bodyid,
+          geom_contype,
+          geom_conaffinity,
+          exclude_signature,
+          geom_exclude_signature,
+          pair_signature,
+          pair_signature_id,
+        )
+        if cid < -1:
+          continue
+        pairid = wp.vec2i(cid, -1)
+
+      type1 = geom_type[geom1]
+      type2 = geom_type[geom2]
+
+      if wp.static(ngeom_dataid > 1):
+        dataid_id = worldid % ngeom_dataid
+        if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
           continue
 
       if (
@@ -756,81 +879,95 @@ def sap_broadphase(
   check_woke = incremental and (woke is not None)
   woke_in = woke if woke is not None else d.nacon
 
-  # TODO(team): direction
-
-  # random fixed direction
-  direction = wp.vec3(0.5935, 0.7790, 0.1235)
-  direction = wp.normalize(direction)
-
-  projection_lower = wp.empty((d.nworld, m.ngeom, 2), dtype=float)
-  projection_upper = wp.empty((d.nworld, m.ngeom), dtype=float)
-  sort_index = wp.empty((d.nworld, m.ngeom, 2), dtype=int)
-  range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
-  cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
-  segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
-
-  # largest margin + gap of the explicit contact pairs containing each geom, per world only if the
-  # pair margins or gaps are batched
-  npair_margin, npair_gap = m.pair_margin.shape[0], m.pair_gap.shape[0]
-  ngeom_pair_margin = d.nworld if max(npair_margin, npair_gap) > 1 else 1
-  geom_pair_margin = wp.zeros((ngeom_pair_margin, m.ngeom), dtype=float)
-  wp.launch(
-    _sap_pair_margin(npair_margin, npair_gap),
-    dim=(ngeom_pair_margin, m.npair),
-    inputs=[m.pair_geom1, m.pair_geom2, m.pair_margin, m.pair_gap],
-    outputs=[geom_pair_margin],
-  )
-
-  wp.launch(
-    kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0], ngeom_pair_margin, check_woke),
-    dim=(d.nworld, m.ngeom),
-    inputs=[
-      m.ngeom,
-      m.geom_type,
-      m.geom_dataid,
-      m.geom_rbound,
-      m.geom_margin,
-      m.geom_gap,
-      d.geom_xpos,
-      d.nworld,
-      direction,
-      geom_pair_margin,
-      woke_in,
-    ],
-    outputs=[
-      projection_lower.reshape((-1, m.ngeom)),
-      projection_upper,
-      sort_index.reshape((-1, m.ngeom)),
-      segmented_index,
-    ],
-  )
-
-  if m.opt.broadphase == BroadphaseType.SAP_TILE:
-    wp.launch_tiled(
-      kernel=_segmented_sort(m.ngeom),
-      dim=d.nworld,
-      inputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
-      outputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
-      block_dim=m.block_dim.segmented_sort,
-    )
+  if incremental and ctx.sap_sort_index is not None and ctx.sap_cumulative_sum is not None:
+    # Pass 2 runs at identical geom poses as Pass 1: reuse the sorted sweep intervals directly
+    # without allocating sort/scan scratch, so Pass 2 is also safe inside wp.capture_if.
+    sort_index_2d = ctx.sap_sort_index
+    cumulative_sum_1d = ctx.sap_cumulative_sum
   else:
-    wp.utils.segmented_sort_pairs(
-      projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom)), nworldgeom, segmented_index
+    # TODO(team): direction
+
+    # random fixed direction
+    direction = wp.vec3(0.5935, 0.7790, 0.1235)
+    direction = wp.normalize(direction)
+
+    projection_lower = wp.empty((d.nworld, m.ngeom, 2), dtype=float)
+    projection_upper = wp.empty((d.nworld, m.ngeom), dtype=float)
+    sort_index = wp.empty((d.nworld, m.ngeom, 2), dtype=int)
+    range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
+    cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
+    segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
+
+    # largest margin + gap of the explicit contact pairs containing each geom, per world only if the
+    # pair margins or gaps are batched
+    npair_margin, npair_gap = m.pair_margin.shape[0], m.pair_gap.shape[0]
+    ngeom_pair_margin = d.nworld if max(npair_margin, npair_gap) > 1 else 1
+    geom_pair_margin = wp.zeros((ngeom_pair_margin, m.ngeom), dtype=float)
+    wp.launch(
+      _sap_pair_margin(npair_margin, npair_gap),
+      dim=(ngeom_pair_margin, m.npair),
+      inputs=[m.pair_geom1, m.pair_geom2, m.pair_margin, m.pair_gap],
+      outputs=[geom_pair_margin],
     )
 
-  wp.launch(
-    kernel=sap_range,
-    dim=(d.nworld, m.ngeom),
-    inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
-    outputs=[range_],
-  )
+    wp.launch(
+      kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0], ngeom_pair_margin, check_woke),
+      dim=(d.nworld, m.ngeom),
+      inputs=[
+        m.ngeom,
+        m.geom_type,
+        m.geom_dataid,
+        m.geom_rbound,
+        m.geom_margin,
+        m.geom_gap,
+        d.geom_xpos,
+        d.nworld,
+        direction,
+        geom_pair_margin,
+        woke_in,
+      ],
+      outputs=[
+        projection_lower.reshape((-1, m.ngeom)),
+        projection_upper,
+        sort_index.reshape((-1, m.ngeom)),
+        segmented_index,
+      ],
+    )
 
-  # scan is used for load balancing among the threads
-  wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
+    if m.opt.broadphase == BroadphaseType.SAP_TILE:
+      wp.launch_tiled(
+        kernel=_segmented_sort(m.ngeom),
+        dim=d.nworld,
+        inputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
+        outputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
+        block_dim=m.block_dim.segmented_sort,
+      )
+    else:
+      wp.utils.segmented_sort_pairs(
+        projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom)), nworldgeom, segmented_index
+      )
+
+    wp.launch(
+      kernel=sap_range,
+      dim=(d.nworld, m.ngeom),
+      inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
+      outputs=[range_],
+    )
+
+    # scan is used for load balancing among the threads
+    wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
+
+    sort_index_2d = sort_index.reshape((-1, m.ngeom))
+    cumulative_sum_1d = cumulative_sum.reshape(-1)
+    if enable_sleep and not incremental:
+      ctx.sap_sort_index = sort_index_2d
+      ctx.sap_cumulative_sum = cumulative_sum_1d
 
   # estimate number of overlap checks
   # assumes each geom has 5 other geoms (batched over all worlds)
   nsweep = 5 * nworldgeom
+  use_nxn_table = m.nxn_pairid.shape[0] > 0
+  filterparent = not bool(m.opt.disableflags & DisableBit.FILTERPARENT)
   wp.launch(
     kernel=_sap_broadphase(
       m.opt.broadphase_filter,
@@ -844,12 +981,23 @@ def sap_broadphase(
       enable_sleep,
       incremental,
       check_woke,
+      use_nxn_table,
+      filterparent,
+      m.pair_signature.shape[0] > 0,
+      m.exclude_signature.shape[0] > 0,
+      m.geom_exclude_signature.shape[0] > 0,
+      m.nmocap == 0,
     ),
     dim=nsweep,
     inputs=[
       m.ngeom,
+      m.body_parentid,
+      m.body_weldid,
+      m.body_dofnum,
       m.geom_type,
       m.geom_bodyid,
+      m.geom_contype,
+      m.geom_conaffinity,
       m.geom_dataid,
       m.geom_aabb,
       m.geom_rbound,
@@ -857,14 +1005,19 @@ def sap_broadphase(
       m.geom_gap,
       m.pair_margin,
       m.pair_gap,
+      m.exclude_signature,
+      m.geom_exclude_signature,
+      m.pair_signature,
+      m.pair_signature_id,
       m.nxn_pairid,
       d.geom_xpos,
       d.geom_xquat,
       d.body_awake,
+      d.ntree_awake,
       d.nworld,
       d.naconmax,
-      sort_index.reshape((-1, m.ngeom)),
-      cumulative_sum.reshape(-1),
+      sort_index_2d,
+      cumulative_sum_1d,
       nsweep,
       awake_prev_in,
       woke_in,

@@ -444,27 +444,31 @@ def solve_general(m, d, factor, diag, x, y, prefix, done=None, tree_active=None,
   wp.launch(_demote(done is not None), dim=(d.nworld, m.nv), inputs=[done, out], outputs=[x])
 
 
-@wp.kernel
-def _inverse_build(
-  start: int, groups: wp.array[wp.vec3i], rowadr: wp.array[int], rownnz: wp.array[int],
-  colind: wp.array[int], factor: wp.array2d[wp.float64], inverse: wp.array2d[wp.float64],
-):
-  group, tid = wp.tid()
-  nodes = groups[start + group]
-  for r in range(3):
-    i = nodes[r]
-    if i >= 0:
-      for j in range(tid, rownnz[i], wp.block_dim()):
-        p = rowadr[i] + j
-        if colind[p] == i:
-          inverse[0, p] = wp.float64(1.0)
-        else:
-          total = wp.float64(0.0)
-          for q in range(p, rowadr[i] + rownnz[i] - 1):
-            k = colind[q]
-            total += factor[0, q] * inverse[0, rowadr[k] + j]
-          inverse[0, p] = -total
-    _sync()
+@cache_kernel
+def _inverse_build(enable_sleep: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    start: int, groups: wp.array[wp.vec3i], treeid: wp.array[int], awake: wp.array2d[int],
+    rowadr: wp.array[int], rownnz: wp.array[int], colind: wp.array[int],
+    factor: wp.array2d[wp.float64], inverse: wp.array2d[wp.float64],
+  ):
+    group, tid = wp.tid()
+    nodes = groups[start + group]
+    for r in range(3):
+      i = nodes[r]
+      if i >= 0 and not (wp.static(enable_sleep) and awake[0, treeid[i]] == 0):
+        for j in range(tid, rownnz[i], wp.block_dim()):
+          p = rowadr[i] + j
+          if colind[p] == i:
+            inverse[0, p] = wp.float64(1.0)
+          else:
+            total = wp.float64(0.0)
+            for q in range(p, rowadr[i] + rownnz[i] - 1):
+              k = colind[q]
+              total += factor[0, q] * inverse[0, rowadr[k] + j]
+            inverse[0, p] = -total
+      _sync()
+  return kernel
 
 
 @cache_kernel
@@ -524,11 +528,12 @@ def _inverse_forward(masked: bool, enable_sleep: bool):
 
 def factor_inverse(m, d):
   """Build the chain-closed inverse of the coupled triangular factor."""
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   offsets = m.efm_inverse_offsets_host
   for start, end in zip(offsets[:-1], offsets[1:]):
     wp.launch_tiled(
-      _inverse_build, dim=end - start,
-      inputs=[start, m.efm_inverse_groups, m.efm_qH_rowadr, m.efm_qH_rownnz,
+      _inverse_build(enable_sleep), dim=end - start,
+      inputs=[start, m.efm_inverse_groups, m.dof_treeid, d.tree_awake, m.efm_qH_rowadr, m.efm_qH_rownnz,
               m.efm_qH_colind, d.efm_qHLD64],
       outputs=[d.efm_inverse64], block_dim=128,
     )

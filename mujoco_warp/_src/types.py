@@ -1730,6 +1730,9 @@ class Model:
     nxn_pairid: contact pair id, -1 if not predefined,
                   -2 if skipped
                 collision id, else -1
+    geom_exclude_signature: sorted unordered (g1 << 32) | g2 geom pairs excluded from automatic contacts
+    pair_signature: sorted unordered (g1 << 32) | g2 keys for explicit contact pairs
+    pair_signature_id: pair index in [0, npair) matching pair_signature
     geom_pair_type_count: count of max number of each
                           potential collision
     geom_plugin_index: geom index in plugin array            (ngeom,)
@@ -2342,6 +2345,9 @@ class Model:
   nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
   nxn_filtered_index: array("nnxn_geom_pair_filtered", int)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
+  geom_exclude_signature: array("ngeom_exclude", wp.int64)
+  pair_signature: array("npair", wp.int64)
+  pair_signature_id: array("npair", int)
   geom_pair_type_count: tuple[int, ...]
   geom_plugin_index: array("ngeom", int)
   eq_connect_adr: array("neq_connect", int)
@@ -2423,7 +2429,7 @@ class Model:
   efm_inverse_colrow: array("nefm_inverse", int)
   efm_inverse_perm: array("nefm_inverse", int)
   efm_inverse_offsets_host: tuple[int, ...]
-  M_elemid: array("nv", "nv", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
+  M_elemid: array("nM_elemid", "nM_elemid", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
