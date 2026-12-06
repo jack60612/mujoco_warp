@@ -472,7 +472,7 @@ def _inverse_build(enable_sleep: bool):
 
 
 @cache_kernel
-def _inverse_transpose(masked: bool, world_masked: bool, enable_sleep: bool):
+def _inverse_transpose(masked: bool, world_masked: bool, enable_sleep: bool, same_tree: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     colptr: wp.array[int], colrow: wp.array[int], perm: wp.array[int],
@@ -484,11 +484,16 @@ def _inverse_transpose(masked: bool, world_masked: bool, enable_sleep: bool):
     if wp.static(masked):
       if done[0]:
         return
+    if wp.static(enable_sleep and same_tree):
+      if awake[0, treeid[row]] == 0:
+        if lane == 0:
+          mid[0, row] = wp.float64(0.0)
+        return
     total = wp.float64(0.0)
     for j in range(colptr[row] + lane, colptr[row + 1], 32):
       i = colrow[j]
       value = y[0, i]
-      if wp.static(enable_sleep):
+      if wp.static(enable_sleep and not same_tree):
         if awake[0, treeid[i]] == 0:
           value = 0.0
       total += inverse[0, perm[j]] * wp.float64(value)
@@ -514,14 +519,16 @@ def _inverse_forward(masked: bool, enable_sleep: bool):
     if wp.static(masked):
       if done[0]:
         return
+    if wp.static(enable_sleep):
+      if awake[0, treeid[row]] == 0:
+        if lane == 0:
+          out[0, row] = 0.0
+        return
     total = wp.float64(0.0)
     for j in range(rowadr[row] + lane, rowadr[row] + rownnz[row], 32):
       total += inverse[0, j] * mid[0, colind[j]]
     total = _warp_sum64(total, 32)
     if lane == 0:
-      if wp.static(enable_sleep):
-        if awake[0, treeid[row]] == 0:
-          total = wp.float64(0.0)
       out[0, row] = float(total)
   return kernel
 
@@ -540,7 +547,7 @@ def factor_inverse(m, d):
 
 
 @cache_kernel
-def _inverse_transpose64(masked: bool, enable_sleep: bool):
+def _inverse_transpose64(masked: bool, enable_sleep: bool, same_tree: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     colptr: wp.array[int], colrow: wp.array[int], perm: wp.array[int],
@@ -552,11 +559,16 @@ def _inverse_transpose64(masked: bool, enable_sleep: bool):
     if wp.static(masked):
       if done[0]:
         return
+    if wp.static(enable_sleep and same_tree):
+      if awake[0, treeid[row]] == 0:
+        if lane == 0:
+          mid[0, row] = wp.float64(0.0)
+        return
     total = wp.float64(0.0)
     for j in range(colptr[row] + lane, colptr[row + 1], 32):
       i = colrow[j]
       value = y[0, i]
-      if wp.static(enable_sleep):
+      if wp.static(enable_sleep and not same_tree):
         if awake[0, treeid[i]] == 0:
           value = wp.float64(0.0)
       total += inverse[0, perm[j]] * value
@@ -578,14 +590,16 @@ def _inverse_forward64(masked: bool, enable_sleep: bool):
     if wp.static(masked):
       if done[0]:
         return
+    if wp.static(enable_sleep):
+      if awake[0, treeid[row]] == 0:
+        if lane == 0:
+          out[0, row] = wp.float64(0.0)
+        return
     total = wp.float64(0.0)
     for j in range(rowadr[row] + lane, rowadr[row] + rownnz[row], 32):
       total += inverse[0, j] * mid[0, colind[j]]
     total = _warp_sum64(total, 32)
     if lane == 0:
-      if wp.static(enable_sleep):
-        if awake[0, treeid[row]] == 0:
-          total = wp.float64(0.0)
       out[0, row] = total
   return kernel
 
@@ -593,8 +607,9 @@ def _inverse_forward64(masked: bool, enable_sleep: bool):
 def solve_inverse64(m, d, x64, y64, done=None):
   """Apply the chain-closed inverse in double precision to a float64 right-hand side."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  same_tree = bool(getattr(m, "efm_inverse_same_tree", False))
   wp.launch(
-    _inverse_transpose64(done is not None, enable_sleep), dim=(m.nv, 32),
+    _inverse_transpose64(done is not None, enable_sleep, same_tree), dim=(m.nv, 32),
     inputs=[m.efm_inverse_colptr, m.efm_inverse_colrow, m.efm_inverse_perm,
             m.dof_treeid, d.tree_awake, d.efm_inverse64, y64, d.efm_qHDiagInv64, done],
     outputs=[d.solve_m64_rhs], block_dim=32,
@@ -610,8 +625,9 @@ def solve_inverse64(m, d, x64, y64, done=None):
 def solve_inverse(m, d, x, y, done=None, sparse_active=None):
   """Apply the chain-closed inverse to a single world's right-hand side."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  same_tree = bool(getattr(m, "efm_inverse_same_tree", False))
   wp.launch(
-    _inverse_transpose(done is not None, sparse_active is not None, enable_sleep), dim=(m.nv, 32),
+    _inverse_transpose(done is not None, sparse_active is not None, enable_sleep, same_tree), dim=(m.nv, 32),
     inputs=[m.efm_inverse_colptr, m.efm_inverse_colrow, m.efm_inverse_perm,
             m.dof_treeid, d.tree_awake, d.efm_inverse64, y, d.efm_qHDiagInv64, done, sparse_active],
     outputs=[d.solve_m64_rhs], block_dim=32,

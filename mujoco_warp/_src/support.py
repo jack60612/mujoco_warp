@@ -928,14 +928,16 @@ def _warp_sum_f32(value: float) -> float:
 
 
 @cache_kernel
-def mul_m_warp_kernel(check_skip: bool):
+def mul_m_warp_kernel(check_skip: bool, skip_sleeping: bool = False):
   @wp.kernel(module="unique", grid_stride=False)
   def _mul_m_warp(
     # Model:
     M_mulm_rowadr: wp.array[int],
     M_mulm_entry: wp.array[wp.uint64],
+    dof_treeid: wp.array[int],
     # Data in:
     M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     # In:
     vec: wp.array2d[float],
     skip: wp.array[bool],
@@ -947,6 +949,12 @@ def mul_m_warp_kernel(check_skip: bool):
 
     if wp.static(check_skip):
       if skip[worldid]:
+        return
+
+    if wp.static(skip_sleeping):
+      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+        if lane == 0:
+          res[worldid, dofid] = 0.0
         return
 
     acc = float(0.0)
@@ -977,12 +985,14 @@ def _warp_sum_f64(value: wp.float64) -> wp.float64:
 
 
 @cache_kernel
-def mul_m64_warp_kernel(check_skip: bool):
+def mul_m64_warp_kernel(check_skip: bool, skip_sleeping: bool = False):
   @wp.kernel(module="unique", grid_stride=False)
   def _mul_m64_warp(
     M_mulm_rowadr: wp.array[int],
     M_mulm_entry: wp.array[wp.uint64],
+    dof_treeid: wp.array[int],
     M64_in: wp.array2d[wp.float64],
+    tree_awake_in: wp.array2d[int],
     vec: wp.array2d[float],
     skip: wp.array[bool],
     res64: wp.array2d[wp.float64],
@@ -992,6 +1002,12 @@ def mul_m64_warp_kernel(check_skip: bool):
 
     if wp.static(check_skip):
       if skip[worldid]:
+        return
+
+    if wp.static(skip_sleeping):
+      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+        if lane == 0:
+          res64[worldid, dofid] = wp.float64(0.0)
         return
 
     acc = wp.float64(0.0)
@@ -1014,14 +1030,15 @@ def mul_m64(
   res64: wp.array2d[wp.float64],
   vec: wp.array2d[float],
   skip: Optional[wp.array] = None,
+  skip_sleeping: bool = False,
 ):
   """Double-precision M64 @ vec for sparse CUDA models."""
   check_skip = skip is not None
   skip = skip or wp.empty(0, dtype=bool)
   wp.launch(
-    mul_m64_warp_kernel(check_skip),
+    mul_m64_warp_kernel(check_skip, skip_sleeping),
     dim=(d.nworld, m.nv, 32),
-    inputs=[m.M_mulm_rowadr, m.M_mulm_entry, d.M64, vec, skip],
+    inputs=[m.M_mulm_rowadr, m.M_mulm_entry, m.dof_treeid, d.M64, d.tree_awake, vec, skip],
     outputs=[res64],
     block_dim=128,
   )
@@ -1097,6 +1114,7 @@ def mul_m(
   vec: wp.array2d[float],
   skip: Optional[wp.array] = None,
   M: Optional[wp.array] = None,
+  skip_sleeping: bool = False,
 ):
   """Multiply vectors by inertia matrix; optionally skip per world.
 
@@ -1124,9 +1142,9 @@ def mul_m(
     )
   elif M.device.is_cuda and m.nv >= 128:
     wp.launch(
-      mul_m_warp_kernel(check_skip),
+      mul_m_warp_kernel(check_skip, skip_sleeping),
       dim=(d.nworld, m.nv, 32),
-      inputs=[m.M_mulm_rowadr, m.M_mulm_entry, M, vec, skip],
+      inputs=[m.M_mulm_rowadr, m.M_mulm_entry, m.dof_treeid, M, d.tree_awake, vec, skip],
       outputs=[res],
       block_dim=128,
     )

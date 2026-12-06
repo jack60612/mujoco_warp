@@ -28,6 +28,7 @@ from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
@@ -427,50 +428,60 @@ def _spring_damper_flexedge_passive(nv: int, deterministic: bool = False):
   return kernel
 
 
-@wp.kernel
-def _gravity_force(
-  # Model:
-  opt_gravity: wp.array[wp.vec3],
-  body_parentid: wp.array[int],
-  body_rootid: wp.array[int],
-  body_mass: wp.array2d[float],
-  body_gravcomp: wp.array2d[float],
-  dof_bodyid: wp.array[int],
-  body_subtreenum: wp.array[int],
-  body_isdofancestor: wp.array2d[int],
-  # Data in:
-  xipos_in: wp.array2d[wp.vec3],
-  subtree_com_in: wp.array2d[wp.vec3],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # Data out:
-  qfrc_gravcomp_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  gravity = opt_gravity[worldid % opt_gravity.shape[0]]
+@cache_kernel
+def _gravity_force(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_gravity: wp.array[wp.vec3],
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_mass: wp.array2d[float],
+    body_gravcomp: wp.array2d[float],
+    dof_bodyid: wp.array[int],
+    dof_treeid: wp.array[int],
+    body_subtreenum: wp.array[int],
+    body_isdofancestor: wp.array2d[int],
+    # Data in:
+    xipos_in: wp.array2d[wp.vec3],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # Data out:
+    qfrc_gravcomp_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    if wp.static(enable_sleep):
+      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+        qfrc_gravcomp_out[worldid, dofid] = 0.0
+        return
+    gravity = opt_gravity[worldid % opt_gravity.shape[0]]
 
-  # the dof's subtree is the contiguous body range [b, b + body_subtreenum[b])
-  dofbodyid = dof_bodyid[dofid]
-  qfrc = float(0.0)
-  for bodyid in range(dofbodyid, dofbodyid + body_subtreenum[dofbodyid]):
-    gravcomp = body_gravcomp[worldid % body_gravcomp.shape[0], bodyid]
-    if gravcomp != 0.0:
-      force = -gravity * body_mass[worldid % body_mass.shape[0], bodyid] * gravcomp
-      pos = xipos_in[worldid, bodyid]
-      jac, _ = support.jac_dof(
-        body_parentid,
-        body_rootid,
-        dof_bodyid,
-        body_isdofancestor,
-        subtree_com_in,
-        cdof_in,
-        pos,
-        bodyid,
-        dofid,
-        worldid,
-      )
-      qfrc += wp.dot(jac, force)
+    # the dof's subtree is the contiguous body range [b, b + body_subtreenum[b])
+    dofbodyid = dof_bodyid[dofid]
+    qfrc = float(0.0)
+    for bodyid in range(dofbodyid, dofbodyid + body_subtreenum[dofbodyid]):
+      gravcomp = body_gravcomp[worldid % body_gravcomp.shape[0], bodyid]
+      if gravcomp != 0.0:
+        force = -gravity * body_mass[worldid % body_mass.shape[0], bodyid] * gravcomp
+        pos = xipos_in[worldid, bodyid]
+        jac, _ = support.jac_dof(
+          body_parentid,
+          body_rootid,
+          dof_bodyid,
+          body_isdofancestor,
+          subtree_com_in,
+          cdof_in,
+          pos,
+          bodyid,
+          dofid,
+          worldid,
+        )
+        qfrc += wp.dot(jac, force)
 
-  qfrc_gravcomp_out[worldid, dofid] = qfrc
+    qfrc_gravcomp_out[worldid, dofid] = qfrc
+
+  return kernel
 
 
 @wp.kernel
@@ -5507,9 +5518,10 @@ def passive(m: Model, d: Data):
     )
 
   gravity_enabled = not (m.opt.disableflags & DisableBit.GRAVITY)
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   if gravity_enabled:
     wp.launch(
-      _gravity_force,
+      _gravity_force(enable_sleep),
       dim=(d.nworld, m.nv),
       inputs=[
         m.opt.gravity,
@@ -5518,11 +5530,13 @@ def passive(m: Model, d: Data):
         m.body_mass,
         m.body_gravcomp,
         m.dof_bodyid,
+        m.dof_treeid,
         m.body_subtreenum,
         m.body_isdofancestor,
         d.xipos,
         d.subtree_com,
         d.cdof,
+        d.tree_awake,
       ],
       outputs=[d.qfrc_gravcomp],
     )

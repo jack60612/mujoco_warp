@@ -233,34 +233,41 @@ def assemble(m, d):
     or wp.config.deterministic != wp.DeterministicMode.NOT_GUARANTEED
     or accumulate.module.options["deterministic"] != wp.DeterministicMode.NOT_GUARANTEED
   )
-  if owned:
-    wp.launch(
-      _owned_crb(enable_sleep), dim=(d.nworld, m.nbody),
-      inputs=[m.body_treeid, m.body_subtreenum, d.cinert, d.tree_awake], outputs=[d.crb64, d.crb],
-    )
-  else:
-    wp.launch(
-      _init_crb(enable_sleep), dim=(d.nworld, m.nbody),
-      inputs=[m.body_treeid, d.cinert, d.tree_awake], outputs=[d.crb64],
-    )
-    for level in reversed(m.body_tree):
+
+  def _run():
+    if owned:
       wp.launch(
-        accumulate, dim=(d.nworld, level.size),
-        inputs=[m.body_treeid, m.body_parentid, level, d.tree_awake], outputs=[d.crb64],
+        _owned_crb(enable_sleep), dim=(d.nworld, m.nbody),
+        inputs=[m.body_treeid, m.body_subtreenum, d.cinert, d.tree_awake], outputs=[d.crb64, d.crb],
+      )
+    else:
+      wp.launch(
+        _init_crb(enable_sleep), dim=(d.nworld, m.nbody),
+        inputs=[m.body_treeid, d.cinert, d.tree_awake], outputs=[d.crb64],
+      )
+      for level in reversed(m.body_tree):
+        wp.launch(
+          accumulate, dim=(d.nworld, level.size),
+          inputs=[m.body_treeid, m.body_parentid, level, d.tree_awake], outputs=[d.crb64],
+        )
+      wp.launch(
+        _export_crb(enable_sleep), dim=(d.nworld, m.nbody),
+        inputs=[m.body_treeid, d.crb64, d.tree_awake], outputs=[d.crb],
       )
     wp.launch(
-      _export_crb(enable_sleep), dim=(d.nworld, m.nbody),
-      inputs=[m.body_treeid, d.crb64, d.tree_awake], outputs=[d.crb],
+      _mass(enable_sleep), dim=(d.nworld, m.nv),
+      inputs=[
+        m.jnt_actuatorid, m.dof_bodyid, m.dof_jntid, m.dof_parentid, m.dof_treeid,
+        m.dof_armature, m.actuator_trntype, m.actuator_trnid, m.actuator_armature,
+        m.actuator_gear, m.M_rownnz, m.M_rowadr, d.cdof, d.crb64, d.tree_awake,
+      ],
+      outputs=[d.M64, d.M],
     )
-  wp.launch(
-    _mass(enable_sleep), dim=(d.nworld, m.nv),
-    inputs=[
-      m.jnt_actuatorid, m.dof_bodyid, m.dof_jntid, m.dof_parentid, m.dof_treeid,
-      m.dof_armature, m.actuator_trntype, m.actuator_trnid, m.actuator_armature,
-      m.actuator_gear, m.M_rownnz, m.M_rowadr, d.cdof, d.crb64, d.tree_awake,
-    ],
-    outputs=[d.M64, d.M],
-  )
+
+  if enable_sleep and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 def tendon_armature(m, d):
