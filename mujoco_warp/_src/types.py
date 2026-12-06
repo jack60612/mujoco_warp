@@ -2429,6 +2429,7 @@ class Model:
   efm_inverse_colrow: array("nefm_inverse", int)
   efm_inverse_perm: array("nefm_inverse", int)
   efm_inverse_offsets_host: tuple[int, ...]
+  efm_inverse_same_tree: bool
   M_elemid: array("nM_elemid", "nM_elemid", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M

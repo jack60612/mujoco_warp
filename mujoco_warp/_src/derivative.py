@@ -4869,18 +4869,7 @@ def eff_shift(m: Model, d: Data):
     )
 
 
-@event_scope
-def eff_actuation(m: Model, d: Data):
-  """Evaluates actuation-stage metric terms and factors the backbone qH."""
-  if m.opt.integrator != IntegratorType.DISCRETE:
-    return
-
-  if m.nhistory > 0:
-    ctrl = wp.empty((d.nworld, m.nu), dtype=float)
-    history.read_ctrl_delayed(m, d, ctrl)
-  else:
-    ctrl = d.ctrl
-
+def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
   d.efm_ca.zero_()
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
@@ -5114,6 +5103,25 @@ def eff_actuation(m: Model, d: Data):
       mass64.factor_inverse(m, d)
 
 
+@event_scope
+def eff_actuation(m: Model, d: Data):
+  """Evaluates actuation-stage metric terms and factors the backbone qH."""
+  if m.opt.integrator != IntegratorType.DISCRETE:
+    return
+
+  if m.nhistory > 0:
+    ctrl = wp.empty((d.nworld, m.nu), dtype=float)
+    history.read_ctrl_delayed(m, d, ctrl)
+  else:
+    ctrl = d.ctrl
+
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  if enable_sleep and d.nworld == 1 and m.opt.graph_conditional and not m.efm_chol_active and m.nefmK == 0:
+    wp.capture_if(d.ntree_awake, on_true=_eff_actuation_impl, m=m, d=d, ctrl=ctrl)
+  else:
+    _eff_actuation_impl(m, d, ctrl)
+
+
 def eff_solve_qH(
   m: Model, d: Data, res: wp.array2d[float], vec: wp.array2d[float],
   done: Optional[wp.array] = None, tree_active: Optional[wp.array] = None,
@@ -5236,7 +5244,8 @@ def eff_mul_m64(
   skip: Optional[wp.array] = None,
 ):
   """Double-precision M_hat @ vec for the row-Newton discrete path (nflex=0, nefmK=0)."""
-  support.mul_m64(m, d, res64, vec, skip=skip)
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  support.mul_m64(m, d, res64, vec, skip=skip, skip_sleeping=enable_sleep)
   check_skip = skip is not None
   skip_arr = skip if check_skip else m.body_is_free
   wp.launch(
@@ -5276,7 +5285,8 @@ def eff_mul_m(
   Inside wp.capture_while, where memory cannot be allocated, pass efm_con and flex_scratch
   from eff_mul_m_scratch, built before the loop.
   """
-  support.mul_m(m, d, res, vec, skip=skip)
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  support.mul_m(m, d, res, vec, skip=skip, skip_sleeping=enable_sleep)
   if m.opt.integrator == IntegratorType.DISCRETE:
     check_skip = skip is not None
     skip_arr = skip if check_skip else m.body_is_free

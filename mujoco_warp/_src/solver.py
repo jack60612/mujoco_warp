@@ -324,9 +324,40 @@ def _inertia_scale_tiled(
     inertia_scale_out[worldid] = 1.0 / wp.max(types.MJ_MINVAL, trace)
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _inertia_scale_sleep_tiled(
+  # Model:
+  M_rownnz: wp.array[int],
+  M_rowadr: wp.array[int],
+  # Data in:
+  M_in: wp.array2d[float],
+  ncdof_in: wp.array[int],
+  cdof_dof_in: wp.array2d[int],
+  # Out:
+  inertia_scale_out: wp.array[float],
+):
+  worldid, lane = wp.tid()
+  ncdof = ncdof_in[worldid]
+  partial = float(0.0)
+  for c in range(lane, ncdof, wp.block_dim()):
+    dof = cdof_dof_in[worldid, c]
+    partial += M_in[worldid, M_rowadr[dof] + M_rownnz[dof] - 1]
+  total = wp.tile_sum(wp.tile(partial, preserve_type=True))[0]
+  if lane == 0:
+    inertia_scale_out[worldid] = 1.0 / wp.max(types.MJ_MINVAL, total)
+
+
 def launch_inertia_scale(m: types.Model, M: wp.array2d[float], inertia_scale: wp.array[float], d: types.Data | None = None):
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP) and d is not None
-  if not enable_sleep and m.nv > smooth.WORLD_SUM_BLOCK:
+  if enable_sleep and m.nv > smooth.WORLD_SUM_BLOCK:
+    wp.launch_tiled(
+      _inertia_scale_sleep_tiled,
+      dim=M.shape[0],
+      inputs=[m.M_rownnz, m.M_rowadr, M, d.ncdof, d.cdof_dof],
+      outputs=[inertia_scale],
+      block_dim=smooth.WORLD_SUM_BLOCK,
+    )
+  elif not enable_sleep and m.nv > smooth.WORLD_SUM_BLOCK:
     wp.launch_tiled(
       _inertia_scale_tiled,
       dim=M.shape[0],
@@ -6708,6 +6739,19 @@ def solve(m: types.Model, d: types.Data):
 
 
 @wp.kernel
+def _solve_skip_all_asleep(
+  nefc_in: wp.array[int],
+  ntree_awake_in: wp.array[int],
+  ctx_done_out: wp.array[bool],
+  nsolving_out: wp.array[int],
+):
+  worldid = wp.tid()
+  if nefc_in[worldid] == 0 and ntree_awake_in[worldid] == 0:
+    ctx_done_out[worldid] = True
+    wp.atomic_add(nsolving_out, 0, -1)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel
 def _start_row_free_components(
   dof_treeid: wp.array[int],
   tree_active: wp.array2d[int],
@@ -6779,6 +6823,12 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
   skip_empty_newton = (
     run_qacc_smooth and m.opt.integrator == types.IntegratorType.DISCRETE and m.opt.solver == types.SolverType.NEWTON
   )
+  skip_asleep_newton = (
+    (not skip_empty_newton)
+    and bool(m.opt.enableflags & types.EnableBit.SLEEP)
+    and m.opt.integrator == types.IntegratorType.DISCRETE
+    and m.opt.solver == types.SolverType.NEWTON
+  )
   if skip_empty_newton:
     wp.launch(
       _solve_skip_empty_efc,
@@ -6786,7 +6836,14 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
       inputs=[d.nefc],
       outputs=[ctx.done, nsolving],
     )
-  if skip_empty_newton and not compact and sparse_newton_cusolver.use_row_newton(m, d) and m.opt.graph_conditional:
+  elif skip_asleep_newton:
+    wp.launch(
+      _solve_skip_all_asleep,
+      dim=d.nworld,
+      inputs=[d.nefc, d.ntree_awake],
+      outputs=[ctx.done, nsolving],
+    )
+  if (skip_empty_newton or skip_asleep_newton) and not compact and sparse_newton_cusolver.use_row_newton(m, d) and m.opt.graph_conditional:
     wp.capture_if(nsolving, on_true=_update_gradient, m=m, d=d, ctx=ctx, compact=compact)
   else:
     _update_gradient(m, d, ctx, compact=compact)

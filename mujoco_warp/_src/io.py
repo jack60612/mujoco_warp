@@ -1707,6 +1707,7 @@ def put_model(
   m.efm_inverse_colrow = np.zeros(0, dtype=np.int32)
   m.efm_inverse_perm = np.zeros(0, dtype=np.int32)
   m.efm_inverse_offsets_host = ()
+  m.efm_inverse_same_tree = False
   parents = _efm_inverse_parents(efm) if _efm_inverse_eligible(mjm, 1) else None
   if parents is not None:
     rownnz = np.asarray(efm["rownnz"], dtype=np.int32)
@@ -1731,6 +1732,7 @@ def put_model(
     rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), rownnz)
     m.efm_inverse_colrow = rows[m.efm_inverse_perm]
     m.efm_inverse_colptr = np.r_[0, np.cumsum(np.bincount(colind, minlength=mjm.nv))].astype(np.int32)
+    m.efm_inverse_same_tree = bool(len(rows) == 0 or np.all(mjm.dof_treeid[rows] == mjm.dof_treeid[colind]))
 
   # inv(M) is block diagonal per tree: one dense block per tree
   tree_area = mjm.tree_dofnum * mjm.tree_dofnum
@@ -3106,7 +3108,7 @@ def make_data(
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
   if newton_row_capacity is None:
-    newton_row_capacity = min(njmax, 2048) if mjm.nv else 0
+    newton_row_capacity = min(njmax, 4096) if mjm.nv else 0
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
     raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
 
@@ -3346,7 +3348,7 @@ def put_data(
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
   if newton_row_capacity is None:
-    newton_row_capacity = min(njmax, 2048) if mjm.nv else 0
+    newton_row_capacity = min(njmax, 4096) if mjm.nv else 0
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
     raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
 

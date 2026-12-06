@@ -1865,49 +1865,60 @@ def _rne_cacc_world(m: Model, d: Data):
     wp.launch(_cacc_world, dim=[d.nworld], inputs=[m.opt.gravity], outputs=[d.cacc])
 
 
-@wp.kernel
-def _cacc_branch(
-  # Model:
-  body_parentid: wp.array[int],
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  body_branches: wp.array[int],
-  body_branch_start: wp.array[int],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  cdof_dot_in: wp.array2d[wp.spatial_vector],
-  # In:
-  flg_acc: bool,
-  # Data out:
-  cacc_out: wp.array2d[wp.spatial_vector],
-):
-  worldid, branchid = wp.tid()
+@cache_kernel
+def _cacc_branch(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_parentid: wp.array[int],
+    body_treeid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_branches: wp.array[int],
+    body_branch_start: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    qacc_in: wp.array2d[float],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cdof_dot_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    flg_acc: bool,
+    # Data out:
+    cacc_out: wp.array2d[wp.spatial_vector],
+  ):
+    worldid, branchid = wp.tid()
 
-  start = body_branch_start[branchid]
-  end = body_branch_start[branchid + 1]
+    start = body_branch_start[branchid]
+    end = body_branch_start[branchid + 1]
 
-  bodyid = body_branches[start]
-  pid = body_parentid[bodyid]
-  local_cacc = cacc_out[worldid, pid]
-  for i in range(start, end):
-    bodyid = body_branches[i]
-    dofnum = body_dofnum[bodyid]
-    dofadr = body_dofadr[bodyid]
-    for j in range(dofnum):
-      local_cacc += cdof_dot_in[worldid, dofadr + j] * qvel_in[worldid, dofadr + j]
-      if flg_acc:
-        local_cacc += cdof_in[worldid, dofadr + j] * qacc_in[worldid, dofadr + j]
-    cacc_out[worldid, bodyid] = local_cacc
+    bodyid = body_branches[start]
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+        return
+    pid = body_parentid[bodyid]
+    local_cacc = cacc_out[worldid, pid]
+    for i in range(start, end):
+      bodyid = body_branches[i]
+      dofnum = body_dofnum[bodyid]
+      dofadr = body_dofadr[bodyid]
+      for j in range(dofnum):
+        local_cacc += cdof_dot_in[worldid, dofadr + j] * qvel_in[worldid, dofadr + j]
+        if flg_acc:
+          local_cacc += cdof_in[worldid, dofadr + j] * qacc_in[worldid, dofadr + j]
+      cacc_out[worldid, bodyid] = local_cacc
+
+  return kernel
 
 
 def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) and not flg_acc
   wp.launch(
-    _cacc_branch,
+    _cacc_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
     inputs=[
       m.body_parentid,
+      m.body_treeid,
       m.body_dofnum,
       m.body_dofadr,
       m.body_branches,
@@ -1916,57 +1927,77 @@ def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
       d.qacc,
       d.cdof,
       d.cdof_dot,
+      d.tree_awake,
       flg_acc,
     ],
     outputs=[d.cacc],
   )
 
 
-@wp.kernel
-def _cfrc(
-  # Data in:
-  cinert_in: wp.array2d[vec10],
-  cvel_in: wp.array2d[wp.spatial_vector],
-  cacc_in: wp.array2d[wp.spatial_vector],
-  cfrc_ext_in: wp.array2d[wp.spatial_vector],
-  # In:
-  flg_cfrc_ext: bool,
-  # Out:
-  cfrc_body_out: wp.array2d[wp.spatial_vector],
-):
-  worldid, bodyid = wp.tid()
-  if bodyid == 0:
-    cfrc_body_out[worldid, 0] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    return
-  cacc = cacc_in[worldid, bodyid]
-  cinert = cinert_in[worldid, bodyid]
-  cvel = cvel_in[worldid, bodyid]
-  frc = math.inert_vec(cinert, cacc)
-  frc += math.motion_cross_force(cvel, math.inert_vec(cinert, cvel))
-  if flg_cfrc_ext:
-    frc -= cfrc_ext_in[worldid, bodyid]
+@cache_kernel
+def _cfrc(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_treeid: wp.array[int],
+    # Data in:
+    cinert_in: wp.array2d[vec10],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    cacc_in: wp.array2d[wp.spatial_vector],
+    cfrc_ext_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    flg_cfrc_ext: bool,
+    # Out:
+    cfrc_body_out: wp.array2d[wp.spatial_vector],
+  ):
+    worldid, bodyid = wp.tid()
+    if bodyid == 0:
+      cfrc_body_out[worldid, 0] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+      return
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+        return
+    cacc = cacc_in[worldid, bodyid]
+    cinert = cinert_in[worldid, bodyid]
+    cvel = cvel_in[worldid, bodyid]
+    frc = math.inert_vec(cinert, cacc)
+    frc += math.motion_cross_force(cvel, math.inert_vec(cinert, cvel))
+    if flg_cfrc_ext:
+      frc -= cfrc_ext_in[worldid, bodyid]
 
-  cfrc_body_out[worldid, bodyid] = frc
+    cfrc_body_out[worldid, bodyid] = frc
+
+  return kernel
 
 
-@wp.kernel
-def _cfrc_subtree(
-  # Model:
-  body_subtreenum: wp.array[int],
-  # In:
-  cfrc_body_in: wp.array2d[wp.spatial_vector],
-  # Data out:
-  cfrc_int_out: wp.array2d[wp.spatial_vector],
-):
-  """Sums cfrc_body over the subtree, the contiguous body range [b, b + body_subtreenum[b])."""
-  worldid, bodyid = wp.tid()
-  if bodyid == 0:  # summed from the tree roots in _cfrc_world
-    return
+@cache_kernel
+def _cfrc_subtree(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_treeid: wp.array[int],
+    body_subtreenum: wp.array[int],
+    # In:
+    cfrc_body_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # Data out:
+    cfrc_int_out: wp.array2d[wp.spatial_vector],
+  ):
+    """Sums cfrc_body over the subtree, the contiguous body range [b, b + body_subtreenum[b])."""
+    worldid, bodyid = wp.tid()
+    if bodyid == 0:  # summed from the tree roots in _cfrc_world
+      return
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+        return
 
-  frc = cfrc_body_in[worldid, bodyid]
-  for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
-    frc += cfrc_body_in[worldid, j]
-  cfrc_int_out[worldid, bodyid] = frc
+    frc = cfrc_body_in[worldid, bodyid]
+    for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+      frc += cfrc_body_in[worldid, j]
+    cfrc_int_out[worldid, bodyid] = frc
+
+  return kernel
 
 
 @wp.kernel
@@ -2010,11 +2041,11 @@ def _cfrc_world_tiled(
     cfrc_int_out[worldid, 0] = frc
 
 
-def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array2d[wp.spatial_vector]] = None):
+def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array2d[wp.spatial_vector]] = None, enable_sleep: bool = False):
   """Computes cfrc_int: each body's force plus the forces of its subtree."""
   cfrc_body = cfrc_body if cfrc_body is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
-  wp.launch(_cfrc, dim=[d.nworld, m.nbody], inputs=[d.cinert, d.cvel, d.cacc, d.cfrc_ext, flg_cfrc_ext], outputs=[cfrc_body])
-  wp.launch(_cfrc_subtree, dim=(d.nworld, m.nbody), inputs=[m.body_subtreenum, cfrc_body], outputs=[d.cfrc_int])
+  wp.launch(_cfrc(enable_sleep), dim=[d.nworld, m.nbody], inputs=[m.body_treeid, d.cinert, d.cvel, d.cacc, d.cfrc_ext, d.tree_awake, flg_cfrc_ext], outputs=[cfrc_body])
+  wp.launch(_cfrc_subtree(enable_sleep), dim=(d.nworld, m.nbody), inputs=[m.body_treeid, m.body_subtreenum, cfrc_body, d.tree_awake], outputs=[d.cfrc_int])
   if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
     wp.launch_tiled(
       _cfrc_world_tiled, dim=d.nworld, inputs=[d.cfrc_int, m.body_tree[1]], outputs=[d.cfrc_int], block_dim=WORLD_SUM_BLOCK
@@ -2023,19 +2054,28 @@ def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional
     wp.launch(_cfrc_world, dim=d.nworld, inputs=[m.nbody, m.body_subtreenum, d.cfrc_int], outputs=[d.cfrc_int])
 
 
-@wp.kernel
-def _qfrc_bias(
-  # Model:
-  dof_bodyid: wp.array[int],
-  # Data in:
-  cdof_in: wp.array2d[wp.spatial_vector],
-  cfrc_int_in: wp.array2d[wp.spatial_vector],
-  # Data out:
-  qfrc_bias_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  bodyid = dof_bodyid[dofid]
-  qfrc_bias_out[worldid, dofid] = wp.dot(cdof_in[worldid, dofid], cfrc_int_in[worldid, bodyid])
+@cache_kernel
+def _qfrc_bias(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    dof_bodyid: wp.array[int],
+    dof_treeid: wp.array[int],
+    # Data in:
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cfrc_int_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # Data out:
+    qfrc_bias_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
+        return
+    bodyid = dof_bodyid[dofid]
+    qfrc_bias_out[worldid, dofid] = wp.dot(cdof_in[worldid, dofid], cfrc_int_in[worldid, bodyid])
+
+  return kernel
 
 
 @event_scope
@@ -2051,10 +2091,19 @@ def rne(m: Model, d: Data, flg_acc: bool = False, cfrc_int_in: Optional[wp.array
     flg_acc: If True, includes joint accelerations in the computation.
     cfrc_int_in: Optional pre-allocated scratch buffer for body forces.
   """
-  _rne_cacc_world(m, d)
-  _rne_cacc_forward(m, d, flg_acc=flg_acc)
-  _rne_cfrc(m, d, cfrc_body=cfrc_int_in)
-  wp.launch(_qfrc_bias, dim=[d.nworld, m.nv], inputs=[m.dof_bodyid, d.cdof, d.cfrc_int], outputs=[d.qfrc_bias])
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) and not flg_acc
+  cfrc_body = cfrc_int_in if cfrc_int_in is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+
+  def _run():
+    _rne_cacc_world(m, d)
+    _rne_cacc_forward(m, d, flg_acc=flg_acc)
+    _rne_cfrc(m, d, cfrc_body=cfrc_body, enable_sleep=enable_sleep)
+    wp.launch(_qfrc_bias(enable_sleep), dim=[d.nworld, m.nv], inputs=[m.dof_bodyid, m.dof_treeid, d.cdof, d.cfrc_int, d.tree_awake], outputs=[d.qfrc_bias])
+
+  if enable_sleep and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @wp.kernel
