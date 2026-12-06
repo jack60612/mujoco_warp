@@ -831,11 +831,13 @@ def set_const(
     if groups & types.SetConstGroup.KIN0:
       _set_kinematics0(m, d, mask)
     if groups & types.SetConstGroup.INERT0:
-      wp.copy(workspace.solve_m64_rhs, d.solve_m64_rhs)
-      wp.copy(workspace.solve_m64_x, d.solve_m64_x)
+      if m.opt.integrator == types.IntegratorType.DISCRETE:
+        wp.copy(workspace.solve_m64_rhs, d.solve_m64_rhs)
+        wp.copy(workspace.solve_m64_x, d.solve_m64_x)
       _set_inertia0(m, d, workspace, mask, world_mask is not None)
-      wp.copy(d.solve_m64_rhs, workspace.solve_m64_rhs)
-      wp.copy(d.solve_m64_x, workspace.solve_m64_x)
+      if m.opt.integrator == types.IntegratorType.DISCRETE:
+        wp.copy(d.solve_m64_rhs, workspace.solve_m64_rhs)
+        wp.copy(d.solve_m64_x, workspace.solve_m64_x)
 
     wp.copy(d.qpos, qpos_saved)
     if m.nmocap:

@@ -243,6 +243,7 @@ _TREE_CASES = (
       "smooth._joint_tendon",
       "smooth._spatial_geom_tendon",
       "smooth._spatial_site_tendon",
+      "smooth._tendon_armature",
       "smooth._tendon_bias",
       "smooth._transmission",
       "solver._JTDACJ_sparse",
