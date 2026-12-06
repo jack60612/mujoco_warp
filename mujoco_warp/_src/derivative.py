@@ -37,8 +37,6 @@ from mujoco_warp._src.support import next_act
 from mujoco_warp._src.types import FLEX_INTERP_MAX_NODES
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ROD_HINGE_SIZE
-from mujoco_warp._src.types import ConstraintState
-from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import CtrlInput
 from mujoco_warp._src.types import Data
@@ -50,7 +48,6 @@ from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
-from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import mat43
@@ -1743,128 +1740,8 @@ def actuator_moment_records(m: Model, d: Data) -> int:
   return (d.actuator_moment.shape[1] + m.nactuator - 1) // m.nactuator if m.nactuator else 0
 
 
-@cache_kernel
-def _crosstree_actuator_mul(max_records: int, deterministic: bool = False):
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    timestep: wp.array[float],
-    dof_bodyid: wp.array[int],
-    body_is_free: wp.array[bool],
-    M_elemid: wp.array2d[int],
-    rownnz: wp.array2d[int],
-    rowadr: wp.array2d[int],
-    colind: wp.array2d[int],
-    moment: wp.array2d[float],
-    velocity_deriv: wp.array2d[float],
-    vec: wp.array2d[float],
-    result: wp.array2d[float],
-  ):
-    worldid, actid = wp.tid()
-    scale = -timestep[worldid % timestep.shape[0]] * velocity_deriv[worldid, actid]
-    start = rowadr[worldid, actid]
-    count = rownnz[worldid, actid]
-    for i in range(count):
-      dofi = colind[worldid, start + i]
-      acc = float(0.0)
-      for j in range(count):
-        dofj = colind[worldid, start + j]
-        body = dof_bodyid[dofi]
-        if M_elemid[wp.max(dofi, dofj), wp.min(dofi, dofj)] < 0 and not (
-          body == dof_bodyid[dofj] and body_is_free[body]
-        ):
-          acc += moment[worldid, start + j] * vec[worldid, dofj]
-      wp.atomic_add(result, worldid, dofi, scale * moment[worldid, start + i] * acc)
-
-  return kernel
-
-
-@cache_kernel
-def _crosstree_tendon_mul(max_records: int, deterministic: bool = False):
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    timestep: wp.array[float],
-    dof_bodyid: wp.array[int],
-    body_is_free: wp.array[bool],
-    M_elemid: wp.array2d[int],
-    rownnz: wp.array[int],
-    rowadr: wp.array[int],
-    colind: wp.array[int],
-    damping: wp.array2d[float],
-    dampingpoly: wp.array2d[wp.vec2],
-    tendon_actuatorid: wp.array[int],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
-    actuator_damping: wp.array2d[float],
-    actuator_dampingpoly: wp.array2d[wp.vec2],
-    actuator_gear: wp.array2d[wp.spatial_vector],
-    ten_J: wp.array2d[float],
-    ten_velocity: wp.array2d[float],
-    vec: wp.array2d[float],
-    result: wp.array2d[float],
-  ):
-    worldid, tenid = wp.tid()
-    act_damp, act_poly = util_misc.actuator_target_damping(
-      actuator_trntype, actuator_trnid, actuator_damping, actuator_dampingpoly, actuator_gear,
-      worldid, ObjType.TENDON, tenid, tendon_actuatorid[tenid],
-    )
-    b = damping[worldid % damping.shape[0], tenid] + act_damp
-    poly = dampingpoly[worldid % dampingpoly.shape[0], tenid] + act_poly
-    scale = timestep[worldid % timestep.shape[0]] * util_misc._poly_force_deriv(
-      b, poly, ten_velocity[worldid, tenid], 1
-    )
-    start = rowadr[tenid]
-    for i in range(rownnz[tenid]):
-      dofi = colind[start + i]
-      acc = float(0.0)
-      for j in range(rownnz[tenid]):
-        dofj = colind[start + j]
-        body = dof_bodyid[dofi]
-        if M_elemid[wp.max(dofi, dofj), wp.min(dofi, dofj)] < 0 and not (
-          body == dof_bodyid[dofj] and body_is_free[body]
-        ):
-          acc += ten_J[worldid, start + j] * vec[worldid, dofj]
-      wp.atomic_add(result, worldid, dofi, scale * ten_J[worldid, start + i] * acc)
-
-  return kernel
-
-
-def crosstree_damping_mul(m: Model, d: Data, actuator_vel: wp.array, vec: wp.array, result: wp.array):
-  """Add damping terms outside the M pattern and standalone free-body blocks."""
-  deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  if m.nactuator and not (m.opt.disableflags & DisableBit.ACTUATION):
-    wp.launch(
-      _crosstree_actuator_mul(actuator_moment_records(m, d) if deterministic else 0, deterministic),
-      dim=(d.nworld, m.nactuator),
-      inputs=[m.opt.timestep, m.dof_bodyid, m.body_is_free, m.M_elemid,
-              d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment,
-              actuator_vel, vec], outputs=[result],
-    )
-  if m.ntendon and not (m.opt.disableflags & DisableBit.DAMPER):
-    wp.launch(
-      _crosstree_tendon_mul(m.max_ten_J_rownnz if deterministic else 0, deterministic), dim=(d.nworld, m.ntendon),
-      inputs=[m.opt.timestep, m.dof_bodyid, m.body_is_free, m.M_elemid,
-              m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, m.tendon_damping,
-              m.tendon_dampingpoly, m.tendon_actuatorid, m.actuator_trntype,
-              m.actuator_trnid, m.actuator_damping, m.actuator_dampingpoly, m.actuator_gear,
-              d.ten_J, d.ten_velocity, vec], outputs=[result],
-    )
-
-
 @event_scope
-def deriv_smooth_vel(
-  m: Model, d: Data, out: wp.array2d[float], free_block: Optional[wp.array2d[mat66]] = None,
-  actuator_vel: Optional[wp.array2d[float]] = None,
-):
+def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Optional[wp.array2d[mat66]] = None):
   """Analytical derivative of smooth forces w.r.t. velocities.
 
   Args:
@@ -1890,7 +1767,7 @@ def deriv_smooth_vel(
         history.read_ctrl_delayed(m, d, ctrl)
       else:
         ctrl = d.ctrl
-      vel = actuator_vel if actuator_vel is not None else wp.empty((d.nworld, m.nactuator), dtype=float)
+      vel = wp.empty((d.nworld, m.nactuator), dtype=float)
       wp.launch(
         _qderiv_actuator_passive_vel,
         dim=(d.nworld, m.nactuator),
@@ -3220,61 +3097,6 @@ def _find_csr_col(rowadr: int, rownnz: int, target_col: int, colind: wp.array[in
     else:
       hi = mid - 1
   return -1
-
-
-@wp.kernel
-def _eff_equality_rows(
-  neq: int, ntendon: int, nefc: wp.array[int], typ: wp.array2d[int], ids: wp.array2d[int], row0: wp.array2d[int]
-):
-  worldid, row = wp.tid()
-  if row >= nefc[worldid]:
-    return
-  t = typ[worldid, row]
-  obj = ids[worldid, row]
-  group = int(-1)
-  if t == ConstraintType.EQUALITY:
-    group = obj
-  elif t == ConstraintType.FRICTION_TENDON:
-    group = neq + obj
-  elif t == ConstraintType.FRICTION_DOF:
-    group = neq + ntendon + obj
-  if group >= 0:
-    if row == 0:
-      row0[worldid, group] = row
-    elif typ[worldid, row - 1] != t or ids[worldid, row - 1] != obj:
-      row0[worldid, group] = row
-
-
-@event_scope
-def eff_equality_prec(m: Model, d: Data, H: wp.array, HLD: wp.array, diag_inv: wp.array, row0: wp.array):
-  """Assemble and factor the discrete metric plus quadratic equality and friction rows."""
-  row0.fill_(-1)
-  wp.launch(
-    _eff_equality_rows, dim=(d.nworld, d.njmax),
-    inputs=[m.neq, m.ntendon, d.nefc, d.efc.type, d.efc.id, row0],
-  )
-  wp.launch(
-    metric64.equality, dim=(d.nworld, m.nv),
-    inputs=[
-      m.opt.enableflags, m.dof_treeid, d.tree_awake,
-      m.efq_qH_rownnz, m.efq_qH_rowadr, m.efq_qH_colind, m.efq_qH_madr,
-      m.efq_qH_eq_adr, m.efq_qH_eq_pair, m.efq_qH_eq_nrow,
-      m.efq_qH_ten_adr, m.efq_qH_ten_pair, d.ten_J, d.efm_ts,
-      m.efq_qH_act_adr, m.efq_qH_act_pair, d.moment_rownnz, d.moment_rowadr,
-      d.moment_colind, d.actuator_moment, d.efm_as,
-      d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, d.efc.D, d.efc.state, d.qH64, row0,
-    ],
-    outputs=[H],
-  )
-  mass64.factor_general(m, d, H, HLD, diag_inv, "efq_qH_")
-
-
-def eff_solve_equality_prec(
-  m: Model, d: Data, res: wp.array, vec: wp.array, HLD: wp.array, diag_inv: wp.array, done: wp.array,
-):
-  """Apply the double-precision equality/friction factor to unfinished worlds."""
-  mass64.solve_general(m, d, HLD, diag_inv, res, vec, "efq_qH_", done=done)
-
 
 
 @cache_kernel

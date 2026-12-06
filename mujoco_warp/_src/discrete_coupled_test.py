@@ -433,8 +433,8 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     """The exact symbolic fill reflects the declared dof order."""
     tree_first = mujoco.MjModel.from_xml_string(_xml(False))
     fruit_first = mujoco.MjModel.from_xml_string(_xml(True))
-    layout = io._efq_layout(tree_first, coupled=True)
-    reordered = io._efq_layout(fruit_first, coupled=True)
+    layout = io._efm_layout(tree_first)
+    reordered = io._efm_layout(fruit_first)
     self.assertTrue(layout["active"])
     self.assertEqual(int(layout["rownnz"].sum()), len(layout["colind"]))
     self.assertGreater(len(reordered["colind"]), len(layout["colind"]))
@@ -459,7 +459,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     rownnz, rowadr, colind = (a.numpy() for a in (m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind))
     for i in range(mjm.nv):
       np.testing.assert_array_equal(colind[rowadr[i]:rowadr[i] + rownnz[i]], np.flatnonzero(pattern[i, :i + 1]))
-    layout = io._efq_layout(mjm, coupled=True)
+    layout = io._efm_layout(mjm)
     self.assertIsNone(io._efm_inverse_parents(layout))
     self.assertEqual(len(colind), len(layout["colind"]))
     self.assertEqual(set(colind[rowadr[-1]:rowadr[-1] + rownnz[-1]]), set(range(12, 24)))
@@ -481,7 +481,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     mjm = mujoco.MjModel.from_xml_string(
       f'<mujoco><option integrator="discrete"/><worldbody>{body}</worldbody>{tendon}</mujoco>'
     )
-    layout = io._efq_layout(mjm, coupled=True)
+    layout = io._efm_layout(mjm)
     rowadr, rownnz, colind = (layout[key] for key in ("rowadr", "rownnz", "colind"))
     expected = []
     for i, k, ki in layout["all_updates"]:
@@ -501,7 +501,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     """
     mjm = mujoco.MjModel.from_xml_string(xml)
     with mock.patch.object(sparse_newton_cusolver, "MIN_ROW_NEWTON_NV", 0):
-      layout = io._efq_layout(mjm, coupled=True)
+      layout = io._efm_layout(mjm)
     self.assertTrue(layout["active"])
     np.testing.assert_array_equal(layout["rownnz"], mjm.M_rownnz)
     np.testing.assert_array_equal(layout["rowadr"], mjm.M_rowadr)
@@ -527,7 +527,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
       </mujoco>
       """
     )
-    layout = io._efq_layout(mjm, coupled=True)
+    layout = io._efm_layout(mjm)
     pairs = layout["act_pair"][:layout["act_adr"][-1]]
     ball = pairs[pairs[:, 0] == 0, 1:]
     free = pairs[pairs[:, 0] == 1, 1:]
@@ -538,7 +538,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
   def test_backbone_without_couplings(self):
     """No coupled factor outside discrete, or when no tendon/actuator couples two dofs."""
     implicitfast = mujoco.MjModel.from_xml_string(_xml(False).replace('integrator="discrete"', 'integrator="implicitfast"'))
-    self.assertFalse(io._efq_layout(implicitfast, coupled=True)["active"])
+    self.assertFalse(io._efm_layout(implicitfast)["active"])
     self.assertFalse(mjw.put_model(implicitfast).efm_qH_coupled)
     uncoupled = mujoco.MjModel.from_xml_string(
       """
@@ -551,7 +551,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
       </mujoco>
       """
     )
-    self.assertFalse(io._efq_layout(uncoupled, coupled=True)["active"])
+    self.assertFalse(io._efm_layout(uncoupled)["active"])
     self.assertFalse(mjw.put_model(uncoupled).efm_qH_coupled)
 
   @parameterized.product(
@@ -600,36 +600,6 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     mujoco.mj_forward(mjm, mjd)
     scale = np.max(np.abs(mjd.qacc))
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-4 * scale)
-
-  @parameterized.parameters(True, False)
-  def test_skip_unconstrained_trees_iterates_coupled_set(self, coupled):
-    """CG skips the row-free branch and fruit set but iterates {arm, link} together, as skip off."""
-    mjm = mujoco.MjModel.from_xml_string(_arm_xml())
-    mjm.opt.solver = mujoco.mjtSolver.mjSOL_CG
-    mjm.opt.iterations = 100
-    mjm.opt.ls_iterations = 50
-    mjd = mujoco.MjData(mjm)
-    mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
-    mujoco.mj_forward(mjm, mjd)
-
-    qacc = {}
-    for skip in (False, True):
-
-      m = mjw.put_model(mjm)
-      m.efm_qH_coupled = coupled and m.efm_qH_coupled
-      m.opt.skip_unconstrained_trees = skip
-      d = mjw.put_data(mjm, mjd)
-      d.qacc_constraint.fill_(1.0)  # a start far from the solution in every tree
-      d.solver_niter.fill_(1)  # the previous solve iterated: no idle hold of the friction-only start
-      mjw.forward(m, d)
-      qacc[skip] = d.qacc.numpy()[0]
-      self.assertEqual(int(d.nefc.numpy()[0]), 1)
-
-    mujoco.mj_forward(mjm, mjd)
-    scale = np.max(np.abs(mjd.qacc))
-    np.testing.assert_allclose(qacc[False], mjd.qacc, rtol=1e-3, atol=1e-4 * scale)
-    np.testing.assert_allclose(qacc[True], mjd.qacc, rtol=1e-3, atol=1e-4 * scale)
-    np.testing.assert_allclose(qacc[True], qacc[False], rtol=1e-3, atol=1e-4 * scale)
 
   def test_qacc_constraint_is_the_previous_constraint_acceleration(self):
     """A discrete step stores qacc - qacc_smooth for the next start; reset_data zeroes it."""

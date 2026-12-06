@@ -588,12 +588,11 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
   }
 
 
-_EFQ_EQUALITY_ROWS = {int(types.EqType.CONNECT): 3, int(types.EqType.WELD): 6, int(types.EqType.JOINT): 1}
-_EFQ_BIAS = {int(x) for x in (mujoco.mjtBias.mjBIAS_AFFINE, mujoco.mjtBias.mjBIAS_SO3, mujoco.mjtBias.mjBIAS_DCMOTOR, mujoco.mjtBias.mjBIAS_MUSCLE)}
-_EFQ_GAIN = {int(x) for x in (mujoco.mjtGain.mjGAIN_AFFINE, mujoco.mjtGain.mjGAIN_SO3, mujoco.mjtGain.mjGAIN_DCMOTOR, mujoco.mjtGain.mjGAIN_MUSCLE)}
+_EFM_BIAS = {int(x) for x in (mujoco.mjtBias.mjBIAS_AFFINE, mujoco.mjtBias.mjBIAS_SO3, mujoco.mjtBias.mjBIAS_DCMOTOR, mujoco.mjtBias.mjBIAS_MUSCLE)}
+_EFM_GAIN = {int(x) for x in (mujoco.mjtGain.mjGAIN_AFFINE, mujoco.mjtGain.mjGAIN_SO3, mujoco.mjtGain.mjGAIN_DCMOTOR, mujoco.mjtGain.mjGAIN_MUSCLE)}
 
 
-def _efq_chain(mjm: mujoco.MjModel, body: int) -> list[int]:
+def _body_dof_chain(mjm: mujoco.MjModel, body: int) -> list[int]:
   while body > 0 and not mjm.body_dofnum[body]:
     body = int(mjm.body_parentid[body])
   if not mjm.body_dofnum[body]:
@@ -606,54 +605,18 @@ def _efq_chain(mjm: mujoco.MjModel, body: int) -> list[int]:
   return result
 
 
-def _efq_layout(mjm: mujoco.MjModel, coupled: bool = False, size_only: bool = False) -> dict:
-  """Symbolic reverse-LDL layout for the metric and, optionally, covered constraint rows."""
-  groups = []
-  for eq in range(0 if coupled else mjm.neq):
-    rows = _EFQ_EQUALITY_ROWS.get(int(mjm.eq_type[eq]), 0)
-    if not rows:
-      continue
-    if mjm.eq_type[eq] == types.EqType.JOINT:
-      dofs = [int(mjm.jnt_dofadr[mjm.eq_obj1id[eq]])]
-      if mjm.eq_obj2id[eq] >= 0:
-        dofs.append(int(mjm.jnt_dofadr[mjm.eq_obj2id[eq]]))
-    else:
-      bodies = [int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])]
-      if mjm.eq_objtype[eq] == types.ObjType.SITE:
-        bodies = [int(mjm.site_bodyid[site]) for site in bodies]
-      dofs = [dof for body in bodies for dof in _efq_chain(mjm, int(mjm.body_weldid[body]))]
-    if dofs:
-      groups.append((eq, rows, np.unique(dofs)))
-
-  active = (
-    (coupled or is_sparse(mjm))
-    and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
-    and not mjm.nflex
-    and (coupled or (bool(groups) and mjm.opt.solver == mujoco.mjtSolver.mjSOL_CG))
-  )
+def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
+  """Symbolic reverse-LDL layout for the coupled discrete effective metric."""
+  active = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and not mjm.nflex
   tendon_sources = []
   actuator_sources = []
   if active:
     for t in range(mjm.ntendon):
       adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
       dofs = np.asarray(mjm.ten_J_colind[adr : adr + nnz], dtype=int)
-      if not coupled and mjm.tendon_frictionloss[t] > 0 and len(dofs):
-        groups.append((mjm.neq + t, 1, np.unique(dofs)))
-      metric = mjm.tendon_stiffness[t] != 0 or np.any(mjm.tendon_stiffnesspoly[t] != 0)
-      metric |= mjm.tendon_damping[t] != 0 or np.any(mjm.tendon_dampingpoly[t] != 0)
-      metric |= any(
-        mjm.actuator_trntype[a] == mujoco.mjtTrn.mjTRN_TENDON
-        and mjm.actuator_trnid[a, 0] == t
-        and (mjm.actuator_damping[a] != 0 or np.any(mjm.actuator_dampingpoly[a] != 0))
-        for a in range(mjm.nactuator)
-      )
-      if metric or coupled:
-        tendon_sources.append((t, dofs, adr + np.arange(nnz)))
-    if not coupled:
-      for dof in np.flatnonzero(mjm.dof_frictionloss > 0):
-        groups.append((mjm.neq + mjm.ntendon + int(dof), 1, np.array([dof], dtype=int)))
+      tendon_sources.append((t, dofs, adr + np.arange(nnz)))
     for a in range(mjm.nactuator):
-      if int(mjm.actuator_biastype[a]) not in _EFQ_BIAS and int(mjm.actuator_gaintype[a]) not in _EFQ_GAIN:
+      if int(mjm.actuator_biastype[a]) not in _EFM_BIAS and int(mjm.actuator_gaintype[a]) not in _EFM_GAIN:
         continue
       trn = int(mjm.actuator_trntype[a])
       id0, id1 = mjm.actuator_trnid[a]
@@ -664,14 +627,13 @@ def _efq_layout(mjm: mujoco.MjModel, coupled: bool = False, size_only: bool = Fa
         adr, nnz = int(mjm.ten_J_rowadr[id0]), int(mjm.ten_J_rownnz[id0])
         dofs = np.unique(mjm.ten_J_colind[adr : adr + nnz])
       elif trn in (int(mujoco.mjtTrn.mjTRN_SITE), int(mujoco.mjtTrn.mjTRN_SLIDERCRANK)):
-        dofs = np.unique(_efq_chain(mjm, int(mjm.site_bodyid[id0])) + (_efq_chain(mjm, int(mjm.site_bodyid[id1])) if id1 >= 0 else []))
+        dofs = np.unique(_body_dof_chain(mjm, int(mjm.site_bodyid[id0])) + (_body_dof_chain(mjm, int(mjm.site_bodyid[id1])) if id1 >= 0 else []))
       else:
         active = False
         break
       actuator_sources.append((a, dofs, dofs))
     if (
-      coupled
-      and not any(len(np.unique(s[1])) > 1 for s in tendon_sources + actuator_sources)
+      not any(len(np.unique(s[1])) > 1 for s in tendon_sources + actuator_sources)
       and not (mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV)
     ):
       active = False
@@ -687,7 +649,7 @@ def _efq_layout(mjm: mujoco.MjModel, coupled: bool = False, size_only: bool = Fa
   keys = np.zeros(0, dtype=np.int64)
   if active:
     lower = [set(int(j) for j in mjm.M_colind[mjm.M_rowadr[i] : mjm.M_rowadr[i] + mjm.M_rownnz[i] - 1]) for i in range(nv)]
-    for dofs in [g[2] for g in groups] + [np.unique(s[1]) for s in tendon_sources + actuator_sources]:
+    for dofs in [np.unique(s[1]) for s in tendon_sources + actuator_sources]:
       for n in range(1, len(dofs)):
         lower[dofs[n]].update(int(j) for j in dofs[:n])
     parent = np.full(nv, -1, dtype=int)
@@ -730,11 +692,10 @@ def _efq_layout(mjm: mujoco.MjModel, coupled: bool = False, size_only: bool = Fa
   if size_only:
     return {"size": 0, "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
 
-
-  def pairs(sources, diagonal):
+  def pairs(sources):
     elems, triples = [], []
     for source, dofs, labels in sources if active else []:
-      a, b = np.nonzero(dofs[None, :] <= dofs[:, None] if diagonal else dofs[None, :] < dofs[:, None])
+      a, b = np.nonzero(dofs[None, :] < dofs[:, None])
       elems.extend(np.searchsorted(keys, dofs[a].astype(np.int64) * nv + dofs[b]))
       triples.extend(zip(np.full(len(a), source), labels[a], labels[b]))
     elems = np.asarray(elems, dtype=int)
@@ -742,16 +703,11 @@ def _efq_layout(mjm: mujoco.MjModel, coupled: bool = False, size_only: bool = Fa
     pair = np.asarray(triples, dtype=int).reshape(-1, 3)
     return adr, pair[np.argsort(elems, kind="stable")] if len(elems) else np.zeros((1, 3), dtype=int)
 
-  eq_adr, eq_pair = pairs([(g, dofs, dofs) for g, _, dofs in groups], True)
-  ten_adr, ten_pair = pairs(tendon_sources, False)
-  act_adr, act_pair = pairs(actuator_sources, False)
-  nrow = np.zeros(mjm.neq + mjm.ntendon + nv, dtype=int)
-  if active:
-    for group, rows, _ in groups:
-      nrow[group] = rows
+  ten_adr, ten_pair = pairs(tendon_sources)
+  act_adr, act_pair = pairs(actuator_sources)
   return dict(active=active, rownnz=rownnz, rowadr=rowadr, colind=colind, madr=madr,
-              eq_adr=eq_adr, eq_pair=eq_pair, eq_nrow=nrow, ten_adr=ten_adr, ten_pair=ten_pair,
-              act_adr=act_adr, act_pair=act_pair, all_updates=updates, level_offsets=level_offsets,
+              ten_adr=ten_adr, ten_pair=ten_pair, act_adr=act_adr, act_pair=act_pair,
+              all_updates=updates, level_offsets=level_offsets,
               factor_elem=elements, factor_elem_offsets=factor_offsets)
 
 
@@ -1011,8 +967,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   opt.deterministic = int(types.DeterminismType.NONE)
   opt.run_rne_postconstraint = False
   opt.run_qacc_smooth = True
-  opt.skip_unconstrained_trees = False
-  opt.implicit_crosstree_iterations = 0
   contact_sensor_maxmatch_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_NUMERIC, "contact_sensor_maxmatch")
   if contact_sensor_maxmatch_id > -1:
     opt.contact_sensor_maxmatch = mjm.numeric_data[mjm.numeric_adr[contact_sensor_maxmatch_id]]
@@ -1647,12 +1601,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_block_total = _lay["total"]  # packed dense region length / offset of the LDL region
   m.qLD_block_adr = _lay["dof_adr"]
 
-  efq = _efq_layout(mjm)
-  for name, value in efq.items():
-    setattr(m, "efq_qH_" + name, value)
-  m.efq_qH_level_offsets_host = tuple(int(x) for x in efq["level_offsets"])
-  m.efq_qH_factor_elem_offsets_host = tuple(int(x) for x in efq["factor_elem_offsets"])
-  efm = _efq_layout(mjm, coupled=True)
+  efm = _efm_layout(mjm)
   m.efm_qH_coupled = efm["active"]
   for name in (
     "rownnz", "rowadr", "colind", "madr", "ten_adr", "ten_pair", "act_adr", "act_pair",
@@ -2253,15 +2202,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nefm_inverse_groups": len(m.efm_inverse_groups),
       "nefm_inverse_colptr": len(m.efm_inverse_colptr),
       "nefm_inverse": len(m.efm_inverse_perm),
-      "nefq_qH": len(m.efq_qH_madr),
-      "nefq_qH_plus_1": len(m.efq_qH_eq_adr),
-      "nefq_group": len(m.efq_qH_eq_nrow),
-      "nefq_qH_eq_pair": len(m.efq_qH_eq_pair),
-      "nefq_qH_ten_pair": len(m.efq_qH_ten_pair),
-      "nefq_qH_act_pair": len(m.efq_qH_act_pair),
-      "nefq_qH_all_updates": len(m.efq_qH_all_updates),
-      "nefq_qH_level_offsets": len(m.efq_qH_level_offsets),
-      "nefq_qH_factor_elem": len(m.efq_qH_factor_elem),
       "nv_tile": m.M_tile_colmask.shape[0],
       "nv_tile_word": m.M_tile_colmask.shape[1],
       "nqD_fullm": len(m.qD_fullm_i),
@@ -3104,7 +3044,7 @@ def make_data(
   _lay = m_block_layout(mjm)
   qld_total = _lay["total"] + (mjm.nC if _lay["has_sparse"] else 0)
   sizes["qld_total"] = qld_total
-  efm = _efq_layout(mjm, coupled=True, size_only=True)
+  efm = _efm_layout(mjm, size_only=True)
   sizes["nefm_qH"] = efm["size"]
   sizes["nefm_qH_nv"] = mjm.nv if sizes["nefm_qH"] else 0
   sizes["nefm_inverse_data"] = (
@@ -3349,7 +3289,7 @@ def put_data(
   lay = m_block_layout(mjm)
   qld_total = lay["total"] + (mjm.nC if lay["has_sparse"] else 0)
   sizes["qld_total"] = qld_total
-  efm = _efq_layout(mjm, coupled=True, size_only=True)
+  efm = _efm_layout(mjm, size_only=True)
   sizes["nefm_qH"] = efm["size"]
   sizes["nefm_qH_nv"] = mjm.nv if sizes["nefm_qH"] else 0
   sizes["nefm_inverse_data"] = (
@@ -4508,8 +4448,6 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
     "opt.run_collision_detection",
     "opt.run_rne_postconstraint",
     "opt.run_qacc_smooth",
-    "opt.skip_unconstrained_trees",
-    "opt.implicit_crosstree_iterations",
   }
   mj_only_fields = {"opt.jacobian", "vis.quality.offsamples"}
 

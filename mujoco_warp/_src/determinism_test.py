@@ -267,11 +267,6 @@ _TREE_CASES = (
     ),
   ),
   dict(testcase_name="implicitfast", overrides={"opt.integrator": "IMPLICITFAST"}, covers=()),
-  dict(
-    testcase_name="implicitfast_crosstree",
-    overrides={"opt.integrator": "IMPLICITFAST", "opt.implicit_crosstree_iterations": 2},
-    covers=("derivative._crosstree_actuator_mul", "derivative._crosstree_tendon_mul"),
-  ),
   dict(testcase_name="rk4", overrides={"opt.integrator": "RK4"}, covers=()),
   dict(
     testcase_name="discrete",
@@ -294,7 +289,7 @@ _TREE_CASES = (
   ),
   dict(
     testcase_name="dense_blocks",
-    overrides={"opt.jacobian": "DENSE", "opt.integrator": "IMPLICITFAST", "opt.implicit_crosstree_iterations": 2},
+    overrides={"opt.jacobian": "DENSE"},
     covers=("smooth._solve_LD_sparse_level",),
     sparse_blocks=True,
   ),

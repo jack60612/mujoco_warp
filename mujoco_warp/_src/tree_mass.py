@@ -154,9 +154,9 @@ def _actuator_dofs(mjm, actuator):
     adr, count = int(mjm.ten_J_rowadr[id0]), int(mjm.ten_J_rownnz[id0])
     return list(mjm.ten_J_colind[adr:adr + count])
   if trn in (int(mujoco.mjtTrn.mjTRN_SITE), int(mujoco.mjtTrn.mjTRN_SLIDERCRANK)):
-    dofs = io._efq_chain(mjm, int(mjm.site_bodyid[id0]))
+    dofs = io._body_dof_chain(mjm, int(mjm.site_bodyid[id0]))
     if id1 >= 0:
-      dofs += io._efq_chain(mjm, int(mjm.site_bodyid[id1]))
+      dofs += io._body_dof_chain(mjm, int(mjm.site_bodyid[id1]))
     return dofs
   return None
 
@@ -177,13 +177,9 @@ def create(mjm, d):
     return None
   if mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0:
     return None
-  layout = io._efq_layout(mjm, coupled=True)
+  layout = io._efm_layout(mjm)
   if not layout["active"] or io._efm_inverse_parents(layout) is None:
     return None
-  rows = [
-    layout["colind"][layout["rowadr"][i]:layout["rowadr"][i] + layout["rownnz"][i] - 1]
-    for i in range(mjm.nv)
-  ]
 
   # v4 may omit simple-DOF ancestors from M; use its actual indexed rows,
   # not dof_parentid, when decomposing tendon armature and building the inverse.
