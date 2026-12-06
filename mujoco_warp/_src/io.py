@@ -782,7 +782,6 @@ def _efm_inverse_eligible(mjm: mujoco.MjModel, nworld: int) -> bool:
     and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
     and mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
     and mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC
-    and not (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
   )
 
 

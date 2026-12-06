@@ -23,6 +23,7 @@ import warp as wp
 
 from mujoco_warp._src import mass64
 from mujoco_warp._src import mass_f64
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import vec10
@@ -536,7 +537,8 @@ def _base_inverse(nb: int, logn: int, rows: wp.array[int], cols: wp.array[int], 
 
 
 @wp.kernel
-def _jacobian(rank: int, mapping: wp.array[int], kind: wp.array[int], source: wp.array[int],
+def _jacobian(rank: int, enable_sleep: bool, dof_treeid: wp.array[int], tree_awake: wp.array2d[int],
+              mapping: wp.array[int], kind: wp.array[int], source: wp.array[int],
               multiplier: wp.array[int], ten_j: wp.array2d[float], ts: wp.array2d[float], arm: wp.array[wp.float64],
               acts: wp.array2d[float], moment: wp.array2d[float], moment_nnz: wp.array2d[int],
               moment_adr: wp.array2d[int], moment_col: wp.array2d[int], jac: wp.array2d[wp.float64],
@@ -545,12 +547,13 @@ def _jacobian(rank: int, mapping: wp.array[int], kind: wp.array[int], source: wp
   p = mapping[i * rank + t]
   value = wp.float64(0.0)
   a = source[t]
-  if p >= 0:
-    value = wp.float64(ten_j[0, p])
-  elif p == -2:
-    for k in range(moment_adr[0, a], moment_adr[0, a] + moment_nnz[0, a]):
-      if moment_col[0, k] == i:
-        value = wp.float64(moment[0, k])
+  if not (enable_sleep and tree_awake[0, dof_treeid[i]] == 0):
+    if p >= 0:
+      value = wp.float64(ten_j[0, p])
+    elif p == -2:
+      for k in range(moment_adr[0, a], moment_adr[0, a] + moment_nnz[0, a]):
+        if moment_col[0, k] == i:
+          value = wp.float64(moment[0, k])
   jac[i, t] = value
   if i == 0:
     if kind[t] == 0:
@@ -757,7 +760,9 @@ def factor(m, d, factor, diag):
   wp.copy(diag, w.diagonal)
   wp.launch(_inverse_init, dim=d.efm_inverse64.shape[1], inputs=[w.inverse_map, w.base_inverse], outputs=[d.efm_inverse64])
   if w.rank > 0:
-    wp.launch(_jacobian, dim=(m.nv, w.rank), inputs=[w.rank, w.jac_map, w.source_kind, w.source_id, w.source_scale,
+    enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+    wp.launch(_jacobian, dim=(m.nv, w.rank), inputs=[w.rank, enable_sleep, m.dof_treeid, d.tree_awake,
+              w.jac_map, w.source_kind, w.source_id, w.source_scale,
               d.ten_J, d.efm_ts, w.tendon_armature, d.efm_as, d.actuator_moment, d.moment_rownnz,
               d.moment_rowadr, d.moment_colind], outputs=[w.jac, w.scale])
     wp.launch(_transform, dim=(m.nv, w.rank), inputs=[w.m_colptr, w.m_colrow, w.m_perm, w.base_inverse, w.jac],

@@ -19,6 +19,7 @@ import pytest
 import warp as wp
 
 import mujoco_warp as mjw
+from mujoco_warp._src import sleep
 from mujoco_warp._src import solver
 from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src import types
@@ -225,3 +226,42 @@ def test_row_curvature_uses_discrete_contact_impedance(device):
     dm = D[0, 0] / (mu * mu * (1.0 + mu * mu))
     expected = dm * (np.outer(grad_gap, grad_gap) - mu * (mu * r[0] - mu * tangent) * hess_t)
     np.testing.assert_allclose(W.T @ W, expected, atol=2e-6, rtol=2e-6)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_row_newton_with_sleep_matches_awake_and_keeps_asleep_zero(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    mjm = _model(260)
+    mjm.opt.enableflags |= int(mujoco.mjtEnableBit.mjENBL_SLEEP)
+    velocity = np.zeros(mjm.nv, dtype=np.float32)
+    velocity[0] = 0.15
+    velocity[1] = -0.1
+    reference = _native_forward(mjm, velocity)
+    assert reference.nefc > 3
+
+    m = mjw.put_model(mjm)
+    d = mjw.make_data(mjm, nworld=1, nconmax=8, njmax=32, njmax_nnz=256)
+    assert sparse_newton_cusolver.use_row_newton(m, d)
+    assert solver.create_solver_context(m, d).h.shape[1] == 0
+
+    # Put trees 2..nv-1 to sleep via self-cycles in tree_asleep while trees 0 and 1 stay awake.
+    asleep = np.arange(mjm.ntree, dtype=np.int32)[None]
+    asleep[0, 0] = -1
+    asleep[0, 1] = -1
+    d.tree_asleep.assign(asleep)
+    sleep.update_sleep(m, d)
+    d.qvel.assign(velocity[None])
+    mjw.forward(m, d)
+
+    qacc = d.qacc.numpy()[0]
+    qfrc = d.qfrc_constraint.numpy()[0]
+    tree_awake = d.tree_awake.numpy()[0]
+    assert tree_awake[0] == 1 and tree_awake[1] == 1
+    np.testing.assert_array_equal(tree_awake[2:], 0)
+    np.testing.assert_allclose(qacc[:2], reference.qacc[:2], atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(qfrc[:2], reference.qfrc_constraint[:2], atol=1e-4, rtol=1e-4)
+    np.testing.assert_array_equal(qacc[2:], 0.0)
+    np.testing.assert_array_equal(qfrc[2:], 0.0)
+    assert not np.any(d.overflow.numpy())

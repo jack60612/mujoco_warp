@@ -5538,7 +5538,8 @@ def _sparse_newton_qfrc_warp64(
 
 @wp.kernel
 def _sparse_newton_grad64(
-  nv: int, nefc: wp.array[int], capacity: int, done: wp.array[bool],
+  nv: int, enable_sleep: bool, dof_treeid: wp.array[int], tree_awake: wp.array2d[int],
+  nefc: wp.array[int], capacity: int, done: wp.array[bool],
   qfrc_smooth: wp.array2d[float], qfrc64: wp.array2d[wp.float64], ma64: wp.array2d[wp.float64],
   grad64: wp.array2d[wp.float64], grad32: wp.array2d[float], ma32: wp.array2d[float],
   grad_dot: wp.array[float],
@@ -5548,8 +5549,12 @@ def _sparse_newton_grad64(
     return
   gdot = wp.float64(0.0)
   for i in range(tid, nv, wp.block_dim()):
-    ma = ma64[world, i]
-    g = ma - wp.float64(qfrc_smooth[world, i]) - qfrc64[world, i]
+    if enable_sleep and tree_awake[world, dof_treeid[i]] == 0:
+      ma = wp.float64(0.0)
+      g = wp.float64(0.0)
+    else:
+      ma = ma64[world, i]
+      g = ma - wp.float64(qfrc_smooth[world, i]) - qfrc64[world, i]
     grad64[world, i] = g
     grad32[world, i] = float(g)
     ma32[world, i] = float(ma)
@@ -5633,7 +5638,8 @@ def _sparse_newton_jtb_warp64(
 
 @wp.kernel
 def _sparse_newton_direction64(
-  nv: int, nefc: wp.array[int], done: wp.array[bool], beta: wp.array2d[wp.float64],
+  nv: int, enable_sleep: bool, dof_treeid: wp.array[int], tree_awake: wp.array2d[int],
+  nefc: wp.array[int], done: wp.array[bool], beta: wp.array2d[wp.float64],
   correction64: wp.array2d[wp.float64], z64: wp.array2d[wp.float64], grad64: wp.array2d[wp.float64],
   search: wp.array2d[float], search_dot: wp.array[float], decrement: wp.array[float],
 ):
@@ -5643,7 +5649,10 @@ def _sparse_newton_direction64(
   norm = wp.float64(0.0)
   dec = wp.float64(0.0)
   for i in range(tid, nv, wp.block_dim()):
-    value = z64[world, i] - correction64[world, i]
+    if enable_sleep and tree_awake[world, dof_treeid[i]] == 0:
+      value = wp.float64(0.0)
+    else:
+      value = z64[world, i] - correction64[world, i]
     search[world, i] = float(-value)
     norm += value * value
     dec += value * grad64[world, i]
@@ -5656,6 +5665,7 @@ def _sparse_newton_direction64(
 
 def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
   capacity = ctx.sparse_count.shape[1]
+  enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   if d.qacc.device.is_cuda and d.efm_inverse64.shape[1]:
     mass64.solve_inverse64(m, d, ctx.sparse_z64, ctx.sparse_grad64, done=ctx.done)
     wp.launch(
@@ -5690,7 +5700,10 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
     mass64.solve_inverse64(m, d, ctx.sparse_correction64, ctx.sparse_jtb64, done=ctx.done)
     wp.launch_tiled(
       _sparse_newton_direction64, dim=d.nworld,
-      inputs=[m.nv, d.nefc, ctx.done, ctx.sparse_beta, ctx.sparse_correction64, ctx.sparse_z64, ctx.sparse_grad64],
+      inputs=[
+        m.nv, enable_sleep, m.dof_treeid, d.tree_awake, d.nefc, ctx.done,
+        ctx.sparse_beta, ctx.sparse_correction64, ctx.sparse_z64, ctx.sparse_grad64,
+      ],
       outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
       block_dim=m.block_dim.update_gradient_grad,
     )
@@ -5743,6 +5756,13 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
     outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
     block_dim=m.block_dim.update_gradient_grad,
   )
+  if enable_sleep:
+    wp.launch(
+      derivative.zero_sleeping_dofs,
+      dim=(d.nworld, m.nv),
+      inputs=[m.dof_treeid, d.tree_awake],
+      outputs=[ctx.search],
+    )
 
 
 @wp.kernel(enable_backward=False)
@@ -5983,12 +6003,16 @@ def _update_gradient(
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
     if not compact and d.qacc.device.is_cuda and sparse_newton_cusolver.use_row_newton(m, d):
+      enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
       derivative.eff_mul_m64(m, d, ctx.sparse_ma64, d.qacc, skip=ctx.done)
       wp.launch_tiled(
         _sparse_newton_grad64,
         dim=d.nworld,
         inputs=[
           m.nv,
+          enable_sleep,
+          m.dof_treeid,
+          d.tree_awake,
           d.nefc,
           ctx.sparse_count.shape[1],
           ctx.done,
@@ -6027,6 +6051,13 @@ def _update_gradient(
 
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   if not compact and sparse_newton_cusolver.use_row_newton(m, d):
+    if is_discrete and (m.opt.enableflags & types.EnableBit.SLEEP):
+      wp.launch(
+        derivative.zero_sleeping_dofs,
+        dim=(d.nworld, m.nv),
+        inputs=[m.dof_treeid, d.tree_awake],
+        outputs=[ctx.grad],
+      )
     if nsolving is not None and m.opt.graph_conditional and d.qacc.device.is_cuda:
       wp.capture_if(nsolving, on_true=_sparse_newton_update, m=m, d=d, ctx=ctx)
     else:

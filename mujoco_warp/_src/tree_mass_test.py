@@ -217,8 +217,7 @@ class TreeMassTest(absltest.TestCase):
         d.tree_awake.assign(awake)
         derivative.eff_actuation(m, d)
         ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
-        self.assertFalse(ready)
-        mass64.factor_inverse(m, d)
+        self.assertTrue(ready)
         mass64.solve_inverse(m, d, out, rhs)
         active = awake[0, model.dof_treeid] != 0
         expected_rhs = rhs_np[0].astype(np.float64).copy()

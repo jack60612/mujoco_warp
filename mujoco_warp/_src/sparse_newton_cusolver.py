@@ -37,7 +37,6 @@ def use_row_newton(m: types.Model, d: types.Data) -> bool:
     and m.nefmK == 0
     and not m.efm0_active
     and not m.has_flex_passive
-    and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and d.nworld == 1
     and d.newton_row_capacity > 0
     and m.nv >= MIN_ROW_NEWTON_NV
