@@ -37,6 +37,7 @@ from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import EqType
+from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import ObjType
@@ -1328,16 +1329,243 @@ def camlight(m: Model, d: Data):
   )
 
 
+@cache_kernel
+def _crb_subtree(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_treeid: wp.array[int],
+    body_subtreenum: wp.array[int],
+    # Data in:
+    cinert_in: wp.array2d[vec10],
+    tree_awake_in: wp.array2d[int],
+    # Data out:
+    crb_out: wp.array2d[vec10],
+  ):
+    """Sums cinert over the subtree, the contiguous body range [b, b + body_subtreenum[b])."""
+    worldid, bodyid = wp.tid()
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+        return
+    crb = cinert_in[worldid, bodyid]
+    if bodyid != 0:  # crb does not accumulate into the world body
+      for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+        crb += cinert_in[worldid, j]
+    crb_out[worldid, bodyid] = crb
+
+  return kernel
+
+
+@cache_kernel
+def _M(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    jnt_actuatorid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_parentid: wp.array[int],
+    dof_treeid: wp.array[int],
+    dof_armature: wp.array2d[float],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_armature: wp.array2d[float],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    # Data in:
+    cdof_in: wp.array2d[wp.spatial_vector],
+    crb_in: wp.array2d[vec10],
+    tree_awake_in: wp.array2d[int],
+    # Data out:
+    M_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
+        return
+    bodyid = dof_bodyid[dofid]
+    rowadr = M_rowadr[dofid]
+    madr_ij = rowadr + M_rownnz[dofid] - 1
+
+    # precompute buf = crb_body_i * cdof_i
+    cdof = cdof_in[worldid, dofid]
+    buf = math.inert_vec(crb_in[worldid, bodyid], cdof)
+
+    # M(i,i): armature inertia plus the dof's own term
+    M_out[worldid, madr_ij] = util_misc.dof_armature_total(
+      jnt_actuatorid,
+      dof_jntid,
+      dof_armature,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_armature,
+      actuator_gear,
+      worldid,
+      dofid,
+    ) + wp.dot(cdof, buf)
+
+    # sparse backward pass over the ancestors stored in this row; rows of simple dofs are
+    # diagonal-only, so stop at the row start instead of walking into the previous row
+    madr_ij -= 1
+    dofid = dof_parentid[dofid]
+    while dofid >= 0 and madr_ij >= rowadr:
+      M_out[worldid, madr_ij] = wp.dot(cdof_in[worldid, dofid], buf)
+      madr_ij -= 1
+      dofid = dof_parentid[dofid]
+
+  return kernel
+
+
 @event_scope
 def crb(m: Model, d: Data):
-  """Compute composite rigid-body inertias and joint-space mass in double precision."""
-  mass_f64.assemble(m, d)
+  """Computes composite rigid body inertias for each body and the joint-space inertia matrix."""
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    mass_f64.assemble(m, d)
+    return
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  wp.launch(
+    _crb_subtree(enable_sleep),
+    dim=(d.nworld, m.nbody),
+    inputs=[m.body_treeid, m.body_subtreenum, d.cinert, d.tree_awake],
+    outputs=[d.crb],
+  )
+
+  wp.launch(
+    _M(enable_sleep),
+    dim=(d.nworld, m.nv),
+    inputs=[
+      m.jnt_actuatorid,
+      m.dof_bodyid,
+      m.dof_jntid,
+      m.dof_parentid,
+      m.dof_treeid,
+      m.dof_armature,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_armature,
+      m.actuator_gear,
+      m.M_rownnz,
+      m.M_rowadr,
+      d.cdof,
+      d.crb,
+      d.tree_awake,
+    ],
+    outputs=[d.M],
+  )
+
+
+@cache_kernel
+def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = nM
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    dof_parentid: wp.array[int],
+    dof_treeid: wp.array[int],
+    tendon_actuatorid: wp.array[int],
+    ten_J_rownnz: wp.array[int],
+    ten_J_rowadr: wp.array[int],
+    ten_J_colind: wp.array[int],
+    tendon_armature: wp.array2d[float],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_armature: wp.array2d[float],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    # Data in:
+    ten_J_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    # Data out:
+    M_out: wp.array2d[float],
+  ):
+    worldid, tenid = wp.tid()
+
+    armature = util_misc.tendon_armature_total(
+      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, tenid
+    )
+    if armature == 0.0:
+      return
+
+    rownnz = ten_J_rownnz[tenid]
+    rowadr = ten_J_rowadr[tenid]
+
+    for dofid_sparse in range(rownnz):
+      sparseid = rowadr + dofid_sparse
+      dofid = ten_J_colind[sparseid]
+      if wp.static(enable_sleep):
+        if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
+          continue
+
+      ten_Ji = ten_J_in[worldid, sparseid]
+      if ten_Ji == 0.0:
+        continue
+
+      # walk the row's entries from the diagonal backward over ancestors
+      armature_Ji = armature * ten_Ji
+      madr_ij = M_rowadr[dofid] + M_rownnz[dofid] - 1
+
+      # sparse backward pass over ancestors
+      dofidi = dofid
+      ptr = dofid_sparse
+      while dofid >= 0 and ptr >= 0:
+        if dofid == dofidi:
+          ten_Jj = ten_Ji
+        else:
+          # scan pointer backward to find matching colind entry
+          while ptr >= 0:
+            sparseid = rowadr + ptr
+            if ten_J_colind[sparseid] <= dofid:
+              break
+            ptr -= 1
+          if ptr >= 0 and ten_J_colind[sparseid] == dofid:
+            ten_Jj = ten_J_in[worldid, sparseid]
+          else:
+            ten_Jj = float(0.0)
+
+        if ten_Jj != 0.0:
+          wp.atomic_add(M_out[worldid], madr_ij, armature_Ji * ten_Jj)
+        madr_ij -= 1
+        dofid = dof_parentid[dofid]
+
+  return kernel
 
 
 @event_scope
 def tendon_armature(m: Model, d: Data):
-  """Add tendon and tendon-actuator armature to the mass matrix."""
-  mass_f64.tendon_armature(m, d)
+  """Add tendon armature to M."""
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    mass_f64.tendon_armature(m, d)
+    return
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  wp.launch(
+    _tendon_armature(m.nM if det_atomics else 0, enable_sleep, det_atomics),
+    dim=(d.nworld, m.ntendon),
+    inputs=[
+      m.dof_parentid,
+      m.dof_treeid,
+      m.tendon_actuatorid,
+      m.ten_J_rownnz,
+      m.ten_J_rowadr,
+      m.ten_J_colind,
+      m.tendon_armature,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_armature,
+      m.actuator_gear,
+      m.M_rownnz,
+      m.M_rowadr,
+      d.ten_J,
+      d.tree_awake,
+    ],
+    outputs=[d.M],
+  )
 
 
 @wp.kernel
@@ -1609,8 +1837,14 @@ def _factor_blocks(
 
 @event_scope
 def factor_m(m: Model, d: Data):
-  """Factor the double-precision inertia matrix on the native v4 layout."""
-  mass64.factor_m(m, d)
+  """Factorization of inertia-like matrix M, assumed spd."""
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    mass64.factor_m(m, d)
+    return
+  if m.M_tiles:
+    _factor_blocks(m, d, d.M, d.qLD, d.qLDiagInv)
+  if d.qLD.shape[1] > m.qLD_block_total:
+    _factor_i_sparse(m, d, d.M, d.qLD[:, m.qLD_block_total :], d.qLDiagInv)
 
 
 @wp.kernel
@@ -4221,7 +4455,10 @@ def solve_m(
     x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
     tree_active: Optional per-world tree mask; zero entries produce zero output.
   """
-  mass64.solve_m(m, d, x, y, tree_active=tree_active)
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    mass64.solve_m(m, d, x, y, tree_active=tree_active)
+    return
+  solve_LD(m, d, d.qLD, d.qLDiagInv, x, y, x_scratch=x_scratch, tree_active=tree_active)
 
 
 @wp.kernel

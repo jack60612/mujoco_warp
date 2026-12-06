@@ -529,6 +529,7 @@ class SmoothTest(parameterized.TestCase):
     """A small parent inertia must not disappear into a heavy child during assembly."""
     xml = """
     <mujoco>
+      <option integrator="discrete"/>
       <worldbody>
         <body>
           <inertial pos="0 0 0" mass="1" diaginertia="1e-9 1e-9 1e-9"/>
@@ -555,6 +556,7 @@ class SmoothTest(parameterized.TestCase):
     """Accumulate batched actuator and tendon armature before rounding the public mass."""
     xml = """
     <mujoco>
+      <option integrator="discrete"/>
       <worldbody>
         <body>
           <inertial pos="0 0 0" mass="1" diaginertia="1e-9 1e-9 1e-9"/>
@@ -581,7 +583,7 @@ class SmoothTest(parameterized.TestCase):
   def test_mass_solve_compact_free_body(self):
     """The compact free-joint rows must each retain their own diagonal."""
     xml = """
-    <mujoco><worldbody><body>
+    <mujoco><option integrator="discrete"/><worldbody><body>
       <freejoint/><geom type="sphere" size=".1" mass=".15"/>
     </body></worldbody></mujoco>
     """
@@ -2061,7 +2063,6 @@ class SmoothTest(parameterized.TestCase):
     matrices = np.asarray(matrices, dtype=np.float32)
     expected = np.asarray(expected)
     d.M.assign(matrices)
-    d.M64.assign(matrices.astype(np.float64))
     d.qLD.fill_(wp.inf)
     d.qLDiagInv.fill_(wp.inf)
     mjw.factor_m(m, d)
@@ -2097,7 +2098,6 @@ class SmoothTest(parameterized.TestCase):
           if block_adr[start] >= 0 and not awake[world, mjm.dof_treeid[start]]:
             asleep_factor[world, block_adr[start] : block_adr[start] + size * size] = True
       d.M.assign(values)
-      d.M64.assign(values.astype(np.float64))
       x.fill_(wp.inf)
       wp.capture_launch(capture.graph)
       np.testing.assert_allclose(x.numpy(), reference, atol=1e-5, rtol=1e-5)
