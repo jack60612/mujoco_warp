@@ -3406,6 +3406,90 @@ class IOTest(parameterized.TestCase):
       d = mjwarp.put_data(mjm, mjd)
     np.testing.assert_allclose(d.qLD64.numpy()[0], ref_qLD, rtol=0.0, atol=0.0)
 
+  def test_put_model_vectorized_csr_tables_and_efm_cache(self):
+    """Vectorized put_model CSR tables match scalar references and _efm_layout caches size_only."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" timestep="0.002"/>
+      <worldbody>
+        <body name="b0" pos="0 0 1">
+          <joint name="j0" type="hinge" axis="1 0 0" stiffness="50"/>
+          <joint name="j1" type="hinge" axis="0 1 0" stiffness="50"/>
+          <geom type="capsule" size="0.02 0.2" mass="0.3"/>
+          <site name="s0" pos="0 0 0.2"/>
+          <body name="b1" pos="0 0 0.4">
+            <joint name="j2" type="hinge" axis="1 0 0" stiffness="25"/>
+            <geom type="capsule" size="0.015 0.15" mass="0.2"/>
+            <site name="s1" pos="0 0 0.15"/>
+          </body>
+        </body>
+        <body name="fruit" pos="0 0.05 1.5">
+          <freejoint/>
+          <geom type="sphere" size="0.04" mass="0.2"/>
+          <site name="sf" pos="0 0 0"/>
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial name="pedicel" stiffness="100" damping="1.0">
+          <site site="s1"/>
+          <site site="sf"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+    from mujoco_warp._src import io as mjw_io
+
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+
+    # Clear cache, run put_model + make_data + put_data, and confirm exact table matches.
+    mjw_io._EFM_SIZE_CACHE.clear()
+    m = mjwarp.put_model(mjm)
+    cache_key = mjw_io._efm_cache_key(mjm)
+    self.assertIn(cache_key, mjw_io._EFM_SIZE_CACHE)
+
+    # Reference M_mulm CSR table.
+    row_elements = [[] for _ in range(mjm.nv)]
+    for i in range(mjm.nv):
+      adr = int(mjm.M_rowadr[i])
+      for k in range(int(mjm.M_rownnz[i])):
+        madr = adr + k
+        col = int(mjm.M_colind[madr])
+        row_elements[i].append((col, madr))
+        if i != col:
+          row_elements[col].append((i, madr))
+    ref_rowadr = [0]
+    ref_entry = []
+    for row in row_elements:
+      ref_entry.extend((int(madr) << 32) | col for col, madr in row)
+      ref_rowadr.append(len(ref_entry))
+    np.testing.assert_array_equal(m.M_mulm_rowadr.numpy(), np.asarray(ref_rowadr, dtype=np.int32))
+    np.testing.assert_array_equal(m.M_mulm_entry.numpy(), np.asarray(ref_entry, dtype=np.int64))
+
+    # Reference qD_fullm indices.
+    ref_di, ref_dj = [], []
+    for i in range(mjm.nv):
+      for k in range(int(mjm.D_rownnz[i])):
+        ref_di.append(i)
+        ref_dj.append(int(mjm.D_colind[int(mjm.D_rowadr[i]) + k]))
+    np.testing.assert_array_equal(m.qD_fullm_i.numpy(), np.asarray(ref_di, dtype=np.int32))
+    np.testing.assert_array_equal(m.qD_fullm_j.numpy(), np.asarray(ref_dj, dtype=np.int32))
+
+    # Cached size_only layout must match uncached _efm_layout(size_only=True) exactly.
+    cached = mjw_io._efm_layout(mjm, size_only=True)
+    mjw_io._EFM_SIZE_CACHE.clear()
+    uncached = mjw_io._efm_layout(mjm, size_only=True)
+    self.assertEqual(cached["size"], uncached["size"])
+    np.testing.assert_array_equal(cached["rownnz"], uncached["rownnz"])
+    np.testing.assert_array_equal(cached["rowadr"], uncached["rowadr"])
+    np.testing.assert_array_equal(cached["colind"], uncached["colind"])
+
+    # make_data and put_data succeed cleanly via the cached size summary.
+    d1 = mjwarp.make_data(mjm)
+    d2 = mjwarp.put_data(mjm, mjd)
+    self.assertEqual(d1.qpos.shape, d2.qpos.shape)
+
 
 if __name__ == "__main__":
   wp.init()

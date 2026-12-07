@@ -16,6 +16,7 @@
 import copy
 import dataclasses
 import warnings
+from collections import OrderedDict
 from typing import Any, Optional, Sequence
 
 import mujoco
@@ -605,29 +606,60 @@ def _body_dof_chain(mjm: mujoco.MjModel, body: int) -> list[int]:
   return result
 
 
+_EFM_SIZE_CACHE: OrderedDict[tuple[int, int, int, int, int, int, int, int], dict] = OrderedDict()
+_EFM_SIZE_CACHE_MAX = 16
+
+
+def _efm_cache_key(mjm: mujoco.MjModel) -> tuple[int, int, int, int, int, int, int, int]:
+  return (
+    int(getattr(mjm, "signature", id(mjm))),
+    int(mjm.nv),
+    int(mjm.nM),
+    int(mjm.ntendon),
+    int(mjm.nactuator),
+    int(mjm.nflex),
+    int(mjm.opt.integrator),
+    int(mjm.opt.solver),
+  )
+
+
 def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
   """Symbolic reverse-LDL layout for the coupled discrete effective metric."""
+  cache_key = _efm_cache_key(mjm)
+  if size_only and cache_key in _EFM_SIZE_CACHE:
+    _EFM_SIZE_CACHE.move_to_end(cache_key)
+    return _EFM_SIZE_CACHE[cache_key]
+
   active = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and not mjm.nflex
   tendon_sources = []
   actuator_sources = []
   if active:
+    ten_rowadr = mjm.ten_J_rowadr.tolist()
+    ten_rownnz = mjm.ten_J_rownnz.tolist()
     for t in range(mjm.ntendon):
-      adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
+      adr, nnz = ten_rowadr[t], ten_rownnz[t]
       dofs = np.asarray(mjm.ten_J_colind[adr : adr + nnz], dtype=int)
       tendon_sources.append((t, dofs, adr + np.arange(nnz)))
+    act_biastype = mjm.actuator_biastype.tolist()
+    act_gaintype = mjm.actuator_gaintype.tolist()
+    act_trntype = mjm.actuator_trntype.tolist()
+    act_trnid = mjm.actuator_trnid.tolist()
     for a in range(mjm.nactuator):
-      if int(mjm.actuator_biastype[a]) not in _EFM_BIAS and int(mjm.actuator_gaintype[a]) not in _EFM_GAIN:
+      if act_biastype[a] not in _EFM_BIAS and act_gaintype[a] not in _EFM_GAIN:
         continue
-      trn = int(mjm.actuator_trntype[a])
-      id0, id1 = mjm.actuator_trnid[a]
+      trn = act_trntype[a]
+      id0, id1 = act_trnid[a]
       if trn in (int(mujoco.mjtTrn.mjTRN_JOINT), int(mujoco.mjtTrn.mjTRN_JOINTINPARENT)):
         n = {int(mujoco.mjtJoint.mjJNT_FREE): 6, int(mujoco.mjtJoint.mjJNT_BALL): 3}.get(int(mjm.jnt_type[id0]), 1)
         dofs = np.arange(mjm.jnt_dofadr[id0], mjm.jnt_dofadr[id0] + n)
       elif trn == int(mujoco.mjtTrn.mjTRN_TENDON):
-        adr, nnz = int(mjm.ten_J_rowadr[id0]), int(mjm.ten_J_rownnz[id0])
+        adr, nnz = ten_rowadr[id0], ten_rownnz[id0]
         dofs = np.unique(mjm.ten_J_colind[adr : adr + nnz])
       elif trn in (int(mujoco.mjtTrn.mjTRN_SITE), int(mujoco.mjtTrn.mjTRN_SLIDERCRANK)):
-        dofs = np.unique(_body_dof_chain(mjm, int(mjm.site_bodyid[id0])) + (_body_dof_chain(mjm, int(mjm.site_bodyid[id1])) if id1 >= 0 else []))
+        dofs = np.unique(
+          _body_dof_chain(mjm, int(mjm.site_bodyid[id0]))
+          + (_body_dof_chain(mjm, int(mjm.site_bodyid[id1])) if id1 >= 0 else [])
+        )
       else:
         active = False
         break
@@ -648,24 +680,43 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
   level_offsets, factor_offsets = [0], [0]
   keys = np.zeros(0, dtype=np.int64)
   if active:
-    lower = [set(int(j) for j in mjm.M_colind[mjm.M_rowadr[i] : mjm.M_rowadr[i] + mjm.M_rownnz[i] - 1]) for i in range(nv)]
-    for dofs in [np.unique(s[1]) for s in tendon_sources + actuator_sources]:
+    m_rowadr = mjm.M_rowadr.tolist()
+    m_rownnz = mjm.M_rownnz.tolist()
+    m_colind = mjm.M_colind.tolist()
+    lower = [set(m_colind[m_rowadr[i] : m_rowadr[i] + m_rownnz[i] - 1]) for i in range(nv)]
+    for dofs in [np.unique(s[1]).tolist() for s in tendon_sources + actuator_sources]:
       for n in range(1, len(dofs)):
-        lower[dofs[n]].update(int(j) for j in dofs[:n])
-    parent = np.full(nv, -1, dtype=int)
-    for i in reversed(range(nv)):
-      if lower[i]:
-        parent[i] = max(lower[i])
-        lower[parent[i]].update(lower[i] - {parent[i]})
-    depth = np.zeros(nv, dtype=int)
+        lower[dofs[n]].update(dofs[:n])
+    parent = [-1] * nv
+    for i in range(nv - 1, -1, -1):
+      row = lower[i]
+      if row:
+        p = max(row)
+        parent[i] = p
+        if len(row) > 1:
+          lower[p].update(row)
+          lower[p].discard(p)
+    depth = [0] * nv
     for i in range(nv):
-      if parent[i] >= 0:
-        depth[i] = depth[parent[i]] + 1
-    rownnz = np.array([len(row) + 1 for row in lower], dtype=int)
+      p = parent[i]
+      if p >= 0:
+        depth[i] = depth[p] + 1
+    depth_arr = np.asarray(depth, dtype=int)
+    rownnz = np.fromiter((len(row) + 1 for row in lower), dtype=int, count=nv)
     rowadr = np.cumsum(rownnz) - rownnz
-    colind = np.concatenate([np.array(sorted(row) + [i], dtype=int) for i, row in enumerate(lower)])
+    colind_list: list[int] = []
+    for i, row in enumerate(lower):
+      if row:
+        colind_list.extend(sorted(row))
+      colind_list.append(i)
+    colind = np.asarray(colind_list, dtype=int)
+    size_summary = {"size": len(colind), "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
+    _EFM_SIZE_CACHE[cache_key] = size_summary
+    _EFM_SIZE_CACHE.move_to_end(cache_key)
+    while len(_EFM_SIZE_CACHE) > _EFM_SIZE_CACHE_MAX:
+      _EFM_SIZE_CACHE.popitem(last=False)
     if size_only:
-      return {"size": len(colind), "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
+      return size_summary
     rowid = np.repeat(np.arange(nv, dtype=np.int64), rownnz)
     keys = rowid * nv + colind
     mrow = np.repeat(np.arange(nv, dtype=np.int64), mjm.M_rownnz)
@@ -675,22 +726,35 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
     madr[pos] = np.arange(len(mkey))
     off = colind != rowid
     ui, uk, uadr = colind[off], rowid[off], np.flatnonzero(off)
-    udepth = depth[ui]
+    udepth = depth_arr[ui]
     order = np.lexsort((uk, udepth))
     ui, uk, uadr, udepth = ui[order], uk[order], uadr[order], udepth[order]
     levels = np.bincount(udepth) if len(ui) else np.zeros(0, dtype=int)
     if len(ui):
-      updates = np.stack((ui, uk, uadr), axis=1)
+      updates = np.empty((len(ui), 3), dtype=np.int32)
+      updates[:, 0] = ui
+      updates[:, 1] = uk
+      updates[:, 2] = uadr
       n = uadr - rowadr[uk] + 1
-      j = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+      total_elem = int(n.sum())
+      j = np.arange(total_elem, dtype=np.int64) - np.repeat(np.cumsum(n) - n, n)
       src = np.repeat(rowadr[uk], n) + j
       dst = np.searchsorted(keys, np.repeat(ui, n).astype(np.int64) * nv + colind[src])
-      elements = np.stack((dst, src, np.repeat(uadr, n), np.repeat(rowadr[uk] + rownnz[uk] - 1, n)), axis=1)
+      elements = np.empty((total_elem, 4), dtype=np.int32)
+      elements[:, 0] = dst
+      elements[:, 1] = src
+      elements[:, 2] = np.repeat(uadr, n)
+      elements[:, 3] = np.repeat(rowadr[uk] + rownnz[uk] - 1, n)
       counts = np.bincount(udepth, weights=n).astype(int)
       factor_offsets = [0, *np.cumsum(counts[levels > 0])]
     level_offsets = [0, *np.cumsum(levels[levels > 0])]
   if size_only:
-    return {"size": 0, "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
+    size_summary = {"size": 0, "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
+    _EFM_SIZE_CACHE[cache_key] = size_summary
+    _EFM_SIZE_CACHE.move_to_end(cache_key)
+    while len(_EFM_SIZE_CACHE) > _EFM_SIZE_CACHE_MAX:
+      _EFM_SIZE_CACHE.popitem(last=False)
+    return size_summary
 
   def pairs(sources):
     elems, triples = [], []
@@ -1815,40 +1879,109 @@ def put_model(
   ntiles = max(1, (m.nv_pad + tile - 1) // tile)
   M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
   M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
-  for i in range(mjm.nv):
-    rowadr = mjm.M_rowadr[i]
-    rownnz = mjm.M_rownnz[i]
-    for k in range(rownnz):
-      madr = rowadr + k
-      col = int(mjm.M_colind[madr])
-      if build_m_elemid:
-        M_elemid[i, col] = madr
-      M_hinit_i[madr] = i
-      if col // tile < i // tile:
-        M_tile_colmask[i // tile, col // tile // 64] |= np.uint64(1) << np.uint64(col // tile % 64)
-      elif col != i:
-        M_tile_offdiag[i // tile] = 1
+  nv_int = int(mjm.nv)
+  if nv_int > 0 and mjm.nM > 0:
+    m_rownnz_arr = np.asarray(mjm.M_rownnz, dtype=np.int64)
+    m_row_arr = np.repeat(np.arange(nv_int, dtype=np.int32), m_rownnz_arr)
+    n_m_entries = int(m_row_arr.size)
+    m_col_arr = np.asarray(mjm.M_colind[:n_m_entries], dtype=np.int32)
+    m_adr_arr = np.arange(n_m_entries, dtype=np.int32)
+    M_hinit_i[:n_m_entries] = m_row_arr
+    if build_m_elemid:
+      M_elemid[m_row_arr, m_col_arr] = m_adr_arr
+    ti = m_row_arr // tile
+    tj = m_col_arr // tile
+    below = tj < ti
+    if np.any(below):
+      np.bitwise_or.at(
+        M_tile_colmask,
+        (ti[below], tj[below] // 64),
+        np.uint64(1) << (tj[below] % 64).astype(np.uint64),
+      )
+    same_off = (~below) & (m_col_arr != m_row_arr)
+    if np.any(same_off):
+      M_tile_offdiag[ti[same_off]] = 1
+    m_csr_keys = m_row_arr.astype(np.int64) * nv_int + m_col_arr.astype(np.int64)
+  else:
+    m_row_arr = np.zeros(0, dtype=np.int32)
+    m_col_arr = np.zeros(0, dtype=np.int32)
+    m_adr_arr = np.zeros(0, dtype=np.int32)
+    m_csr_keys = np.zeros(0, dtype=np.int64)
+
+  def _lookup_madr_batch(rows_i: np.ndarray, cols_j: np.ndarray) -> np.ndarray:
+    if rows_i.size == 0 or m_csr_keys.size == 0:
+      return np.full(rows_i.shape, -1, dtype=np.int32)
+    if build_m_elemid:
+      return M_elemid[rows_i, cols_j]
+    q = rows_i.astype(np.int64) * nv_int + cols_j.astype(np.int64)
+    pos = np.searchsorted(m_csr_keys, q)
+    valid = pos < m_csr_keys.size
+    out = np.full(q.shape, -1, dtype=np.int32)
+    if np.any(valid):
+      vp = pos[valid]
+      hit = m_csr_keys[vp] == q[valid]
+      out_idx = np.flatnonzero(valid)[hit]
+      out.ravel()[out_idx] = vp[hit].astype(np.int32)
+    return out
+
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
   # Include every tendon irrespective of its current or per-world armature value.
-  ten_pairs = {}
+  ten_t_chunks: list[np.ndarray] = []
+  ten_ai_chunks: list[np.ndarray] = []
+  ten_aj_chunks: list[np.ndarray] = []
+  ten_di_chunks: list[np.ndarray] = []
+  ten_dj_chunks: list[np.ndarray] = []
+  ten_rowadr_list = mjm.ten_J_rowadr.tolist()
+  ten_rownnz_list = mjm.ten_J_rownnz.tolist()
   for t in range(mjm.ntendon):
-    adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
-    for i in range(nnz):
-      for j in range(i + 1):
-        ai, aj = adr + i, adr + j
-        di, dj = int(mjm.ten_J_colind[ai]), int(mjm.ten_J_colind[aj])
-        if di < dj:
-          di, dj, ai, aj = dj, di, aj, ai
-        madr = int(M_elemid[di, dj]) if build_m_elemid else _csr_madr(mjm, di, dj)
-        if madr >= 0:
-          ten_pairs.setdefault(madr, []).append((t, ai, aj))
-  m.ten_J_pair_madr = sorted(ten_pairs)
-  m.ten_J_pair, m.ten_J_pair_adr = [], [0]
-  for madr in m.ten_J_pair_madr:
-    m.ten_J_pair.extend(ten_pairs[madr])
-    m.ten_J_pair_adr.append(len(m.ten_J_pair))
-  if not m.ten_J_pair:
+    adr, nnz = ten_rowadr_list[t], ten_rownnz_list[t]
+    if nnz <= 0:
+      continue
+    ii, jj = np.tril_indices(nnz)
+    ai = adr + ii
+    aj = adr + jj
+    di = np.asarray(mjm.ten_J_colind[ai], dtype=np.int32)
+    dj = np.asarray(mjm.ten_J_colind[aj], dtype=np.int32)
+    swap = di < dj
+    if np.any(swap):
+      di, dj = np.where(swap, dj, di), np.where(swap, di, dj)
+      ai, aj = np.where(swap, aj, ai), np.where(swap, ai, aj)
+    ten_t_chunks.append(np.full(ii.size, t, dtype=np.int32))
+    ten_ai_chunks.append(ai.astype(np.int32))
+    ten_aj_chunks.append(aj.astype(np.int32))
+    ten_di_chunks.append(di)
+    ten_dj_chunks.append(dj)
+  if ten_t_chunks:
+    all_t = np.concatenate(ten_t_chunks)
+    all_ai = np.concatenate(ten_ai_chunks)
+    all_aj = np.concatenate(ten_aj_chunks)
+    all_di = np.concatenate(ten_di_chunks)
+    all_dj = np.concatenate(ten_dj_chunks)
+    all_madr = _lookup_madr_batch(all_di, all_dj)
+    keep = all_madr >= 0
+    if np.any(keep):
+      km = all_madr[keep]
+      kt = all_t[keep]
+      kai = all_ai[keep]
+      kaj = all_aj[keep]
+      order = np.argsort(km, kind="stable")
+      km, kt, kai, kaj = km[order], kt[order], kai[order], kaj[order]
+      uniq_madr, counts = np.unique(km, return_counts=True)
+      m.ten_J_pair_madr = uniq_madr.astype(np.int32)
+      m.ten_J_pair_adr = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+      ten_pair_arr = np.empty((km.size, 3), dtype=np.int32)
+      ten_pair_arr[:, 0] = kt
+      ten_pair_arr[:, 1] = kai
+      ten_pair_arr[:, 2] = kaj
+      m.ten_J_pair = ten_pair_arr
+    else:
+      m.ten_J_pair_madr = []
+      m.ten_J_pair_adr = [0]
+      m.ten_J_pair = [(0, 0, 0)]
+  else:
+    m.ten_J_pair_madr = []
+    m.ten_J_pair_adr = [0]
     m.ten_J_pair = [(0, 0, 0)]
   m.M_tile_colmask = M_tile_colmask
   m.M_tile_offdiag = M_tile_offdiag
@@ -1868,54 +2001,40 @@ def put_model(
   for tile in gather_tiles:
     sz = tile.size
     starts = np.array(_lay["gather_tiles"][sz], dtype=np.int32)
-    dofs = starts[:, None] + np.arange(sz)[None, :]  # (nblock, sz) global dof per block row
+    dofs = starts[:, None] + np.arange(sz, dtype=np.int32)[None, :]  # (nblock, sz) global dof per block row
     gi = dofs[:, :, None]  # (nblock, sz, 1)
     gj = dofs[:, None, :]  # (nblock, 1, sz)
-    if build_m_elemid:
-      elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]  # (nblock, sz, sz), -1 if absent
-    else:
-      elemid = np.full((len(starts), sz, sz), -1, dtype=np.int32)
-      for bi, start in enumerate(starts):
-        for r in range(sz):
-          row = int(start + r)
-          for c in range(r + 1):
-            madr = _csr_madr(mjm, row, int(start + c))
-            if madr >= 0:
-              elemid[bi, r, c] = madr
-              elemid[bi, c, r] = madr
+    elemid = _lookup_madr_batch(np.maximum(gi, gj), np.minimum(gi, gj))
     elemid = np.where(elemid >= 0, elemid, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
 
   # indices for sparse qD_fullm (used in RNE derivatives)
   # D-structure is the full square sparsity pattern (both upper and lower triangle)
-  m.qD_fullm_i, m.qD_fullm_j = [], []
-  for i in range(mjm.nv):
-    rowadr = mjm.D_rowadr[i]
-    rownnz = mjm.D_rownnz[i]
-    for k in range(rownnz):
-      m.qD_fullm_i.append(i)
-      m.qD_fullm_j.append(int(mjm.D_colind[rowadr + k]))
+  if nv_int > 0 and mjm.nD > 0:
+    d_rownnz = np.asarray(mjm.D_rownnz, dtype=np.int64)
+    m.qD_fullm_i = np.repeat(np.arange(nv_int, dtype=np.int32), d_rownnz)
+    m.qD_fullm_j = np.asarray(mjm.D_colind[: m.qD_fullm_i.size], dtype=np.int32)
+  else:
+    m.qD_fullm_i = np.zeros(0, dtype=np.int32)
+    m.qD_fullm_j = np.zeros(0, dtype=np.int32)
   m.nD = mjm.nD
 
   # Gather-based sparse mul_m: for each row, all (col, madr) including diagonal
-  row_elements = [[] for _ in range(mjm.nv)]
-
-  for i in range(mjm.nv):
-    rowadr = mjm.M_rowadr[i]
-    rownnz = mjm.M_rownnz[i]
-    for k in range(rownnz):
-      madr = rowadr + k
-      col = int(mjm.M_colind[madr])
-      row_elements[i].append((col, madr))  # row i gathers M[i,col] * vec[col]
-      if i != col:
-        row_elements[col].append((i, madr))  # row col gathers M[i,col] * vec[i]
-
-  # Flatten into CSR-like arrays
-  m.M_mulm_rowadr = [0]
-  m.M_mulm_entry = []
-  for row in row_elements:
-    m.M_mulm_entry.extend((int(madr) << 32) | col for col, madr in row)
-    m.M_mulm_rowadr.append(len(m.M_mulm_entry))
+  if m_row_arr.size > 0:
+    off = m_row_arr != m_col_arr
+    mulm_rows = np.concatenate((m_row_arr, m_col_arr[off]))
+    mulm_cols = np.concatenate((m_col_arr, m_row_arr[off]))
+    mulm_adrs = np.concatenate((m_adr_arr, m_adr_arr[off]))
+    order = np.argsort(mulm_rows, kind="stable")
+    mulm_rows = mulm_rows[order]
+    mulm_cols = mulm_cols[order]
+    mulm_adrs = mulm_adrs[order]
+    m.M_mulm_entry = (mulm_adrs.astype(np.int64) << np.int64(32)) | mulm_cols.astype(np.int64)
+    counts = np.bincount(mulm_rows, minlength=nv_int)
+    m.M_mulm_rowadr = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+  else:
+    m.M_mulm_entry = np.zeros(0, dtype=np.int64)
+    m.M_mulm_rowadr = np.zeros(nv_int + 1, dtype=np.int32)
 
   m.flexedge_J_rownnz = mjm.flexedge_J_rownnz
   m.flexedge_J_rowadr = mjm.flexedge_J_rowadr
