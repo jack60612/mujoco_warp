@@ -91,7 +91,7 @@ def _compute_eq_data0(
   eq_obj2id: wp.array[int],
   eq_objtype: wp.array[int],
   # Data in:
-  xpos_in: wp.array2d[wp.vec3],
+  xpos64_in: wp.array2d[wp.vec3d],
   xquat_in: wp.array2d[wp.quat],
   world_mask: wp.array[int],
   # Out:
@@ -118,10 +118,12 @@ def _compute_eq_data0(
   if eqtype == int(types.EqType.CONNECT.value):
     # data[0:3] = anchor in body1 local frame; map to global frame
     anchor1 = wp.vec3(data[0], data[1], data[2])
-    pos = xpos_in[worldid, obj1id] + mjmath.quat_to_mat(xquat_in[worldid, obj1id]) @ anchor1
+    pos64 = xpos64_in[worldid, obj1id] + smooth._to_vec3d(mjmath.quat_to_mat(xquat_in[worldid, obj1id]) @ anchor1)
 
     # data[3:6] = anchor position in body2 local frame
-    anchor2 = wp.transpose(mjmath.quat_to_mat(xquat_in[worldid, obj2id])) @ (pos - xpos_in[worldid, obj2id])
+    anchor2 = wp.transpose(mjmath.quat_to_mat(xquat_in[worldid, obj2id])) @ smooth._to_vec3(
+      pos64 - xpos64_in[worldid, obj2id]
+    )
     data[3] = anchor2[0]
     data[4] = anchor2[1]
     data[5] = anchor2[2]
@@ -129,10 +131,12 @@ def _compute_eq_data0(
   elif eqtype == int(types.EqType.WELD.value) and data[11] != 0.0:
     # data[0:3] = anchor in body2 local frame; map to global frame
     anchor2 = wp.vec3(data[0], data[1], data[2])
-    pos = xpos_in[worldid, obj2id] + mjmath.quat_to_mat(xquat_in[worldid, obj2id]) @ anchor2
+    pos64 = xpos64_in[worldid, obj2id] + smooth._to_vec3d(mjmath.quat_to_mat(xquat_in[worldid, obj2id]) @ anchor2)
 
     # data[3:6] = anchor position in body1 local frame
-    anchor1 = wp.transpose(mjmath.quat_to_mat(xquat_in[worldid, obj1id])) @ (pos - xpos_in[worldid, obj1id])
+    anchor1 = wp.transpose(mjmath.quat_to_mat(xquat_in[worldid, obj1id])) @ smooth._to_vec3(
+      pos64 - xpos64_in[worldid, obj1id]
+    )
     data[3] = anchor1[0]
     data[4] = anchor1[1]
     data[5] = anchor1[2]
@@ -274,8 +278,8 @@ def _compute_body_invweight0(
   tree_dofadr: wp.array[int],
   tree_dofnum: wp.array[int],
   Minv_block_adr: wp.array[int],
-  xipos_in: wp.array2d[wp.vec3],
-  subtree_com_in: wp.array2d[wp.vec3],
+  xipos64_in: wp.array2d[wp.vec3d],
+  subtree_com64_in: wp.array2d[wp.vec3d],
   cdof_in: wp.array2d[wp.spatial_vector],
   Minv_in: wp.array2d[float],
   world_mask: wp.array[int],
@@ -294,7 +298,7 @@ def _compute_body_invweight0(
     return
 
   # Compute offset from point (xipos) to subtree_com of root body
-  offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
+  offset = smooth._to_vec3(xipos64_in[worldid, bodyid] - subtree_com64_in[worldid, body_rootid[bodyid]])
 
   # Get last dof that affects this body. The chain lies in one tree, so its inv(M) is one block.
   last_dofid = body_dofadr[weldid] + dofnum - 1
@@ -374,9 +378,9 @@ def _compute_cam_pos0(
   cam_targetbodyid: wp.array[int],
   cam_pos: wp.array2d[wp.vec3],
   cam_quat: wp.array2d[wp.quat],
-  xpos_in: wp.array2d[wp.vec3],
+  xpos64_in: wp.array2d[wp.vec3d],
   xquat_in: wp.array2d[wp.quat],
-  subtree_com_in: wp.array2d[wp.vec3],
+  subtree_com64_in: wp.array2d[wp.vec3d],
   world_mask: wp.array[int],
   cam_pos0_out: wp.array2d[wp.vec3],
   cam_poscom0_out: wp.array2d[wp.vec3],
@@ -387,17 +391,19 @@ def _compute_cam_pos0(
     return
   bodyid = cam_bodyid[camid]
   targetid = cam_targetbodyid[camid]
-  xpos = xpos_in[worldid, bodyid]
+  xpos64 = xpos64_in[worldid, bodyid]
   xquat = xquat_in[worldid, bodyid]
 
   # Fixed-mode camera pose at qpos0
   rel_pos = mjmath.rot_vec_quat(cam_pos[worldid % cam_pos.shape[0], camid], xquat)
-  cam_xpos = xpos + rel_pos
+  cam_xpos64 = xpos64 + smooth._to_vec3d(rel_pos)
   cam_xmat = mjmath.quat_to_mat(mjmath.mul_quat(xquat, cam_quat[worldid % cam_quat.shape[0], camid]))
 
   cam_pos0_out[worldid % cam_pos0_out.shape[0], camid] = rel_pos
   comid = wp.where(targetid >= 0, targetid, bodyid)
-  cam_poscom0_out[worldid % cam_poscom0_out.shape[0], camid] = cam_xpos - subtree_com_in[worldid, comid]
+  cam_poscom0_out[worldid % cam_poscom0_out.shape[0], camid] = smooth._to_vec3(
+    cam_xpos64 - subtree_com64_in[worldid, comid]
+  )
   cam_mat0_out[worldid % cam_mat0_out.shape[0], camid] = cam_xmat
 
 
@@ -407,9 +413,9 @@ def _compute_light_pos0(
   light_targetbodyid: wp.array[int],
   light_pos: wp.array2d[wp.vec3],
   light_dir: wp.array2d[wp.vec3],
-  xpos_in: wp.array2d[wp.vec3],
+  xpos64_in: wp.array2d[wp.vec3d],
   xquat_in: wp.array2d[wp.quat],
-  subtree_com_in: wp.array2d[wp.vec3],
+  subtree_com64_in: wp.array2d[wp.vec3d],
   world_mask: wp.array[int],
   light_pos0_out: wp.array2d[wp.vec3],
   light_poscom0_out: wp.array2d[wp.vec3],
@@ -420,17 +426,19 @@ def _compute_light_pos0(
     return
   bodyid = light_bodyid[lightid]
   targetid = light_targetbodyid[lightid]
-  xpos = xpos_in[worldid, bodyid]
+  xpos64 = xpos64_in[worldid, bodyid]
   xquat = xquat_in[worldid, bodyid]
 
   # Fixed-mode light pose at qpos0
   rel_pos = mjmath.rot_vec_quat(light_pos[worldid % light_pos.shape[0], lightid], xquat)
-  light_xpos = xpos + rel_pos
+  light_xpos64 = xpos64 + smooth._to_vec3d(rel_pos)
   light_xdir = wp.normalize(mjmath.rot_vec_quat(light_dir[worldid % light_dir.shape[0], lightid], xquat))
 
   light_pos0_out[worldid % light_pos0_out.shape[0], lightid] = rel_pos
   comid = wp.where(targetid >= 0, targetid, bodyid)
-  light_poscom0_out[worldid % light_poscom0_out.shape[0], lightid] = light_xpos - subtree_com_in[worldid, comid]
+  light_poscom0_out[worldid % light_poscom0_out.shape[0], lightid] = smooth._to_vec3(
+    light_xpos64 - subtree_com64_in[worldid, comid]
+  )
   light_dir0_out[worldid % light_dir0_out.shape[0], lightid] = light_xdir
 
 
@@ -588,7 +596,7 @@ def _set_kinematics0(m: types.Model, d: types.Data, world_mask: wp.array):
   wp.launch(
     _compute_eq_data0,
     dim=(m.eq_data.shape[0], m.neq),
-    inputs=[m.eq_type, m.eq_obj1id, m.eq_obj2id, m.eq_objtype, d.xpos, d.xquat, world_mask],
+    inputs=[m.eq_type, m.eq_obj1id, m.eq_obj2id, m.eq_objtype, d.xpos64, d.xquat, world_mask],
     outputs=[m.eq_data],
   )
 
@@ -596,7 +604,7 @@ def _set_kinematics0(m: types.Model, d: types.Data, world_mask: wp.array):
   wp.launch(
     _compute_cam_pos0,
     dim=(nworld_cam, m.ncam),
-    inputs=[m.cam_bodyid, m.cam_targetbodyid, m.cam_pos, m.cam_quat, d.xpos, d.xquat, d.subtree_com, world_mask],
+    inputs=[m.cam_bodyid, m.cam_targetbodyid, m.cam_pos, m.cam_quat, d.xpos64, d.xquat, d.subtree_com64, world_mask],
     outputs=[m.cam_pos0, m.cam_poscom0, m.cam_mat0],
   )
 
@@ -604,7 +612,7 @@ def _set_kinematics0(m: types.Model, d: types.Data, world_mask: wp.array):
   wp.launch(
     _compute_light_pos0,
     dim=(nworld_light, m.nlight),
-    inputs=[m.light_bodyid, m.light_targetbodyid, m.light_pos, m.light_dir, d.xpos, d.xquat, d.subtree_com, world_mask],
+    inputs=[m.light_bodyid, m.light_targetbodyid, m.light_pos, m.light_dir, d.xpos64, d.xquat, d.subtree_com64, world_mask],
     outputs=[m.light_pos0, m.light_poscom0, m.light_dir0],
   )
 
@@ -650,8 +658,8 @@ def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace, wor
       m.tree_dofadr,
       m.tree_dofnum,
       m.Minv_block_adr,
-      d.xipos,
-      d.subtree_com,
+      d.xipos64,
+      d.subtree_com64,
       d.cdof,
       Minv,
       world_mask,

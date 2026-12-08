@@ -2729,6 +2729,71 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(dense_moments[0], dense_moments[1]))
 
+  @parameterized.parameters((150.0, -40.0, -7.0), (1000.0, -500.0, 200.0))
+  def test_translation_invariance_far_offset(self, ox: float, oy: float, oz: float):
+    """Articulated slender chains far from origin match origin without float32 cancellation."""
+    def _build_chain(x: float, y: float, z: float) -> str:
+      links = []
+      depth = 12
+      for k in range(depth):
+        if k == 0:
+          links.append(f'<body name="b0" pos="{x} {y} {z}">')
+          links.append('  <geom type="capsule" size="0.005" fromto="0 0 0 0.1 0 0" density="800"/>')
+        else:
+          links.append(f'<body name="b{k}" pos="0.1 0 0">')
+          links.append(f'  <joint name="j{k}" type="hinge" axis="0 1 0" stiffness="1.0" damping="0.05"/>')
+          links.append('  <geom type="capsule" size="0.005" fromto="0 0 0 0.1 0 0" density="800"/>')
+      links.append('  <body name="tip_load" pos="0.1 0 0">')
+      links.append('    <joint type="hinge" axis="0 1 0" stiffness="0.5" damping="0.02"/>')
+      links.append('    <geom type="sphere" size="0.02" density="1000"/>')
+      links.append('  </body>')
+      for _ in range(depth):
+        links.append("</body>")
+      links.append(
+        f'<body name="arm" pos="{x} {y} {z}"><body name="anchor" pos="{0.1 * depth:.6f} 0 0"><geom type="sphere" size="0.01" mass="0.05" contype="0" conaffinity="0"/></body></body>'
+      )
+      body_xml = "\n".join(links)
+      return f"""
+      <mujoco>
+        <option timestep="0.002" integrator="discrete" gravity="0 0 -9.81" solver="Newton"/>
+        <worldbody>
+          {body_xml}
+        </worldbody>
+        <contact>
+          <exclude body1="b0" body2="b1"/>
+        </contact>
+        <equality>
+          <connect body1="b{depth - 1}" body2="anchor" anchor="0.1 0 0"/>
+        </equality>
+      </mujoco>
+      """
+
+    def _run(x: float, y: float, z: float):
+      xml = _build_chain(x, y, z)
+      mjm = mujoco.MjModel.from_xml_string(xml)
+      mjd = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd)
+      m = mjw.put_model(mjm)
+      d = mjw.make_data(mjm)
+      mjw.forward(m, d)
+      cinert0 = d.cinert.numpy()[0].copy()
+      cdof0 = d.cdof.numpy()[0].copy()
+      qfrc0 = d.qfrc_bias.numpy()[0].copy()
+      efc0 = d.efc.pos.numpy()[0, : d.nefc.numpy()[0]].copy()
+      for _ in range(100):
+        mjw.step(m, d)
+      return cinert0, cdof0, qfrc0, efc0, d.qpos.numpy()[0].copy(), mjm, mjd
+
+    c0, d0, b0, e0, q0, mjm0, mjd0 = _run(0.0, 0.0, 0.0)
+    c1, d1, b1, e1, q1, _, _ = _run(ox, oy, oz)
+
+    np.testing.assert_allclose(c1, c0, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(d1, d0, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(b1, b0, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(b1, mjd0.qfrc_bias, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(e1, e0, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(q1, q0, atol=1e-6, rtol=1e-6)
+
 
 if __name__ == "__main__":
   wp.init()

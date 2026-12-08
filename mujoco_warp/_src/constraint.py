@@ -57,6 +57,16 @@ def _zero_constraint_counts(
 
 
 @wp.func
+def _to_vec3d(v: wp.vec3) -> wp.vec3d:
+  return wp.vec3d(wp.float64(v[0]), wp.float64(v[1]), wp.float64(v[2]))
+
+
+@wp.func
+def _to_vec3(v: wp.vec3d) -> wp.vec3:
+  return wp.vec3(float(v[0]), float(v[1]), float(v[2]))
+
+
+@wp.func
 def _reserve_efc_nnz(
   # Data in:
   nefc_in: wp.array[int],
@@ -352,10 +362,10 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
-    xpos_in: wp.array2d[wp.vec3],
+    xpos64_in: wp.array2d[wp.vec3d],
     xquat_in: wp.array2d[wp.quat],
-    site_xpos_in: wp.array2d[wp.vec3],
-    subtree_com_in: wp.array2d[wp.vec3],
+    site_xpos64_in: wp.array2d[wp.vec3d],
+    subtree_com64_in: wp.array2d[wp.vec3d],
     cdof_in: wp.array2d[wp.spatial_vector],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
@@ -400,16 +410,18 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     if nsite > 0 and eq_objtype[eqid] == types.ObjType.SITE:
       body1 = site_bodyid[obj1id]
       body2 = site_bodyid[obj2id]
-      pos1 = site_xpos_in[worldid, obj1id]
-      pos2 = site_xpos_in[worldid, obj2id]
+      pos1_64 = site_xpos64_in[worldid, obj1id]
+      pos2_64 = site_xpos64_in[worldid, obj2id]
     else:
       body1 = obj1id
       body2 = obj2id
-      pos1 = xpos_in[worldid, body1] + math.quat_to_mat(xquat_in[worldid, body1]) @ anchor1
-      pos2 = xpos_in[worldid, body2] + math.quat_to_mat(xquat_in[worldid, body2]) @ anchor2
+      pos1_64 = xpos64_in[worldid, body1] + _to_vec3d(math.quat_to_mat(xquat_in[worldid, body1]) @ anchor1)
+      pos2_64 = xpos64_in[worldid, body2] + _to_vec3d(math.quat_to_mat(xquat_in[worldid, body2]) @ anchor2)
 
     # error is difference in global positions
-    pos = pos1 - pos2
+    pos = _to_vec3(pos1_64 - pos2_64)
+    offset1 = _to_vec3(pos1_64 - subtree_com64_in[worldid, body_rootid[body1]])
+    offset2 = _to_vec3(pos2_64 - subtree_com64_in[worldid, body_rootid[body2]])
 
     rownnz = int(0)
     rowadr = int(0)
@@ -469,62 +481,50 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
         if da2 == da:
           da2 = dof_parentid[da2]
 
-        jacp1, _ = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp1, _ = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos1,
+          offset1,
           body1,
           da,
           worldid,
         )
-        jacp2, _ = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp2, _ = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos2,
+          offset2,
           body2,
           da,
           worldid,
         )
         j1mj2 = jacp1 - jacp2
 
-        jacp1_dot, _ = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp1_dot, _ = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos1,
+          offset1,
           body1,
           da,
           worldid,
         )
-        jacp2_dot, _ = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp2_dot, _ = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos2,
+          offset2,
           body2,
           da,
           worldid,
@@ -546,62 +546,50 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     else:
       # TODO(team): dof tree traversal
       for dofid in range(nv):
-        jacp1, _ = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp1, _ = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos1,
+          offset1,
           body1,
           dofid,
           worldid,
         )
-        jacp2, _ = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp2, _ = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos2,
+          offset2,
           body2,
           dofid,
           worldid,
         )
         j1mj2 = jacp1 - jacp2
 
-        jacp1_dot, _ = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp1_dot, _ = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos1,
+          offset1,
           body1,
           dofid,
           worldid,
         )
-        jacp2_dot, _ = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp2_dot, _ = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos2,
+          offset2,
           body2,
           dofid,
           worldid,
@@ -1241,11 +1229,11 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
-    xpos_in: wp.array2d[wp.vec3],
+    xpos64_in: wp.array2d[wp.vec3d],
     xquat_in: wp.array2d[wp.quat],
-    site_xpos_in: wp.array2d[wp.vec3],
+    site_xpos64_in: wp.array2d[wp.vec3d],
     site_xquat_in: wp.array2d[wp.quat],
-    subtree_com_in: wp.array2d[wp.vec3],
+    subtree_com64_in: wp.array2d[wp.vec3d],
     cdof_in: wp.array2d[wp.spatial_vector],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
@@ -1293,8 +1281,8 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     if is_site:
       body1 = site_bodyid[obj1id]
       body2 = site_bodyid[obj2id]
-      pos1 = site_xpos_in[worldid, obj1id]
-      pos2 = site_xpos_in[worldid, obj2id]
+      pos1_64 = site_xpos64_in[worldid, obj1id]
+      pos2_64 = site_xpos64_in[worldid, obj2id]
 
       quat = site_xquat_in[worldid, obj1id]
       qfull1 = site_xquat_in[worldid, obj2id]
@@ -1305,11 +1293,14 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
       body2 = obj2id
       xquat1 = xquat_in[worldid, body1]
       xquat2 = xquat_in[worldid, body2]
-      pos1 = xpos_in[worldid, body1] + math.quat_to_mat(xquat1) @ anchor2
-      pos2 = xpos_in[worldid, body2] + math.quat_to_mat(xquat2) @ anchor1
+      pos1_64 = xpos64_in[worldid, body1] + _to_vec3d(math.quat_to_mat(xquat1) @ anchor2)
+      pos2_64 = xpos64_in[worldid, body2] + _to_vec3d(math.quat_to_mat(xquat2) @ anchor1)
 
       quat = math.mul_quat(xquat1, relpose)
       quat1 = math.quat_inv(xquat2)
+
+    offset1 = _to_vec3(pos1_64 - subtree_com64_in[worldid, body_rootid[body1]])
+    offset2 = _to_vec3(pos2_64 - subtree_com64_in[worldid, body_rootid[body2]])
 
     # compute rotational Jdotv helper quaternions
     omega1 = wp.spatial_top(cvel_in[worldid, body1])
@@ -1395,26 +1386,20 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         if da2 == da:
           da2 = dof_parentid[da]
 
-        jacp1, jacr1 = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp1, jacr1 = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos1,
+          offset1,
           body1,
           da,
           worldid,
         )
-        jacp2, jacr2 = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp2, jacr2 = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos2,
+          offset2,
           body2,
           da,
           worldid,
@@ -1426,36 +1411,30 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         jacdifrq = math.mul_quat(math.quat_mul_axis(quat1, jacdifr), quat)
         jacdifr = 0.5 * wp.vec3(jacdifrq[1], jacdifrq[2], jacdifrq[3])
 
-        jacp1_dot, jacr1_dot = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp1_dot, jacr1_dot = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos1,
+          offset1,
           body1,
           da,
           worldid,
         )
-        jacp2_dot, jacr2_dot = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp2_dot, jacr2_dot = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos2,
+          offset2,
           body2,
           da,
           worldid,
@@ -1483,26 +1462,20 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         nnz += 1
     else:
       for dofid in range(nv):
-        jacp1, jacr1 = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp1, jacr1 = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos1,
+          offset1,
           body1,
           dofid,
           worldid,
         )
-        jacp2, jacr2 = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp2, jacr2 = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos2,
+          offset2,
           body2,
           dofid,
           worldid,
@@ -1518,36 +1491,30 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         jacdifrq = math.mul_quat(math.quat_mul_axis(quat1, jacdifr), quat)
         jacdifr = 0.5 * wp.vec3(jacdifrq[1], jacdifrq[2], jacdifrq[3])
 
-        jacp1_dot, jacr1_dot = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp1_dot, jacr1_dot = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos1,
+          offset1,
           body1,
           dofid,
           worldid,
         )
-        jacp2_dot, jacr2_dot = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp2_dot, jacr2_dot = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos2,
+          offset2,
           body2,
           dofid,
           worldid,
@@ -1566,7 +1533,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         Jdotv_r0 += jacdifr_dot * qvel_in[worldid, dofid]
 
     # error is difference in global position and orientation
-    cpos = pos1 - pos2
+    cpos = _to_vec3(pos1_64 - pos2_64)
 
     crotq = math.mul_quat(quat1, quat)  # copy axis components
     crot = wp.vec3(crotq[1], crotq[2], crotq[3]) * torquescale
@@ -5470,10 +5437,10 @@ def make_constraint(m: types.Model, d: types.Data):
           m.eq_connect_adr,
           d.qvel,
           d.eq_active,
-          d.xpos,
+          d.xpos64,
           d.xquat,
-          d.site_xpos,
-          d.subtree_com,
+          d.site_xpos64,
+          d.subtree_com64,
           d.cdof,
           d.cvel,
           d.cdof_dot,
@@ -5532,11 +5499,11 @@ def make_constraint(m: types.Model, d: types.Data):
           m.eq_wld_adr,
           d.qvel,
           d.eq_active,
-          d.xpos,
+          d.xpos64,
           d.xquat,
-          d.site_xpos,
+          d.site_xpos64,
           d.site_xquat,
-          d.subtree_com,
+          d.subtree_com64,
           d.cdof,
           d.cvel,
           d.cdof_dot,

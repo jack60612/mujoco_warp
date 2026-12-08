@@ -1456,6 +1456,32 @@ def _compute_jacr(cdof_clip: wp.spatial_vector, affect: int) -> wp.vec3:
 
 
 @wp.func
+def jac_dof_offset(
+  # Model:
+  dof_bodyid: wp.array[int],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  offset: wp.vec3,
+  bodyid: int,
+  dofid: int,
+  worldid: int,
+) -> Tuple[wp.vec3, wp.vec3]:
+  if body_isdofancestor[bodyid, dofid] == 0:
+    return wp.vec3(0.0), wp.vec3(0.0)
+
+  cdof = cdof_in[worldid, dofid]
+  cdof_ang = wp.spatial_top(cdof)
+  cdof_lin = wp.spatial_bottom(cdof)
+
+  jacp = cdof_lin + wp.cross(cdof_ang, offset)
+  jacr = cdof_ang
+
+  return jacp, jacr
+
+
+@wp.func
 def jac_dof(
   # Model:
   body_parentid: wp.array[int],
@@ -1475,15 +1501,7 @@ def jac_dof(
     return wp.vec3(0.0), wp.vec3(0.0)
 
   offset = point - wp.vec3(subtree_com_in[worldid, body_rootid[bodyid]])
-
-  cdof = cdof_in[worldid, dofid]
-  cdof_ang = wp.spatial_top(cdof)
-  cdof_lin = wp.spatial_bottom(cdof)
-
-  jacp = cdof_lin + wp.cross(cdof_ang, offset)
-  jacr = cdof_ang
-
-  return jacp, jacr
+  return jac_dof_offset(dof_bodyid, body_isdofancestor, cdof_in, offset, bodyid, dofid, worldid)
 
 
 @cache_kernel
@@ -1566,31 +1584,25 @@ def jac(
 
 
 @wp.func
-def jac_dot_dof(
+def jac_dot_dof_offset(
   # Model:
-  body_parentid: wp.array[int],
-  body_rootid: wp.array[int],
   jnt_type: wp.array[int],
   jnt_dofadr: wp.array[int],
   dof_bodyid: wp.array[int],
   dof_jntid: wp.array[int],
   body_isdofancestor: wp.array2d[int],
   # Data in:
-  subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
   cvel_in: wp.array2d[wp.spatial_vector],
   cdof_dot_in: wp.array2d[wp.spatial_vector],
   # In:
-  point: wp.vec3,
+  offset: wp.vec3,
   bodyid: int,
   dofid: int,
   worldid: int,
 ) -> Tuple[wp.vec3, wp.vec3]:
   if body_isdofancestor[bodyid, dofid] == 0:
     return wp.vec3(0.0), wp.vec3(0.0)
-
-  com = subtree_com_in[worldid, body_rootid[bodyid]]
-  offset = point - com
 
   # transform spatial
   cvel = cvel_in[worldid, bodyid]
@@ -1623,6 +1635,37 @@ def jac_dot_dof(
   jacr = cdof_dot_ang
 
   return jacp, jacr
+
+
+@wp.func
+def jac_dot_dof(
+  # Model:
+  body_parentid: wp.array[int],
+  body_rootid: wp.array[int],
+  jnt_type: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  dof_bodyid: wp.array[int],
+  dof_jntid: wp.array[int],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  cvel_in: wp.array2d[wp.spatial_vector],
+  cdof_dot_in: wp.array2d[wp.spatial_vector],
+  # In:
+  point: wp.vec3,
+  bodyid: int,
+  dofid: int,
+  worldid: int,
+) -> Tuple[wp.vec3, wp.vec3]:
+  if body_isdofancestor[bodyid, dofid] == 0:
+    return wp.vec3(0.0), wp.vec3(0.0)
+
+  com = subtree_com_in[worldid, body_rootid[bodyid]]
+  offset = point - com
+  return jac_dot_dof_offset(
+    jnt_type, jnt_dofadr, dof_bodyid, dof_jntid, body_isdofancestor, cdof_in, cvel_in, cdof_dot_in, offset, bodyid, dofid, worldid
+  )
 
 
 def get_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Optional[wp.array] = None):

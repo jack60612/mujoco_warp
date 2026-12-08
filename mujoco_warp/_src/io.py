@@ -3712,7 +3712,18 @@ def put_data(
     if f.name in d_kwargs:
       continue
     val = getattr(mjd, f.name, None)
-    if f.name in ("crb64", "M64", "qLDiagInv64", "qH64", "qHDiagInv64"):
+    if f.name in (
+      "xpos64",
+      "xipos64",
+      "xanchor64",
+      "site_xpos64",
+      "subtree_com64",
+      "crb64",
+      "M64",
+      "qLDiagInv64",
+      "qH64",
+      "qHDiagInv64",
+    ):
       val = getattr(mjd, f.name[:-2], None)
     if f.name == "efm_K_val" and val is not None and val.size != sizes["nefmK"]:
       val = efm_d.efm_K_val if efm_d else None
