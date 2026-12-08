@@ -792,7 +792,19 @@ def _report_pivot_errors(warn_overflow: int):
   return kernel
 
 
-def factor(m, d, factor, diag):
+def factor_from_inverse(m, d, factor, diag):
+  """Reconstruct the sparse triangular factor from ``d.efm_inverse64`` and ``diag``."""
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  offsets = m.efm_inverse_offsets_host
+  inv_build_k = mass64._inverse_build(enable_sleep)
+  for start, end in zip(offsets[:-1], offsets[1:]):
+    wp.launch_tiled(inv_build_k, dim=end - start, inputs=[start, m.efm_inverse_groups, m.dof_treeid, d.tree_awake,
+                    m.efm_qH_rowadr, m.efm_qH_rownnz, m.efm_qH_colind, d.efm_inverse64], outputs=[factor], block_dim=128)
+  wp.launch(_factor_diagonal(enable_sleep), dim=m.nv,
+            inputs=[m.dof_treeid, d.tree_awake, m.efm_qH_rowadr, m.efm_qH_rownnz, diag], outputs=[factor])
+
+
+def factor(m, d, factor, diag, build_factor: bool = True):
   """Construct the coupled factor and its inverse in the production CSR order."""
   w = d._tree_mass_workspace
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
@@ -848,13 +860,8 @@ def factor(m, d, factor, diag):
                   w.transformed, w.selected_ptr, w.selected, m.efm_qH_colind], outputs=[w.row_sums])
         wp.launch(_inverse_correct, dim=w.correction_count, inputs=[w.rank, w.selected, m.efm_qH_colind, w.active_index,
                   w.row_sums, w.coefficients], outputs=[d.efm_inverse64])
-    offsets = m.efm_inverse_offsets_host
-    inv_build_k = mass64._inverse_build(enable_sleep)
-    for start, end in zip(offsets[:-1], offsets[1:]):
-      wp.launch_tiled(inv_build_k, dim=end - start, inputs=[start, m.efm_inverse_groups, m.dof_treeid, d.tree_awake,
-                      m.efm_qH_rowadr, m.efm_qH_rownnz, m.efm_qH_colind, d.efm_inverse64], outputs=[factor], block_dim=128)
-    wp.launch(_factor_diagonal(enable_sleep), dim=m.nv,
-              inputs=[m.dof_treeid, d.tree_awake, m.efm_qH_rowadr, m.efm_qH_rownnz, diag], outputs=[factor])
+    if build_factor:
+      factor_from_inverse(m, d, factor, diag)
     wp.launch(
       _report_pivot_errors(int(m.opt.warn_overflow)),
       dim=max(m.nbody, w.active_count),

@@ -262,7 +262,7 @@ def factor_general(m, d, matrix, factor, diag, prefix):
   )
 
 
-def factor_effective(m, d, matrix, factor, diag):
+def factor_effective(m, d, matrix, factor, diag, build_factor: bool = True):
   """Factor the coupled metric and report whether its inverse was also built."""
   from mujoco_warp._src import sparse_newton_cusolver
 
@@ -276,7 +276,7 @@ def factor_effective(m, d, matrix, factor, diag):
   ):
     from mujoco_warp._src import tree_mass
 
-    tree_mass.factor(m, d, factor, diag)
+    tree_mass.factor(m, d, factor, diag, build_factor=build_factor)
     return True
   factor_general(m, d, matrix, factor, diag, "efm_qH_")
   return False

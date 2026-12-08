@@ -346,6 +346,80 @@ class TreeMassTest(absltest.TestCase):
       self.assertEqual(int(d.overflow.numpy()[0]), 0)
       self.assertTrue(np.all(d._tree_mass_workspace.bad_body.numpy() == 0))
 
+  def test_deferred_factor_matches_with_and_without_contacts(self):
+    """Deferred factor build skips zero-constraint steps and matches when contacts activate."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA articulated factor")
+    with wp.ScopedDevice("cuda:0"):
+      model = _model(tendons=True, actuators=True)
+      cpu = mujoco.MjData(model)
+      mujoco.mj_forward(model, cpu)
+      m = mjw.put_model(model)
+      d_def = mjw.put_data(model, cpu, njmax=16, nconmax=16)
+      d_ref = mjw.put_data(model, cpu, njmax=16, nconmax=16)
+      m_ref = mjw.put_model(model)
+      m_ref.opt.graph_conditional = False
+      d_def.efm_qHLD64.fill_(7.0)
+      mjw.forward(m, d_def)
+      mjw.forward(m_ref, d_ref)
+      np.testing.assert_array_equal(d_def.qacc.numpy(), d_ref.qacc.numpy())
+      np.testing.assert_array_equal(d_def.efm_qHLD64.numpy(), 7.0)
+
+      bodies = ['<geom type="plane" size="5 5 .1"/>']
+      bodies.append('<body pos="0 0 .02"><freejoint/><geom type="sphere" size=".03" mass=".2"/></body>')
+      bodies.extend(
+        f'<body pos="{2 + i * .2} 0 1"><freejoint/><geom type="sphere" size=".03" mass=".2" contype="0" conaffinity="0"/></body>'
+        for i in range(60)
+      )
+      xml = f"""
+      <mujoco>
+        <option integrator="discrete" solver="Newton" cone="elliptic" jacobian="sparse" timestep=".002"/>
+        <worldbody>{''.join(bodies)}</worldbody>
+        <tendon><spatial name="s" stiffness="10" damping=".2" armature=".01"><site site="a"/><site site="b"/></spatial></tendon>
+      </mujoco>
+      """.replace(
+        '<body pos="0 0 .02">',
+        '<body pos="0 0 .02"><site name="a" pos="0 0 0"/>',
+      ).replace(
+        '<body pos="2.0 0 1">',
+        '<body pos="2.0 0 1"><site name="b" pos="0 0 0"/>',
+      )
+      c_model = mujoco.MjModel.from_xml_string(xml)
+      c_cpu = mujoco.MjData(c_model)
+      mujoco.mj_forward(c_model, c_cpu)
+      cm_def = mjw.put_model(c_model)
+      cd_def = mjw.put_data(c_model, c_cpu, njmax=32, nconmax=16)
+      cm_ref = mjw.put_model(c_model)
+      cm_ref.opt.graph_conditional = False
+      cd_ref = mjw.put_data(c_model, c_cpu, njmax=32, nconmax=16)
+      mjw.step(cm_def, cd_def)
+      mjw.step(cm_ref, cd_ref)
+      self.assertGreater(int(cd_def.nefc.numpy()[0]), 0)
+      np.testing.assert_array_equal(cd_def.efm_qHLD64.numpy(), cd_ref.efm_qHLD64.numpy())
+      np.testing.assert_array_equal(cd_def.qacc.numpy(), cd_ref.qacc.numpy())
+      np.testing.assert_array_equal(cd_def.qvel.numpy(), cd_ref.qvel.numpy())
+
+      # Verify CUDA graph replay updates both branches dynamically when nefc flips 0 <-> >0.
+      qpos0 = cd_def.qpos.numpy().copy()
+      with wp.ScopedCapture() as capture:
+        mjw.step(cm_def, cd_def)
+      qpos_air = qpos0.copy()
+      qpos_air[0, 2] = 0.5
+      for d_pair in (cd_def, cd_ref):
+        d_pair.qpos.assign(qpos_air)
+        d_pair.qvel.zero_()
+      wp.capture_launch(capture.graph)
+      mjw.step(cm_ref, cd_ref)
+      self.assertEqual(int(cd_def.nefc.numpy()[0]), 0)
+      for d_pair in (cd_def, cd_ref):
+        d_pair.qpos.assign(qpos0)
+        d_pair.qvel.zero_()
+      wp.capture_launch(capture.graph)
+      mjw.step(cm_ref, cd_ref)
+      self.assertGreater(int(cd_def.nefc.numpy()[0]), 0)
+      np.testing.assert_array_equal(cd_def.efm_qHLD64.numpy(), cd_ref.efm_qHLD64.numpy())
+      np.testing.assert_array_equal(cd_def.qacc.numpy(), cd_ref.qacc.numpy())
+
 
 if __name__ == "__main__":
   absltest.main()

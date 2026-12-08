@@ -5098,7 +5098,15 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
       ],
       outputs=[d.efm_qH64],
     )
-    inverse_ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+    defer_factor = bool(
+      m.opt.graph_conditional
+      and sparse_newton_cusolver.use_row_newton(m, d)
+      and d.efm_inverse64.device.is_cuda
+      and d.efm_inverse64.shape[1]
+    )
+    inverse_ready = mass64.factor_effective(
+      m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64, build_factor=not defer_factor
+    )
     if not inverse_ready and d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1]:
       mass64.factor_inverse(m, d)
 

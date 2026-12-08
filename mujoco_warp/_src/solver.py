@@ -231,6 +231,7 @@ def create_solver_context(
         "sparse_jz64": wp.empty((nworld, capacity), dtype=wp.float64),
         "sparse_jtb64": wp.empty((nworld, nv), dtype=wp.float64),
         "sparse_correction64": wp.empty((nworld, nv), dtype=wp.float64),
+        "sparse_tree_mass": getattr(d, "_tree_mass_workspace", None) is not None,
       })
       if d.qacc.device.is_cuda:
         workspace[1]["cusolver"] = sparse_newton_cusolver.Solver(
@@ -5515,6 +5516,17 @@ def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
     wp.utils.array_scan(ctx.sparse_csc_count[world], ctx.sparse_csc_offset[world], False)
 
   def _prepare_body():
+    if (
+      (getattr(ctx, "sparse_tree_mass", False) or getattr(d, "_tree_mass_workspace", None) is not None)
+      and m.opt.graph_conditional
+      and not m.has_fluid
+      and d.nvmax >= m.nv
+      and m.efm_inverse_offsets_host
+      and d.efm_inverse64.shape[1]
+    ):
+      from mujoco_warp._src import tree_mass
+
+      tree_mass.factor_from_inverse(m, d, d.efm_qHLD64, d.efm_qHDiagInv64)
     ctx.sparse_csc_cursor.zero_()
     wp.launch(
       _sparse_newton_csc_scatter, dim=(d.nworld, capacity),
