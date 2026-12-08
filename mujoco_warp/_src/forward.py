@@ -2910,6 +2910,14 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     else:
       collision_driver.collision(m, d)
 
+  if sleep_enabled and m.neq > 0:
+    woke_eq = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
+    sleep.wake_equality(m, d, woke=woke_eq)
+    if woke_eq is not None:
+      wp.capture_if(woke_eq, on_true=sleep.update_sleep, m=m, d=d)
+    else:
+      sleep.update_sleep(m, d)
+
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
@@ -2922,15 +2930,6 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     inputs=[d.nefc, d.nworld, d.naconmax, d.njmax, d.nacon, d.ncollision],
     outputs=[d.overflow],
   )
-
-  if sleep_enabled:
-    if m.neq > 0:
-      woke_eq = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
-      sleep.wake_equality(m, d, woke=woke_eq)
-      if woke_eq is not None:
-        wp.capture_if(woke_eq, on_true=sleep.update_sleep, m=m, d=d)
-      else:
-        sleep.update_sleep(m, d)
 
   smooth.crb(m, d)
   smooth.tendon_armature(m, d)

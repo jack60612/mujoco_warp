@@ -1812,6 +1812,222 @@ class SleepTest(parameterized.TestCase):
     sleep.update_sleep(m, d)
     self.assertEqual(int(d.tree_awake.numpy()[0, 1]), 0)
 
+  @parameterized.parameters((1, "sparse"), (1, "dense"), (2, "sparse"), (2, "dense"))
+  def test_sleeping_constraints_filtered_matches_mujoco(self, nworld, jacobian):
+    """Sleeping trees emit no equality, friction, or limit rows and match C MuJoCo."""
+
+    def _make_xml(b0_sleep: str, b1_sleep: str, b2_sleep: str) -> str:
+      return f"""
+      <mujoco>
+        <option jacobian="{jacobian}" timestep="0.002">
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <body name="b0" pos="0 0 0.5" sleep="{b0_sleep}">
+            <joint name="h0" type="hinge" axis="0 1 0" limited="true" range="-0.3 -0.1" frictionloss="0.5"/>
+            <geom type="sphere" size=".05" mass="1"/>
+            <body name="b0_ball" pos="0.2 0 0">
+              <joint name="ball0" type="ball" limited="true" range="0 1.0"/>
+              <geom type="sphere" size=".05" mass="1"/>
+            </body>
+          </body>
+          <body name="b1" pos="1 0 0.5" sleep="{b1_sleep}">
+            <joint name="h1" type="hinge" axis="0 1 0" limited="true" range="-0.3 -0.1" frictionloss="0.5"/>
+            <geom type="sphere" size=".05" mass="1"/>
+            <body name="b1_ball" pos="0.2 0 0">
+              <joint name="ball1" type="ball" limited="true" range="0 1.0"/>
+              <geom type="sphere" size=".05" mass="1"/>
+            </body>
+          </body>
+          <body name="b2" pos="2 0 0.5" sleep="{b2_sleep}">
+            <joint name="s2" type="slide" axis="0 0 1" limited="true" range="-0.3 -0.1" frictionloss="0.3"/>
+            <geom type="sphere" size=".05" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0" limited="true" range="-0.2 -0.05" frictionloss="0.2">
+            <joint joint="h0" coef="1"/>
+          </fixed>
+          <fixed name="t1" limited="true" range="-0.2 -0.05" frictionloss="0.2">
+            <joint joint="h1" coef="1"/>
+          </fixed>
+        </tendon>
+        <equality>
+          <connect body1="b0" body2="world" anchor="0.1 0 0"/>
+          <weld body1="b0_ball" body2="world"/>
+          <joint joint1="h0" polycoef="0.1 1 0 0 0"/>
+          <connect body1="b1" body2="world" anchor="0.1 0 0"/>
+          <weld body1="b1_ball" body2="world"/>
+          <joint joint1="h1" polycoef="0.1 1 0 0 0"/>
+        </equality>
+      </mujoco>
+      """
+
+    _, _, m, d = test_data.fixture(xml=_make_xml("auto", "auto", "auto"), nworld=nworld)
+
+    # World 0: tree 0 & 2 asleep, tree 1 awake. World 1 (if present): all trees asleep.
+    tree_asleep = np.full((nworld, m.ntree), -1, dtype=np.int32)
+    tree_asleep[0] = [0, sleep.K_AWAKE_VAL, 2]
+    if nworld == 2:
+      tree_asleep[1] = [0, 1, 2]
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    mjwarp.forward(m, d)
+
+    # Compare per-world counts and accelerations against C MuJoCo initialized via sleep="init".
+    ne_gpu = d.ne.numpy()
+    nf_gpu = d.nf.numpy()
+    nl_gpu = d.nl.numpy()
+    nefc_gpu = d.nefc.numpy()
+    qacc_gpu = d.qacc.numpy()
+    for w in range(nworld):
+      mjm_w = mujoco.MjModel.from_xml_string(_make_xml("init", "auto" if w == 0 else "init", "init"))
+      mjd_w = mujoco.MjData(mjm_w)
+      mujoco.mj_forward(mjm_w, mjd_w)
+      self.assertEqual(int(ne_gpu[w]), int(mjd_w.ne))
+      self.assertEqual(int(nf_gpu[w]), int(mjd_w.nf))
+      self.assertEqual(int(nl_gpu[w]), int(mjd_w.nl))
+      self.assertEqual(int(nefc_gpu[w]), int(mjd_w.nefc))
+      if w == 0:
+        self.assertGreater(int(nefc_gpu[w]), 0)
+      else:
+        self.assertEqual(int(nefc_gpu[w]), 0)
+      np.testing.assert_allclose(qacc_gpu[w], mjd_w.qacc, rtol=1e-4, atol=1e-4)
+
+    if nworld == 1:
+      # Put all trees asleep and verify CUDA graph conditional skips constraint emission completely.
+      d.tree_asleep.assign(np.array([[0, 1, 2]], dtype=np.int32))
+      sleep.update_sleep(m, d)
+      with wp.ScopedCapture() as capture:
+        mjwarp.forward(m, d)
+      wp.capture_launch(capture.graph)
+      self.assertEqual(int(d.ne.numpy()[0]), 0)
+      self.assertEqual(int(d.nf.numpy()[0]), 0)
+      self.assertEqual(int(d.nl.numpy()[0]), 0)
+      self.assertEqual(int(d.nefc.numpy()[0]), 0)
+      np.testing.assert_array_equal(d.qacc.numpy()[0], 0.0)
+
+  @parameterized.parameters((1, "sparse"), (2, "dense"))
+  def test_sleeping_tendon_equality_filtered(self, nworld, jacobian):
+    """Sleeping tendon equality constraints emit zero rows while awake ones emit one row."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option jacobian="{jacobian}" timestep="0.002"/>
+        <worldbody>
+          <body name="b0" pos="0 0 0.5">
+            <joint name="h0" type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size=".05" mass="1"/>
+          </body>
+          <body name="b1" pos="1 0 0.5">
+            <joint name="h1" type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size=".05" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0"><joint joint="h0" coef="1"/></fixed>
+          <fixed name="t0b"><joint joint="h0" coef="2"/></fixed>
+          <fixed name="t1"><joint joint="h1" coef="1"/></fixed>
+          <fixed name="t1b"><joint joint="h1" coef="2"/></fixed>
+        </tendon>
+        <equality>
+          <tendon tendon1="t0" tendon2="t0b"/>
+          <tendon tendon1="t1" tendon2="t1b"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    m.opt.enableflags |= types.EnableBit.SLEEP
+    tree_asleep = np.full((nworld, m.ntree), -1, dtype=np.int32)
+    tree_asleep[0] = [0, sleep.K_AWAKE_VAL]
+    if nworld == 2:
+      tree_asleep[1] = [0, 1]
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    mjwarp.forward(m, d)
+    self.assertEqual(int(d.ne.numpy()[0]), 1)
+    self.assertEqual(int(d.nefc.numpy()[0]), 1)
+    if nworld == 2:
+      self.assertEqual(int(d.ne.numpy()[1]), 0)
+      self.assertEqual(int(d.nefc.numpy()[1]), 0)
+
+  @parameterized.parameters((1, "sparse"), (2, "dense"))
+  def test_sleeping_ball_limit_filtered(self, nworld, jacobian):
+    """Sleeping ball joint limits emit zero rows while awake ones emit one row."""
+    xml = f"""
+    <mujoco>
+      <option jacobian="{jacobian}" timestep="0.002">
+        <flag sleep="enable" island="enable"/>
+      </option>
+      <worldbody>
+        <body name="b0" pos="0 0 0.5">
+          <joint name="ball0" type="ball" limited="true" range="0 0.05"/>
+          <geom type="sphere" size=".05" mass="1"/>
+        </body>
+        <body name="b1" pos="1 0 0.5">
+          <joint name="ball1" type="ball" limited="true" range="0 0.05"/>
+          <geom type="sphere" size=".05" mass="1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    _, _, m, d = test_data.fixture(xml=xml, nworld=nworld)
+    qpos = d.qpos.numpy()
+    for w in range(nworld):
+      qpos[w, 0:4] = [0.996, 0.09, 0.0, 0.0]
+      qpos[w, 4:8] = [0.996, 0.09, 0.0, 0.0]
+    d.qpos.assign(qpos)
+    tree_asleep = np.full((nworld, m.ntree), -1, dtype=np.int32)
+    tree_asleep[0] = [0, sleep.K_AWAKE_VAL]
+    if nworld == 2:
+      tree_asleep[1] = [0, 1]
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    mjwarp.forward(m, d)
+    self.assertEqual(int(d.nl.numpy()[0]), 1)
+    self.assertEqual(int(d.nefc.numpy()[0]), 1)
+    np.testing.assert_array_equal(d.qacc.numpy()[0, :3], 0.0)
+    self.assertNotEqual(float(d.qacc.numpy()[0, 3]), 0.0)
+    if nworld == 2:
+      self.assertEqual(int(d.nl.numpy()[1]), 0)
+      self.assertEqual(int(d.nefc.numpy()[1]), 0)
+      np.testing.assert_array_equal(d.qacc.numpy()[1], 0.0)
+
+  @parameterized.parameters(1, 2)
+  def test_wake_equality_runs_before_make_constraint(self, nworld):
+    """Equality connecting an awake tree to a sleeping tree wakes it before constraint assembly."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.002">
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <body name="b0" pos="0 0 0.5">
+            <joint name="j0" type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size=".1" mass="1"/>
+          </body>
+          <body name="b1" pos="1 0 0.5">
+            <joint name="j1" type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size=".1" mass="1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <joint joint1="j0" joint2="j1" polycoef="0 1 0 0 0"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    tree_asleep = np.tile(np.array([sleep.K_AWAKE_VAL, 1], dtype=np.int32), (nworld, 1))
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    mjwarp.forward(m, d)
+    for w in range(nworld):
+      self.assertEqual(int(d.tree_awake.numpy()[w, 1]), 1)
+      self.assertEqual(int(d.ne.numpy()[w]), 1)
+
 
 # An actuated 2-hinge arm (tree 0, dofs 0-1) plus two free bodies
 # (tree 1, dofs 2-7 and tree 2, dofs 8-13).
