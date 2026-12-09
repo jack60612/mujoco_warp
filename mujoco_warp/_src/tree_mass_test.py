@@ -395,7 +395,13 @@ class TreeMassTest(absltest.TestCase):
       mjw.step(cm_def, cd_def)
       mjw.step(cm_ref, cd_ref)
       self.assertGreater(int(cd_def.nefc.numpy()[0]), 0)
-      np.testing.assert_array_equal(cd_def.efm_qHLD64.numpy(), cd_ref.efm_qHLD64.numpy())
+      np.testing.assert_array_equal(cd_def.efm_inverse64.numpy(), cd_ref.efm_inverse64.numpy())
+      np.testing.assert_array_equal(cd_def.efm_qHDiagInv64.numpy(), cd_ref.efm_qHDiagInv64.numpy())
+      built = wp.empty_like(cd_def.efm_qHLD64)
+      from mujoco_warp._src import tree_mass
+
+      tree_mass.factor_from_inverse(cm_def, cd_def, built, cd_def.efm_qHDiagInv64)
+      np.testing.assert_array_equal(built.numpy(), cd_ref.efm_qHLD64.numpy())
       np.testing.assert_array_equal(cd_def.qacc.numpy(), cd_ref.qacc.numpy())
       np.testing.assert_array_equal(cd_def.qvel.numpy(), cd_ref.qvel.numpy())
 
@@ -417,7 +423,13 @@ class TreeMassTest(absltest.TestCase):
       wp.capture_launch(capture.graph)
       mjw.step(cm_ref, cd_ref)
       self.assertGreater(int(cd_def.nefc.numpy()[0]), 0)
-      np.testing.assert_array_equal(cd_def.efm_qHLD64.numpy(), cd_ref.efm_qHLD64.numpy())
+      np.testing.assert_array_equal(cd_def.efm_inverse64.numpy(), cd_ref.efm_inverse64.numpy())
+      np.testing.assert_array_equal(cd_def.efm_qHDiagInv64.numpy(), cd_ref.efm_qHDiagInv64.numpy())
+      built = wp.empty_like(cd_def.efm_qHLD64)
+      from mujoco_warp._src import tree_mass
+
+      tree_mass.factor_from_inverse(cm_def, cd_def, built, cd_def.efm_qHDiagInv64)
+      np.testing.assert_array_equal(built.numpy(), cd_ref.efm_qHLD64.numpy())
       np.testing.assert_array_equal(cd_def.qacc.numpy(), cd_ref.qacc.numpy())
 
 

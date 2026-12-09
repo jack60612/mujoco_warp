@@ -5121,6 +5121,198 @@ def _sparse_newton_sync():
   pass
 
 
+@cache_kernel
+def _sparse_newton_inverse_mul(smem_cols: int):
+  snippet = f"""
+#if defined(__CUDA_ARCH__)
+  constexpr int SMEM_COLS = {smem_cols};
+  __shared__ int s_cols[SMEM_COLS];
+  __shared__ double s_vals[SMEM_COLS];
+  __shared__ int sh_count;
+  __shared__ int sh_err;
+  int lane = threadIdx.x;
+  int nefc_w = wp::index(nefc, world);
+  if (nefc_w > max_rows) return;
+  for (int row = base_row; row < nefc_w; row += nwarps) {{
+    int nnz = wp::index(rownnz, world, row);
+    int adr = wp::index(rowadr, world, row);
+    if (lane == 0) {{
+      sh_count = 0;
+      sh_err = 0;
+    }}
+    __syncwarp();
+    if (nnz > 0) {{
+      for (int jj = nnz - 1; jj >= 0; --jj) {{
+        int dof = wp::index(colind, world, 0, adr + jj);
+        if (lane == 0) {{
+          int count = sh_count;
+          int lo = 0, hi = count;
+          while (lo < hi) {{
+            int mid = (lo + hi) >> 1;
+            if (s_cols[mid] < dof) lo = mid + 1;
+            else hi = mid;
+          }}
+          if (lo >= count || s_cols[lo] != dof) {{
+            if (count == 0) {{
+              int start = wp::index(factor_adr, dof);
+              int fnz = wp::index(factor_nnz, dof);
+              if (fnz > max_cols) {{
+                sh_err = 1;
+              }} else {{
+                for (int p = 0; p < fnz; ++p) {{
+                  s_cols[p] = wp::index(factor_col, start + p);
+                }}
+                sh_count = fnz;
+              }}
+            }} else {{
+              int cur = dof;
+              while (cur >= 0) {{
+                int c_lo = 0, c_hi = count;
+                while (c_lo < c_hi) {{
+                  int mid = (c_lo + c_hi) >> 1;
+                  if (s_cols[mid] < cur) c_lo = mid + 1;
+                  else c_hi = mid;
+                }}
+                if (c_lo < count && s_cols[c_lo] == cur) break;
+                if (count >= max_cols) {{
+                  sh_err = 1;
+                  break;
+                }}
+                for (int k = count; k > c_lo; --k) {{
+                  s_cols[k] = s_cols[k - 1];
+                }}
+                s_cols[c_lo] = cur;
+                ++count;
+                int start = wp::index(factor_adr, cur);
+                int fnz = wp::index(factor_nnz, cur);
+                cur = (fnz > 1) ? wp::index(factor_col, start + fnz - 2) : -1;
+              }}
+              sh_count = count;
+            }}
+          }}
+        }}
+        __syncwarp();
+        if (sh_err) break;
+      }}
+    }}
+    if (sh_err) {{
+      if (lane == 0) {{
+        printf("Sparse Newton forward support exceeds its model-derived bound in world %d row %d\\n", world, row);
+        atomicOr(&wp::index(overflow, world), overflow_flag);
+        wp::index(counts, world, row) = 0;
+      }}
+      __syncwarp();
+      continue;
+    }}
+    int count = sh_count;
+    for (int p = lane; p < count; p += 32) {{
+      s_vals[p] = 0.0;
+    }}
+    __syncwarp();
+    for (int j = 0; j < nnz; ++j) {{
+      double jac_val = static_cast<double>(wp::index(jac, world, 0, adr + j));
+      if (jac_val != 0.0) {{
+        int k = wp::index(colind, world, 0, adr + j);
+        int start = wp::index(factor_adr, k);
+        int fnz = wp::index(factor_nnz, k);
+        if (fnz == count) {{
+          for (int p = lane; p < fnz; p += 32) {{
+            s_vals[p] += jac_val * wp::index(inverse, world, start + p);
+          }}
+        }} else {{
+          for (int p = lane; p < fnz; p += 32) {{
+            int col = wp::index(factor_col, start + p);
+            int lo = 0, hi = count;
+            while (lo < hi) {{
+              int mid = (lo + hi) >> 1;
+              if (s_cols[mid] < col) lo = mid + 1;
+              else hi = mid;
+            }}
+            s_vals[lo] += jac_val * wp::index(inverse, world, start + p);
+          }}
+        }}
+      }}
+      __syncwarp();
+    }}
+    if (lane == 0) {{
+      wp::index(counts, world, row) = count;
+    }}
+    for (int p = lane; p < count; p += 32) {{
+      wp::index(columns, world, row, p) = s_cols[p];
+      wp::index(values, world, row, p) = s_vals[p];
+    }}
+    __syncwarp();
+  }}
+#endif
+"""
+
+  @wp.func_native(snippet=snippet)
+  def _inverse_mul_native(
+    nefc: wp.array[int],
+    rownnz: wp.array2d[int],
+    rowadr: wp.array2d[int],
+    colind: wp.array3d[int],
+    jac: wp.array3d[float],
+    factor_nnz: wp.array[int],
+    factor_adr: wp.array[int],
+    factor_col: wp.array[int],
+    inverse: wp.array2d[wp.float64],
+    columns: wp.array3d[int],
+    values: wp.array3d[wp.float64],
+    counts: wp.array2d[int],
+    overflow: wp.array[int],
+    overflow_flag: int,
+    world: int,
+    base_row: int,
+    nwarps: int,
+    max_rows: int,
+    max_cols: int,
+  ):
+    ...
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    nefc: wp.array[int],
+    rownnz: wp.array2d[int],
+    rowadr: wp.array2d[int],
+    colind: wp.array3d[int],
+    jac: wp.array3d[float],
+    factor_nnz: wp.array[int],
+    factor_adr: wp.array[int],
+    factor_col: wp.array[int],
+    inverse: wp.array2d[wp.float64],
+    nwarps: int,
+    columns: wp.array3d[int],
+    values: wp.array3d[wp.float64],
+    counts: wp.array2d[int],
+    overflow: wp.array[int],
+  ):
+    world, base_row, _lane = wp.tid()
+    _inverse_mul_native(
+      nefc,
+      rownnz,
+      rowadr,
+      colind,
+      jac,
+      factor_nnz,
+      factor_adr,
+      factor_col,
+      inverse,
+      columns,
+      values,
+      counts,
+      overflow,
+      wp.static(int(types.OverflowType.NJMAX_NNZ)),
+      world,
+      base_row,
+      nwarps,
+      columns.shape[1],
+      columns.shape[2],
+    )
+
+  return kernel
+
+
 @wp.kernel
 def _sparse_newton_forward(
   nefc: wp.array[int], factor_nnz: wp.array[int], factor_adr: wp.array[int],
@@ -5516,8 +5708,17 @@ def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
     wp.utils.array_scan(ctx.sparse_csc_count[world], ctx.sparse_csc_offset[world], False)
 
   def _prepare_body():
+    max_cols = ctx.sparse_columns.shape[2]
+    use_inverse_mul = bool(
+      d.nworld == 1
+      and d.qacc.device.is_cuda
+      and d.efm_inverse64.shape[1]
+      and m.efm_inverse_offsets_host
+      and 0 < max_cols <= 2048
+    )
     if (
-      (getattr(ctx, "sparse_tree_mass", False) or getattr(d, "_tree_mass_workspace", None) is not None)
+      not use_inverse_mul
+      and (getattr(ctx, "sparse_tree_mass", False) or getattr(d, "_tree_mass_workspace", None) is not None)
       and m.opt.graph_conditional
       and not m.has_fluid
       and d.nvmax >= m.nv
@@ -5538,20 +5739,33 @@ def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
       inputs=[d.nefc, capacity, ctx.sparse_csc_count, ctx.sparse_csc_offset],
       outputs=[ctx.sparse_csc_entries],
     )
-    cuda = d.qacc.device.is_cuda
-    width = 32 if cuda else 1
-    wp.launch(
-      _sparse_newton_support, dim=(d.nworld, capacity),
-      inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
-              m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind],
-      outputs=[ctx.sparse_columns, ctx.sparse_values, ctx.sparse_count, d.overflow],
-    )
-    wp.launch(
-      _sparse_newton_forward, dim=(d.nworld, capacity, width),
-      inputs=[d.nefc, m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, d.efm_qHLD64,
-              ctx.sparse_columns, ctx.sparse_count],
-      outputs=[ctx.sparse_values], block_dim=width,
-    )
+    if use_inverse_mul:
+      smem_cols = 32
+      while smem_cols < max_cols:
+        smem_cols *= 2
+      nwarps = min(capacity, 512)
+      wp.launch(
+        _sparse_newton_inverse_mul(smem_cols), dim=(d.nworld, nwarps, 32),
+        inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
+                m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, d.efm_inverse64, nwarps],
+        outputs=[ctx.sparse_columns, ctx.sparse_values, ctx.sparse_count, d.overflow],
+        block_dim=32,
+      )
+    else:
+      cuda = d.qacc.device.is_cuda
+      width = 32 if cuda else 1
+      wp.launch(
+        _sparse_newton_support, dim=(d.nworld, capacity),
+        inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
+                m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind],
+        outputs=[ctx.sparse_columns, ctx.sparse_values, ctx.sparse_count, d.overflow],
+      )
+      wp.launch(
+        _sparse_newton_forward, dim=(d.nworld, capacity, width),
+        inputs=[d.nefc, m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, d.efm_qHLD64,
+                ctx.sparse_columns, ctx.sparse_count],
+        outputs=[ctx.sparse_values], block_dim=width,
+      )
     wp.launch(
       _sparse_newton_transpose, dim=ctx.sparse_columns.shape,
       inputs=[d.nefc, ctx.sparse_count, ctx.sparse_columns, ctx.sparse_values],
