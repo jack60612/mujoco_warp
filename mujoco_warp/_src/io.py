@@ -593,6 +593,84 @@ _EFM_BIAS = {int(x) for x in (mujoco.mjtBias.mjBIAS_AFFINE, mujoco.mjtBias.mjBIA
 _EFM_GAIN = {int(x) for x in (mujoco.mjtGain.mjGAIN_AFFINE, mujoco.mjtGain.mjGAIN_SO3, mujoco.mjtGain.mjGAIN_DCMOTOR, mujoco.mjtGain.mjGAIN_MUSCLE)}
 
 
+def _unary_chain_levels(
+  body_parentid: np.ndarray, max_group: int = 16
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[tuple[int, int], ...]]:
+  """Group unary body chains (up to ``max_group``) into bottom-up topological levels."""
+  nb = len(body_parentid)
+  children: list[list[int]] = [[] for _ in range(nb)]
+  for b in range(1, nb):
+    children[int(body_parentid[b])].append(b)
+  child_ptr = np.r_[0, np.cumsum([len(c) for c in children])].astype(np.int32)
+  child = np.array([b for group in children for b in group], dtype=np.int32)
+  if nb <= 1:
+    return child_ptr, child, np.zeros(1, dtype=np.int32), np.zeros(0, dtype=np.int32), ()
+
+  used = np.zeros(nb, dtype=bool)
+  groups: list[list[int]] = []
+  group_of = np.full(nb, -1, dtype=np.int32)
+  for body in reversed(range(1, nb)):
+    if used[body]:
+      continue
+    group, node = [], body
+    while node > 0 and not used[node] and len(group) < max_group:
+      group.append(node)
+      used[node] = True
+      parent = int(body_parentid[node])
+      if parent == 0 or len(children[parent]) != 1:
+        break
+      node = parent
+    gid = len(groups)
+    for node in group:
+      group_of[node] = gid
+    groups.append(group)
+
+  n_groups = len(groups)
+  child_groups: list[list[int]] = [[] for _ in range(n_groups)]
+  indeg = np.zeros(n_groups, dtype=np.int32)
+  for g, nodes in enumerate(groups):
+    deps = [int(group_of[c]) for c in children[nodes[0]] if group_of[c] != g]
+    indeg[g] = len(deps)
+    for cg in deps:
+      child_groups[cg].append(g)
+
+  level_of = np.zeros(n_groups, dtype=np.int32)
+  queue = [g for g in range(n_groups) if indeg[g] == 0]
+  head = 0
+  while head < len(queue):
+    cg = queue[head]
+    head += 1
+    next_lvl = level_of[cg] + 1
+    for pg in child_groups[cg]:
+      if next_lvl > level_of[pg]:
+        level_of[pg] = next_lvl
+      indeg[pg] -= 1
+      if indeg[pg] == 0:
+        queue.append(pg)
+  if len(queue) != n_groups:
+    raise ValueError("invalid body tree")
+
+  max_lvl = int(level_of.max()) if n_groups else -1
+  by_level: list[list[int]] = [[] for _ in range(max_lvl + 1)]
+  for g in range(n_groups):
+    by_level[int(level_of[g])].append(g)
+
+  group_ptr, group_body, offsets = [0], [], []
+  for level in by_level:
+    start = len(group_ptr) - 1
+    for g in level:
+      group_body.extend(groups[g])
+      group_ptr.append(len(group_body))
+    offsets.append((start, len(level)))
+  return (
+    child_ptr,
+    child,
+    np.array(group_ptr, dtype=np.int32),
+    np.array(group_body, dtype=np.int32),
+    tuple(offsets),
+  )
+
+
 def _body_dof_chain(mjm: mujoco.MjModel, body: int) -> list[int]:
   while body > 0 and not mjm.body_dofnum[body]:
     body = int(mjm.body_parentid[body])
@@ -1311,6 +1389,14 @@ def put_model(
   m.body_subtreenum = np.ones(mjm.nbody, dtype=int)
   for i in reversed(range(1, mjm.nbody)):
     m.body_subtreenum[mjm.body_parentid[i]] += m.body_subtreenum[i]
+
+  (
+    m.body_child_ptr,
+    m.body_child,
+    m.body_com_group_ptr,
+    m.body_com_group_body,
+    m.body_com_levels,
+  ) = _unary_chain_levels(mjm.body_parentid, max_group=16)
 
   # branch-based traversal data
   children_count = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody)
@@ -2356,6 +2442,10 @@ def put_model(
     {
       "nbody_branches": len(m.body_branches),
       "nbranch_start": len(m.body_branch_start),
+      "nbody_plus_1": len(m.body_child_ptr),
+      "nbody_child": len(m.body_child),
+      "nbody_com_group_ptr": len(m.body_com_group_ptr),
+      "nbody_com_group_body": len(m.body_com_group_body),
       "nbodyfree": sum(body_is_free),
       "nbody_fluid_ellipsoid": len(m.body_fluid_ellipsoid_adr),
       "nbody_fluid_box": len(m.body_fluid_box_adr),

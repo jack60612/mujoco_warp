@@ -1018,6 +1018,64 @@ def _subtree_com(
 
 
 @wp.kernel
+def _subtree_com_level(
+  # Model:
+  offset: int,
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  body_child_ptr: wp.array[int],
+  body_child: wp.array[int],
+  body_com_group_ptr: wp.array[int],
+  body_com_group_body: wp.array[int],
+  # Data in:
+  xipos64_in: wp.array2d[wp.vec3d],
+  # Scratch & Data out:
+  subtree_mass64_out: wp.array2d[wp.float64],
+  subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
+):
+  """Bottom-up parallel subtree CoM reduction along collapsed unary body chains."""
+  worldid, group = wp.tid()
+  g = offset + group
+  start = body_com_group_ptr[g]
+  end = body_com_group_ptr[g + 1]
+  mass_id = worldid % body_mass.shape[0]
+  submass_id = worldid % body_subtreemass.shape[0]
+
+  prev_com64 = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+  prev_mass64 = wp.float64(0.0)
+
+  for x in range(start, end):
+    bodyid = body_com_group_body[x]
+    ref64 = xipos64_in[worldid, bodyid]
+    mass64 = wp.float64(body_mass[mass_id, bodyid])
+    com_rel64 = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+    if x == start:
+      for t in range(body_child_ptr[bodyid], body_child_ptr[bodyid + 1]):
+        c = body_child[t]
+        mc = subtree_mass64_out[worldid, c]
+        if mc > wp.float64(0.0):
+          com_rel64 += (subtree_com64_out[worldid, c] - ref64) * mc
+          mass64 += mc
+    else:
+      if prev_mass64 > wp.float64(0.0):
+        com_rel64 += (prev_com64 - ref64) * prev_mass64
+        mass64 += prev_mass64
+
+    mass = body_subtreemass[submass_id, bodyid]
+    if mass < MJ_MINVAL or mass64 < wp.float64(MJ_MINVAL):
+      com64 = ref64
+    else:
+      com64 = ref64 + com_rel64 / mass64
+    subtree_com64_out[worldid, bodyid] = com64
+    subtree_com_out[worldid, bodyid] = _to_vec3(com64)
+    prev_com64 = com64
+    prev_mass64 = mass64
+    if x == end - 1:
+      subtree_mass64_out[worldid, bodyid] = mass64
+
+
+@wp.kernel
 def _subtree_com_world(
   # Model:
   nbody: int,
@@ -1200,12 +1258,31 @@ def com_pos(m: Model, d: Data):
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
 
   def _run():
-    wp.launch(
-      _subtree_com,
-      dim=(d.nworld, m.nbody),
-      inputs=[m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos64],
-      outputs=[d.subtree_com, d.subtree_com64],
-    )
+    if m.body_com_levels:
+      subtree_mass64 = wp.empty((d.nworld, m.nbody), dtype=wp.float64)
+      for start, count in m.body_com_levels:
+        wp.launch(
+          _subtree_com_level,
+          dim=(d.nworld, count),
+          inputs=[
+            start,
+            m.body_mass,
+            m.body_subtreemass,
+            m.body_child_ptr,
+            m.body_child,
+            m.body_com_group_ptr,
+            m.body_com_group_body,
+            d.xipos64,
+          ],
+          outputs=[subtree_mass64, d.subtree_com, d.subtree_com64],
+        )
+    else:
+      wp.launch(
+        _subtree_com,
+        dim=(d.nworld, m.nbody),
+        inputs=[m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos64],
+        outputs=[d.subtree_com, d.subtree_com64],
+      )
     if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
       wp.launch_tiled(
         _subtree_com_world_tiled,

@@ -1714,6 +1714,11 @@ class Model:
     block_dim: block dim options
     body_tree: list of body ids by tree level
     body_subtreenum: number of bodies in subtree, including self (nbody,)
+    body_child_ptr: child start offset per body in body_child     (nbody + 1,)
+    body_child: direct child body ids excluding world body 0     (nbody - 1,)
+    body_com_group_ptr: group start offset in body_com_group_body
+    body_com_group_body: unary-chain body ids for bottom-up CoM reduction
+    body_com_levels: (group_start, group_count) per topological level
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
     mocap_bodyid: id of body for mocap                       (nmocap,)
@@ -2331,6 +2336,11 @@ class Model:
   block_dim: BlockDim
   body_tree: tuple[array("nbody", int), ...]
   body_subtreenum: array("nbody", int)
+  body_child_ptr: array("nbody_plus_1", int)
+  body_child: array("nbody_child", int)
+  body_com_group_ptr: array("nbody_com_group_ptr", int)
+  body_com_group_body: array("nbody_com_group_body", int)
+  body_com_levels: tuple[tuple[int, int], ...]
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
   mocap_bodyid: array("nmocap", int)
