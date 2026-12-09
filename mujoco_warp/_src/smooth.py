@@ -1256,10 +1256,10 @@ def com_pos(m: Model, d: Data):
   degrees of freedom in the subtree CoM frame.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  subtree_mass64 = wp.empty((d.nworld, m.nbody), dtype=wp.float64) if m.body_com_levels else None
 
   def _run():
     if m.body_com_levels:
-      subtree_mass64 = wp.empty((d.nworld, m.nbody), dtype=wp.float64)
       for start, count in m.body_com_levels:
         wp.launch(
           _subtree_com_level,
