@@ -2794,6 +2794,39 @@ class SmoothTest(parameterized.TestCase):
     np.testing.assert_allclose(e1, e0, atol=1e-6, rtol=1e-6)
     np.testing.assert_allclose(q1, q0, atol=1e-6, rtol=1e-6)
 
+  def test_com_pos_in_conditional_graph(self):
+    """com_pos (parallel _subtree_com_level) must not allocate inside wp.capture_if."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph conditional test requires CUDA")
+
+    # Build a 96-body tree so io._unary_chain_levels populates m.body_com_levels.
+    branches = []
+    for br in range(8):
+      seg = [f'<body name="b{br}_0" pos="{0.2 * br:.2f} 0 0"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size="0.02" mass="0.1"/>']
+      for k in range(1, 12):
+        seg.append(f'<body name="b{br}_{k}" pos="0 0 0.1"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size="0.02" mass="0.1"/>')
+      seg.extend(["</body>"] * 12)
+      branches.append("".join(seg))
+    xml = f"<mujoco><worldbody>{''.join(branches)}</worldbody></mujoco>"
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd)
+    self.assertTrue(bool(m.body_com_levels))
+
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+    ref = d.subtree_com.numpy()[0].copy()
+
+    cond = wp.array([1], dtype=int)
+    d.subtree_com.zero_()
+    with wp.ScopedCapture() as cap:
+      wp.capture_if(cond, mjw.com_pos, m=m, d=d)
+    wp.capture_launch(cap.graph)
+    wp.synchronize()
+    np.testing.assert_allclose(d.subtree_com.numpy()[0], ref, atol=1e-6, rtol=1e-6)
+
 
 if __name__ == "__main__":
   wp.init()
