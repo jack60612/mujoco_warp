@@ -41,6 +41,7 @@ class Workspace:
   rank: int
   active_count: int
   correction_count: int
+  transform_count: int
   child_ptr: wp.array
   child: wp.array
   group_ptr: wp.array
@@ -83,6 +84,13 @@ class Workspace:
   coefficients: wp.array
   bad_rank: wp.array
   row_sums: wp.array
+  transform_i: wp.array
+  transform_t: wp.array
+  transform_ptr: wp.array
+  transform_inv: wp.array
+  transform_dof: wp.array
+  rank_cols_ptr: wp.array
+  rank_cols: wp.array
 
 
 def _rank_sources(mjm, actuator_dofs, mass_parent):
@@ -223,48 +231,11 @@ def create(mjm, d):
   rank = len(sources)
   # A warp's dense suffix solve uses this much shared memory. CUDA devices
   # provide at least 48 KiB per block; larger ranks use the standard factor.
-  if rank and 8 * (rank * rank + 3 * rank) + 4 > 48 * 1024:
+  if rank and 8 * (rank * rank + 3 * rank) + 4 * rank + 4 > 48 * 1024:
     return None
 
   n, nb = mjm.nv, mjm.nbody
-  children = [[] for _ in range(nb)]
-  for b in range(1, nb):
-    children[int(mjm.body_parentid[b])].append(b)
-  child_ptr = np.r_[0, np.cumsum([len(c) for c in children])]
-  child = [b for group in children for b in group]
-  # Groups combine short unary chains; groups at each level are independent.
-  used, groups, group_of = set(), [], {}
-  for body in reversed(range(1, nb)):
-    if body in used:
-      continue
-    group, node = [], body
-    while node > 0 and node not in used and len(group) < 3:
-      group.append(node)
-      used.add(node)
-      parent = int(mjm.body_parentid[node])
-      if parent == 0 or len(children[parent]) != 1:
-        break
-      node = parent
-    for node in group:
-      group_of[node] = len(groups)
-    groups.append(group)
-  remaining, done, levels = set(range(len(groups))), set(), []
-  while remaining:
-    level = [g for g in sorted(remaining) if all(
-      group_of[c] in done or group_of[c] == g for b in groups[g] for c in children[b]
-    )]
-    if not level:
-      raise ValueError("invalid body tree")
-    levels.append(level)
-    done.update(level)
-    remaining.difference_update(level)
-  group_ptr, group_body, offsets = [0], [], []
-  for level in levels:
-    start = len(group_ptr) - 1
-    for group in level:
-      group_body.extend(groups[group])
-      group_ptr.append(len(group_body))
-    offsets.append((start, len(level)))
+  child_ptr, child, group_ptr, group_body, offsets = io._unary_chain_levels(mjm.body_parentid, max_group=16)
 
   depth = np.zeros(nb, dtype=np.int32)
   for b in range(1, nb):
@@ -319,9 +290,53 @@ def create(mjm, d):
   def doubles(shape):
     return wp.zeros(shape, dtype=wp.float64, device=device)
   efm_row = np.repeat(np.arange(n, dtype=np.int32), erow)
-  nr, ns, nnz = len(active), len(selected), len(mci)
+  pair_entries: dict[tuple[int, int], list[tuple[int, int]]] = {}
+  for t in range(rank):
+    for k in np.flatnonzero(jac_map[:, t] != -1):
+      k_int = int(k)
+      for p_adr in range(int(mra[k_int]), int(mra[k_int] + mrn[k_int])):
+        i_int = int(mci[p_adr])
+        pair_entries.setdefault((i_int, t), []).append((k_int, p_adr))
+  transform_i, transform_t, transform_ptr = [], [], [0]
+  transform_inv, transform_dof = [], []
+  nz_mask = np.zeros((len(active), rank), dtype=bool)
+  for (i_int, t), entries in sorted(pair_entries.items()):
+    entries.sort(key=lambda pair: pair[0])
+    transform_i.append(i_int)
+    transform_t.append(t)
+    for k_int, p_adr in entries:
+      transform_inv.append(p_adr)
+      transform_dof.append(k_int)
+    transform_ptr.append(len(transform_inv))
+    nz_mask[int(active_index[i_int]), t] = True
+
+  rank_cols_ptr = [0]
+  rank_cols = []
+  if rank > 0 and len(active) > 0:
+    parent_uf = list(range(rank))
+    def _find_uf(u: int) -> int:
+      while parent_uf[u] != u:
+        parent_uf[u] = parent_uf[parent_uf[u]]
+        u = parent_uf[u]
+      return u
+    row_blocks: list[list[int]] = [[] for _ in range(len(active))]
+    for row in reversed(range(len(active))):
+      init_cols = np.flatnonzero(nz_mask[row])
+      roots = {_find_uf(int(c)) for c in init_cols}
+      row_blocks[row] = [c for c in range(rank) if _find_uf(c) in roots]
+      if len(init_cols) > 1:
+        r0 = _find_uf(int(init_cols[0]))
+        for c in init_cols[1:]:
+          rc = _find_uf(int(c))
+          if rc != r0:
+            parent_uf[rc] = r0
+    for block in row_blocks:
+      rank_cols.extend(block)
+      rank_cols_ptr.append(len(rank_cols))
+
+  nr, ns, nnz, nt = len(active), len(selected), len(mci), len(transform_i)
   return Workspace(
-    tuple(offsets), log_depth, rank, nr, ns,
+    tuple(offsets), log_depth, rank, nr, ns, nt,
     ints(child_ptr), ints(child), ints(group_ptr), ints(group_body), ints(depth), ints(up.ravel()),
     ints(act_ptr), ints(act_id), ints(colptr), ints(mrow[perm]), ints(perm), ints(mrow), ints(efm_row),
     ints(active), ints(active_index), ints(inv_map), ints(selected), ints(selected_ptr), ints(jac_map.ravel()),
@@ -332,6 +347,8 @@ def create(mjm, d):
     doubles(log_depth * nb * 36), doubles((1, nnz)),
     doubles((n, rank)), doubles(rank), doubles((n, rank)), doubles((nr, rank, rank)),
     doubles((nr, rank, rank)), doubles((nr, rank)), wp.zeros(nr, dtype=int, device=device), doubles((ns, rank)),
+    ints(transform_i), ints(transform_t), ints(transform_ptr), ints(transform_inv), ints(transform_dof),
+    ints(rank_cols_ptr), ints(rank_cols),
   )
 
 
@@ -362,8 +379,9 @@ def _armatures(
 
 @wp.func_native(snippet='''
 #if defined(__CUDA_ARCH__)
- __shared__ double A[36], S[36], P[36], D[36], DI[36], LL[36], IL[36], K[36];
+ __shared__ double A[36], S[36], P[36], D[36], DI[36], LL[36], IL[36], K[36], BAR[36];
  const int lane=threadIdx.x;
+ const int* gb=(const int*)gbody.data;
  const int* count=(const int*)dcnt.data; const int* start=(const int*)dadr.data;
  const int* ptr=(const int*)cptr.data; const int* child=(const int*)cidx.data;
  const int* ap=(const int*)actptr.data; const int* ai=(const int*)actid.data;
@@ -376,85 +394,92 @@ def _armatures(
  double* outbar=(double*)bar.data; double* outK=(double*)outk.data; double* outF=(double*)outf.data;
  double* outI=(double*)il.data; double* outSP=(double*)sp.data;
  double* outD=(double*)dinv.data; int* err=(int*)bad.data;
- const int d=count[node], first=start[node];
- for(int z=lane;z<36;z+=32) {
-   int r=z/6,c=z%6; const float* q=in+node*10; double v=0.0;
-   if(r==0){if(c==0)v=q[0];else if(c==1)v=q[3];else if(c==2)v=q[4];else if(c==4)v=-q[8];else if(c==5)v=q[7];}
-   else if(r==1){if(c==0)v=q[3];else if(c==1)v=q[1];else if(c==2)v=q[5];else if(c==3)v=q[8];else if(c==5)v=-q[6];}
-   else if(r==2){if(c==0)v=q[4];else if(c==1)v=q[5];else if(c==2)v=q[2];else if(c==3)v=-q[7];else if(c==4)v=q[6];}
-   else if(r==3){if(c==1)v=q[8];else if(c==2)v=-q[7];else if(c==3)v=q[9];}
-   else if(r==4){if(c==0)v=-q[8];else if(c==2)v=q[6];else if(c==4)v=q[9];}
-   else {if(c==0)v=q[7];else if(c==1)v=-q[6];else if(c==5)v=q[9];}
-   for(int t=ptr[node];t<ptr[node+1];++t)v+=outbar[child[t]*36+z];
-   A[z]=v; S[z]=c<d ? (double)sv[(first+c)*6+r] : 0.0;
-   LL[z]=r==c?1.0:0.0; IL[z]=r==c?1.0:0.0;
- }
- if(lane==0)err[node]=0;
- __syncwarp();
- for(int z=lane;z<36;z+=32) {
-   int r=z/6,c=z%6; double v=0.0;
-   if(c<d)for(int j=0;j<6;++j)v+=A[r*6+j]*S[j*6+c];
-   P[z]=v;
- }
- __syncwarp();
- for(int z=lane;z<36;z+=32) {
-   int r=z/6,c=z%6; double v=0.0;
-   if(r<d && c<d) {
-     for(int j=0;j<6;++j)v+=S[j*6+r]*P[j*6+c];
-     if(r!=c) {int hi=first+(r>c?r:c),lo=first+(r<c?r:c);bool present=false;
-       for(int p=mra[hi];p<mra[hi]+mrn[hi];++p)if(mci[p]==lo){present=true;break;}
-       if(!present)v=0.0;}
-     if(r==c) {int dof=first+r; v+=(double)dg[dof]+(double)ar[dof];
-       for(int t=ap[dof];t<ap[dof+1];++t){int a=ai[t];if(mn[a]){double x=(double)am[ma[a]];v+=(double)as[a]*x*x;}}}
-   } else if(r==c) v=1.0;
-   D[z]=v;
- }
- __syncwarp();
- for(int k=d-1;k>=0;--k) {
-   if(lane==0) {
-     double p=D[k*6+k];
-     double inv=(p>0.0 && isfinite(p)) ? (1.0/p) : 0.0;
-     if(!(inv>0.0) || !isfinite(inv)) {err[node]=1; inv=1.0;}
-     D[k*6+k]=inv; outD[first+k]=inv;
+ for(int x=gstart;x<gend;++x) {
+   const int node=gb[x];
+   const int d=count[node], first=start[node];
+   for(int z=lane;z<36;z+=32) {
+     int r=z/6,c=z%6; const float* q=in+node*10; double v=0.0;
+     if(r==0){if(c==0)v=q[0];else if(c==1)v=q[3];else if(c==2)v=q[4];else if(c==4)v=-q[8];else if(c==5)v=q[7];}
+     else if(r==1){if(c==0)v=q[3];else if(c==1)v=q[1];else if(c==2)v=q[5];else if(c==3)v=q[8];else if(c==5)v=-q[6];}
+     else if(r==2){if(c==0)v=q[4];else if(c==1)v=q[5];else if(c==2)v=q[2];else if(c==3)v=-q[7];else if(c==4)v=q[6];}
+     else if(r==3){if(c==1)v=q[8];else if(c==2)v=-q[7];else if(c==3)v=q[9];}
+     else if(r==4){if(c==0)v=-q[8];else if(c==2)v=q[6];else if(c==4)v=q[9];}
+     else {if(c==0)v=q[7];else if(c==1)v=-q[6];else if(c==5)v=q[9];}
+     if(x==gstart){for(int t=ptr[node];t<ptr[node+1];++t)v+=outbar[child[t]*36+z];}
+     else{v+=BAR[z];}
+     A[z]=v; S[z]=c<d ? (double)sv[(first+c)*6+r] : 0.0;
+     LL[z]=r==c?1.0:0.0; IL[z]=r==c?1.0:0.0;
+   }
+   if(lane==0)err[node]=0;
+   __syncwarp();
+   for(int z=lane;z<36;z+=32) {
+     int r=z/6,c=z%6; double v=0.0;
+     if(c<d)for(int j=0;j<6;++j)v+=A[r*6+j]*S[j*6+c];
+     P[z]=v;
    }
    __syncwarp();
-   if(lane<k) LL[k*6+lane]=D[k*6+lane]*D[k*6+k];
+   for(int z=lane;z<36;z+=32) {
+     int r=z/6,c=z%6; double v=0.0;
+     if(r<d && c<d) {
+       for(int j=0;j<6;++j)v+=S[j*6+r]*P[j*6+c];
+       if(r!=c) {int hi=first+(r>c?r:c),lo=first+(r<c?r:c);bool present=false;
+         for(int p=mra[hi];p<mra[hi]+mrn[hi];++p)if(mci[p]==lo){present=true;break;}
+         if(!present)v=0.0;}
+       if(r==c) {int dof=first+r; v+=(double)dg[dof]+(double)ar[dof];
+         for(int t=ap[dof];t<ap[dof+1];++t){int a=ai[t];if(mn[a]){double xval=(double)am[ma[a]];v+=(double)as[a]*xval*xval;}}}
+     } else if(r==c) v=1.0;
+     D[z]=v;
+   }
    __syncwarp();
-   for(int z=lane;z<36;z+=32) {int r=z/6,c=z%6;if(r<k && c<k)D[z]-=LL[k*6+r]*D[k*6+c];}
+   for(int k=d-1;k>=0;--k) {
+     if(lane==0) {
+       double p=D[k*6+k];
+       double inv=(p>0.0 && isfinite(p)) ? (1.0/p) : 0.0;
+       if(!(inv>0.0) || !isfinite(inv)) {err[node]=1; inv=1.0;}
+       D[k*6+k]=inv; outD[first+k]=inv;
+     }
+     __syncwarp();
+     if(lane<k) LL[k*6+lane]=D[k*6+lane]*D[k*6+k];
+     __syncwarp();
+     for(int z=lane;z<36;z+=32) {int r=z/6,c=z%6;if(r<k && c<k)D[z]-=LL[k*6+r]*D[k*6+c];}
+     __syncwarp();
+   }
+   for(int r=1;r<d;++r) {
+     if(lane<r) {double v=0.0;for(int q=lane;q<r;++q)v+=LL[r*6+q]*IL[q*6+lane]; IL[r*6+lane]=-v;}
+     __syncwarp();
+   }
+   for(int z=lane;z<36;z+=32) {
+     int r=z/6,c=z%6; double v=0.0;
+     if(r<d && c<d)for(int q=0;q<d;++q)v+=IL[r*6+q]*D[q*6+q]*IL[c*6+q];
+     DI[z]=v;
+   }
+   __syncwarp();
+   for(int z=lane;z<36;z+=32) {
+     int r=z/6,c=z%6; double v=0.0;
+     if(r<d)for(int j=0;j<d;++j)v+=DI[r*6+j]*P[c*6+j];
+     K[z]=v;
+   }
+   __syncwarp();
+   for(int z=lane;z<36;z+=32) {
+     int r=z/6,c=z%6;double f=r==c?1.0:0.0, ib=A[z],spr=0.0;
+     for(int j=0;j<d;++j){f-=S[r*6+j]*K[j*6+c];spr+=S[r*6+j]*IL[j*6+c];ib-=P[r*6+j]*K[j*6+c];}
+     BAR[z]=ib;
+     if(x==gend-1) outbar[node*36+z]=ib;
+     outF[node*36+z]=f;outK[node*36+z]=K[z];
+     outI[node*36+z]=IL[z];outSP[node*36+z]=spr;
+   }
    __syncwarp();
  }
- for(int r=1;r<d;++r) {
-   if(lane<r) {double v=0.0;for(int x=lane;x<r;++x)v+=LL[r*6+x]*IL[x*6+lane]; IL[r*6+lane]=-v;}
-   __syncwarp();
- }
- for(int z=lane;z<36;z+=32) {
-   int r=z/6,c=z%6; double v=0.0;
-   if(r<d && c<d)for(int x=0;x<d;++x)v+=IL[r*6+x]*D[x*6+x]*IL[c*6+x];
-   DI[z]=v;
- }
- __syncwarp();
- for(int z=lane;z<36;z+=32) {
-   int r=z/6,c=z%6; double v=0.0;
-   if(r<d)for(int j=0;j<d;++j)v+=DI[r*6+j]*P[c*6+j];
-   K[z]=v;
- }
- __syncwarp();
- for(int z=lane;z<36;z+=32) {
-   int r=z/6,c=z%6;double f=r==c?1.0:0.0, ib=A[z],spr=0.0;
-   for(int j=0;j<d;++j){f-=S[r*6+j]*K[j*6+c];spr+=S[r*6+j]*IL[j*6+c];ib-=P[r*6+j]*K[j*6+c];}
-   outbar[node*36+z]=ib;outF[node*36+z]=f;outK[node*36+z]=K[z];
-   outI[node*36+z]=IL[z];outSP[node*36+z]=spr;
- }
- __syncwarp();
 #endif
 ''')
-def _body(node: int, dcnt: wp.array[int], dadr: wp.array[int], cptr: wp.array[int], cidx: wp.array[int],
-          actptr: wp.array[int], actid: wp.array[int], s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10],
-          diag: wp.array2d[float], arm: wp.array[wp.float64], acts: wp.array2d[float], moment: wp.array2d[float],
-          moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], M_rownnz: wp.array[int],
-          M_rowadr: wp.array[int], M_colind: wp.array[int], bar: wp.array[wp.float64],
-          outk: wp.array[wp.float64], outf: wp.array[wp.float64], il: wp.array[wp.float64],
-          sp: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
+def _body_group(gstart: int, gend: int, gbody: wp.array[int], dcnt: wp.array[int], dadr: wp.array[int],
+                cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
+                s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array2d[float],
+                arm: wp.array[wp.float64], acts: wp.array2d[float], moment: wp.array2d[float],
+                moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], M_rownnz: wp.array[int],
+                M_rowadr: wp.array[int], M_colind: wp.array[int], bar: wp.array[wp.float64],
+                outk: wp.array[wp.float64], outf: wp.array[wp.float64], il: wp.array[wp.float64],
+                sp: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
   ...
 
 
@@ -473,14 +498,14 @@ def _body_level(enable_sleep: bool):
              dinv: wp.array2d[wp.float64], bad: wp.array[int]):
     group, lane = wp.tid()
     g = offset + group
-    for x in range(gptr[g], gptr[g + 1]):
-      b = body[x]
-      if wp.static(enable_sleep):
-        tree = body_treeid[b]
-        if tree >= 0 and tree_awake[0, tree] == 0:
-          continue
-      _body(b, dcnt, dadr, cptr, cidx, actptr, actid, s, cin, diag, arm, acts, moment, moment_nnz, moment_adr,
-            M_rownnz, M_rowadr, M_colind, bar, outk, outf, il, sp, dinv, bad)
+    gs = gptr[g]
+    ge = gptr[g + 1]
+    if wp.static(enable_sleep):
+      tree = body_treeid[body[gs]]
+      if tree >= 0 and tree_awake[0, tree] == 0:
+        return
+    _body_group(gs, ge, body, dcnt, dadr, cptr, cidx, actptr, actid, s, cin, diag, arm, acts, moment, moment_nnz,
+                moment_adr, M_rownnz, M_rowadr, M_colind, bar, outk, outf, il, sp, dinv, bad)
   return kernel
 
 
@@ -595,12 +620,15 @@ def _jacobian(rank: int, enable_sleep: bool, dof_treeid: wp.array[int], tree_awa
 
 
 @wp.kernel
-def _transform(colptr: wp.array[int], colrow: wp.array[int], perm: wp.array[int],
+def _transform(transform_i: wp.array[int], transform_t: wp.array[int], transform_ptr: wp.array[int],
+               transform_inv: wp.array[int], transform_dof: wp.array[int],
                inverse: wp.array2d[wp.float64], jac: wp.array2d[wp.float64], out: wp.array2d[wp.float64]):
-  i, t = wp.tid()
+  idx = wp.tid()
+  i = transform_i[idx]
+  t = transform_t[idx]
   v = wp.float64(0.0)
-  for p in range(colptr[i], colptr[i + 1]):
-    v += inverse[0, perm[p]] * jac[colrow[p], t]
+  for q in range(transform_ptr[idx], transform_ptr[idx + 1]):
+    v += inverse[0, transform_inv[q]] * jac[transform_dof[q], t]
   out[i, t] = v
 
 
@@ -623,69 +651,97 @@ def _suffix_scan(stride: int, count: int, src: wp.array3d[wp.float64], dst: wp.a
 
 @cache_kernel
 def _rank_solve(rank: int):
-  # The shared array's size is specialized to the model's actual rank.
+  # The shared array's size is specialized to the model's actual rank; each active
+  # row only solves its exact connected component C(row) in the suffix coupling graph.
   snippet = f'''
 #if defined(__CUDA_ARCH__)
  constexpr int R={rank};
  __shared__ double M[R*R], rhs[R], fac[R], answer[R];
+ __shared__ int cols[R];
  __shared__ int failure;
  int lane=threadIdx.x;
  int index=((const int*)active.data)[row];
+ const int* rptr=(const int*)rank_ptr.data;
+ const int* rcol=(const int*)rank_cols.data;
  const double *z=(const double*)Z.data, *s=(const double*)sums.data, *d=(const double*)base.data;
  const double *sc=(const double*)scale.data;
  double *co=(double*)coeff.data, *dd=(double*)outdiag.data; int* errors=(int*)bad.data;
- for(int a=lane;a<R*R;a+=32) {{
-   int r=a/R,c=a%R;double q=(row+1<na) ? s[((row+1)*R+r)*R+c] : 0.0;
-   M[a]=(r==c?1.0:0.0)+sc[r]*q;
+ int bstart=rptr[row], bend=rptr[row+1], K=bend-bstart;
+ if(K==1) {{
+   if(lane==0) {{
+     int c0=rcol[bstart];
+     double q=(row+1<na) ? s[((row+1)*R+c0)*R+c0] : 0.0;
+     double m00=1.0+sc[c0]*q;
+     double rhs0=sc[c0]*z[index*R+c0];
+     int fail=0;
+     if(!(fabs(m00)>0.0) || !isfinite(m00)) {{fail=1; m00=1.0;}}
+     double a0=rhs0/m00;
+     if(!isfinite(a0)) {{fail=1; a0=0.0;}}
+     double v=z[index*R+c0]*a0;
+     double denom=1.0+d[index]*v;
+     double inv_d=(denom>0.0 && isfinite(denom)) ? (d[index]/denom) : 0.0;
+     if(!(inv_d>0.0) || !isfinite(inv_d)) {{fail=1; inv_d=(d[index]>0.0 && isfinite(d[index])) ? d[index] : 1.0;}}
+     dd[index]=inv_d; errors[row]=fail; co[row*R+c0]=a0;
+   }}
+   return;
  }}
- for(int r=lane;r<R;r+=32)rhs[r]=sc[r]*z[index*R+r];
+ for(int r=lane;r<K;r+=32) cols[r]=rcol[bstart+r];
+ __syncwarp();
+ for(int a=lane;a<K*K;a+=32) {{
+   int r=a/K,c=a%K; int cr=cols[r], cc=cols[c];
+   double q=(row+1<na) ? s[((row+1)*R+cr)*R+cc] : 0.0;
+   M[a]=(r==c?1.0:0.0)+sc[cr]*q;
+ }}
+ for(int r=lane;r<K;r+=32) rhs[r]=sc[cols[r]]*z[index*R+cols[r]];
  if(lane==0)failure=0;
  __syncwarp();
- for(int k=0;k<R;++k) {{
+ for(int k=0;k<K;++k) {{
    if(lane==0) {{
-     int pivot=k;double best=fabs(M[k*R+k]);
-     for(int r=k+1;r<R;++r){{double v=fabs(M[r*R+k]);if(v>best){{best=v;pivot=r;}}}}
-     if(pivot!=k) {{for(int c=k;c<R;++c){{double x=M[k*R+c];M[k*R+c]=M[pivot*R+c];M[pivot*R+c]=x;}}
+     int pivot=k;double best=fabs(M[k*K+k]);
+     for(int r=k+1;r<K;++r){{double v=fabs(M[r*K+k]);if(v>best){{best=v;pivot=r;}}}}
+     if(pivot!=k) {{for(int c=k;c<K;++c){{double x=M[k*K+c];M[k*K+c]=M[pivot*K+c];M[pivot*K+c]=x;}}
        double x=rhs[k];rhs[k]=rhs[pivot];rhs[pivot]=x;}}
-     if(!(best>0.0) || !isfinite(best)) {{failure=1; M[k*R+k]=1.0;}}
+     if(!(best>0.0) || !isfinite(best)) {{failure=1; M[k*K+k]=1.0;}}
    }}
    __syncwarp();
-   for(int r=lane;r<R;r+=32)if(r>k)fac[r]=M[r*R+k]/M[k*R+k];
+   for(int r=lane;r<K;r+=32)if(r>k)fac[r]=M[r*K+k]/M[k*K+k];
    __syncwarp();
-   for(int a=lane;a<R*R;a+=32){{int r=a/R,c=a%R;if(r>k && c>k)M[a]-=fac[r]*M[k*R+c];}}
-   for(int r=lane;r<R;r+=32)if(r>k)rhs[r]-=fac[r]*rhs[k];
+   for(int a=lane;a<K*K;a+=32){{int r=a/K,c=a%K;if(r>k && c>k)M[a]-=fac[r]*M[k*K+c];}}
+   for(int r=lane;r<K;r+=32)if(r>k)rhs[r]-=fac[r]*rhs[k];
    __syncwarp();
  }}
  if(lane==0){{
-   for(int r=R-1;r>=0;--r){{
-     double v=rhs[r];for(int c=r+1;c<R;++c)v-=M[r*R+c]*answer[c];
-     double piv=M[r*R+r];
+   for(int r=K-1;r>=0;--r){{
+     double v=rhs[r];for(int c=r+1;c<K;++c)v-=M[r*K+c]*answer[c];
+     double piv=M[r*K+r];
      if(!(fabs(piv)>0.0) || !isfinite(piv)){{failure=1;answer[r]=0.0;}}
      else {{double a_r=v/piv; if(!isfinite(a_r)){{failure=1;a_r=0.0;}} answer[r]=a_r;}}
    }}
-   double v=0.0;for(int r=0;r<R;++r)v+=z[index*R+r]*answer[r];
+   double v=0.0;for(int r=0;r<K;++r)v+=z[index*R+cols[r]]*answer[r];
    double denom=1.0+d[index]*v;
    double inv_d=(denom>0.0 && isfinite(denom)) ? (d[index]/denom) : 0.0;
    if(!(inv_d>0.0) || !isfinite(inv_d)){{failure=1;inv_d=(d[index]>0.0 && isfinite(d[index])) ? d[index] : 1.0;}}
    dd[index]=inv_d;errors[row]=failure;
  }}
  __syncwarp();
- for(int r=lane;r<R;r+=32)co[row*R+r]=answer[r];
+ for(int r=lane;r<K;r+=32)co[row*R+cols[r]]=answer[r];
  __syncwarp();
 #endif
 '''
   @wp.func_native(snippet=snippet)
-  def solve(row: int, na: int, active: wp.array[int], Z: wp.array2d[wp.float64], sums: wp.array3d[wp.float64],
+  def solve(row: int, na: int, active: wp.array[int], rank_ptr: wp.array[int], rank_cols: wp.array[int],
+            Z: wp.array2d[wp.float64], sums: wp.array3d[wp.float64],
             base: wp.array2d[wp.float64], scale: wp.array[wp.float64], coeff: wp.array2d[wp.float64],
             outdiag: wp.array2d[wp.float64], bad: wp.array[int]):
     ...
 
   @wp.kernel(module="unique", enable_backward=False)
-  def kernel(na: int, active: wp.array[int], Z: wp.array2d[wp.float64], sums: wp.array3d[wp.float64],
+  def kernel(na: int, active: wp.array[int], rank_ptr: wp.array[int], rank_cols: wp.array[int],
+             Z: wp.array2d[wp.float64], sums: wp.array3d[wp.float64],
              base: wp.array2d[wp.float64], scale: wp.array[wp.float64], coeff: wp.array2d[wp.float64],
              outdiag: wp.array2d[wp.float64], bad: wp.array[int]):
     row, lane = wp.tid()
-    solve(row, na, active, Z, sums, base, scale, coeff, outdiag, bad)
+    solve(row, na, active, rank_ptr, rank_cols, Z, sums, base, scale, coeff, outdiag, bad)
 
   return kernel
 
@@ -844,8 +900,11 @@ def factor(m, d, factor, diag, build_factor: bool = True):
                 w.jac_map, w.source_kind, w.source_id, w.source_scale,
                 d.ten_J, d.efm_ts, w.tendon_armature, d.efm_as, d.actuator_moment, d.moment_rownnz,
                 d.moment_rowadr, d.moment_colind], outputs=[w.jac, w.scale])
-      wp.launch(_transform, dim=(m.nv, w.rank), inputs=[w.m_colptr, w.m_colrow, w.m_perm, w.base_inverse, w.jac],
-                outputs=[w.transformed])
+      if w.transform_count > 0:
+        wp.launch(_transform, dim=w.transform_count,
+                  inputs=[w.transform_i, w.transform_t, w.transform_ptr, w.transform_inv, w.transform_dof,
+                          w.base_inverse, w.jac],
+                  outputs=[w.transformed])
       shape = (w.active_count, w.rank, w.rank)
       wp.launch(_suffix_init, dim=shape, inputs=[w.active, w.transformed, w.diagonal], outputs=[w.sums0])
       source, target, stride = w.sums0, w.sums1, 1
@@ -853,8 +912,10 @@ def factor(m, d, factor, diag, build_factor: bool = True):
         wp.launch(_suffix_scan, dim=shape, inputs=[stride, w.active_count, source], outputs=[target])
         source, target = target, source
         stride *= 2
-      wp.launch(_rank_solve(w.rank), dim=(w.active_count, 32), inputs=[w.active_count, w.active, w.transformed, source,
-                w.diagonal, w.scale], outputs=[w.coefficients, diag, w.bad_rank], block_dim=32)
+      wp.launch(_rank_solve(w.rank), dim=(w.active_count, 32),
+                inputs=[w.active_count, w.active, w.rank_cols_ptr, w.rank_cols, w.transformed, source,
+                        w.diagonal, w.scale],
+                outputs=[w.coefficients, diag, w.bad_rank], block_dim=32)
       if w.correction_count > 0:
         wp.launch(_row_prefix, dim=(m.nv, w.rank), inputs=[m.M_rowadr, m.M_rownnz, m.M_colind, w.base_inverse, w.diagonal,
                   w.transformed, w.selected_ptr, w.selected, m.efm_qH_colind], outputs=[w.row_sums])
