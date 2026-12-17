@@ -476,19 +476,23 @@ def _inverse_transpose(masked: bool, world_masked: bool, enable_sleep: bool, sam
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     colptr: wp.array[int], colrow: wp.array[int], perm: wp.array[int],
-    treeid: wp.array[int], awake: wp.array2d[int], inverse: wp.array2d[wp.float64],
-    y: wp.array2d[float], diag: wp.array2d[wp.float64],
+    treeid: wp.array[int], awake: wp.array2d[int], same_tree_col: wp.array[int],
+    inverse: wp.array2d[wp.float64], y: wp.array2d[float], diag: wp.array2d[wp.float64],
     done: wp.array[bool], active: wp.array[int], mid: wp.array2d[wp.float64],
   ):
     row, lane = wp.tid()
     if wp.static(masked):
       if done[0]:
         return
-    if wp.static(enable_sleep and same_tree):
+    if wp.static(enable_sleep):
       if awake[0, treeid[row]] == 0:
-        if lane == 0:
-          mid[0, row] = wp.float64(0.0)
-        return
+        local = bool(True)
+        if wp.static(not same_tree):
+          local = same_tree_col[row] != 0
+        if local:
+          if lane == 0:
+            mid[0, row] = wp.float64(0.0)
+          return
     total = wp.float64(0.0)
     for j in range(colptr[row] + lane, colptr[row + 1], 32):
       i = colrow[j]
@@ -551,19 +555,23 @@ def _inverse_transpose64(masked: bool, enable_sleep: bool, same_tree: bool = Fal
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     colptr: wp.array[int], colrow: wp.array[int], perm: wp.array[int],
-    treeid: wp.array[int], awake: wp.array2d[int], inverse: wp.array2d[wp.float64],
-    y: wp.array2d[wp.float64], diag: wp.array2d[wp.float64],
+    treeid: wp.array[int], awake: wp.array2d[int], same_tree_col: wp.array[int],
+    inverse: wp.array2d[wp.float64], y: wp.array2d[wp.float64], diag: wp.array2d[wp.float64],
     done: wp.array[bool], mid: wp.array2d[wp.float64],
   ):
     row, lane = wp.tid()
     if wp.static(masked):
       if done[0]:
         return
-    if wp.static(enable_sleep and same_tree):
+    if wp.static(enable_sleep):
       if awake[0, treeid[row]] == 0:
-        if lane == 0:
-          mid[0, row] = wp.float64(0.0)
-        return
+        local = bool(True)
+        if wp.static(not same_tree):
+          local = same_tree_col[row] != 0
+        if local:
+          if lane == 0:
+            mid[0, row] = wp.float64(0.0)
+          return
     total = wp.float64(0.0)
     for j in range(colptr[row] + lane, colptr[row + 1], 32):
       i = colrow[j]
@@ -608,10 +616,11 @@ def solve_inverse64(m, d, x64, y64, done=None):
   """Apply the chain-closed inverse in double precision to a float64 right-hand side."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   same_tree = bool(getattr(m, "efm_inverse_same_tree", False))
+  same_tree_col = m.efm_inverse_same_tree_col if enable_sleep and not same_tree else None
   wp.launch(
     _inverse_transpose64(done is not None, enable_sleep, same_tree), dim=(m.nv, 32),
     inputs=[m.efm_inverse_colptr, m.efm_inverse_colrow, m.efm_inverse_perm,
-            m.dof_treeid, d.tree_awake, d.efm_inverse64, y64, d.efm_qHDiagInv64, done],
+            m.dof_treeid, d.tree_awake, same_tree_col, d.efm_inverse64, y64, d.efm_qHDiagInv64, done],
     outputs=[d.solve_m64_rhs], block_dim=32,
   )
   wp.launch(
@@ -626,10 +635,11 @@ def solve_inverse(m, d, x, y, done=None, sparse_active=None):
   """Apply the chain-closed inverse to a single world's right-hand side."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   same_tree = bool(getattr(m, "efm_inverse_same_tree", False))
+  same_tree_col = m.efm_inverse_same_tree_col if enable_sleep and not same_tree else None
   wp.launch(
     _inverse_transpose(done is not None, sparse_active is not None, enable_sleep, same_tree), dim=(m.nv, 32),
     inputs=[m.efm_inverse_colptr, m.efm_inverse_colrow, m.efm_inverse_perm,
-            m.dof_treeid, d.tree_awake, d.efm_inverse64, y, d.efm_qHDiagInv64, done, sparse_active],
+            m.dof_treeid, d.tree_awake, same_tree_col, d.efm_inverse64, y, d.efm_qHDiagInv64, done, sparse_active],
     outputs=[d.solve_m64_rhs], block_dim=32,
   )
   wp.launch(

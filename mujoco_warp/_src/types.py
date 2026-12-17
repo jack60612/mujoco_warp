@@ -1719,6 +1719,7 @@ class Model:
     body_com_group_ptr: group start offset in body_com_group_body
     body_com_group_body: unary-chain body ids for bottom-up CoM reduction
     body_com_levels: (group_start, group_count) per topological level
+    body_com_level_offsets: offsets of those levels for a fused device traversal
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
     mocap_bodyid: id of body for mocap                       (nmocap,)
@@ -2341,6 +2342,7 @@ class Model:
   body_com_group_ptr: array("nbody_com_group_ptr", int)
   body_com_group_body: array("nbody_com_group_body", int)
   body_com_levels: tuple[tuple[int, int], ...]
+  body_com_level_offsets: array("nbody_com_level_offsets", int)
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
   mocap_bodyid: array("nmocap", int)
@@ -2438,6 +2440,7 @@ class Model:
   efm_inverse_colptr: array("nefm_inverse_colptr", int)
   efm_inverse_colrow: array("nefm_inverse", int)
   efm_inverse_perm: array("nefm_inverse", int)
+  efm_inverse_same_tree_col: array("nv", int)
   efm_inverse_offsets_host: tuple[int, ...]
   efm_inverse_same_tree: bool
   M_elemid: array("nM_elemid", "nM_elemid", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row

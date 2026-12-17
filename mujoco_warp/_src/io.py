@@ -1397,6 +1397,9 @@ def put_model(
     m.body_com_group_body,
     m.body_com_levels,
   ) = _unary_chain_levels(mjm.body_parentid, max_group=16)
+  m.body_com_level_offsets = np.array(
+    [start for start, _ in m.body_com_levels] + ([sum(m.body_com_levels[-1])] if m.body_com_levels else [0]), dtype=int
+  )
 
   # branch-based traversal data
   children_count = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody)
@@ -1856,6 +1859,7 @@ def put_model(
   m.efm_inverse_colptr = np.zeros(0, dtype=np.int32)
   m.efm_inverse_colrow = np.zeros(0, dtype=np.int32)
   m.efm_inverse_perm = np.zeros(0, dtype=np.int32)
+  m.efm_inverse_same_tree_col = np.ones(mjm.nv, dtype=np.int32)
   m.efm_inverse_offsets_host = ()
   m.efm_inverse_same_tree = False
   parents = _efm_inverse_parents(efm) if _efm_inverse_eligible(mjm, 1) else None
@@ -1882,7 +1886,9 @@ def put_model(
     rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), rownnz)
     m.efm_inverse_colrow = rows[m.efm_inverse_perm]
     m.efm_inverse_colptr = np.r_[0, np.cumsum(np.bincount(colind, minlength=mjm.nv))].astype(np.int32)
-    m.efm_inverse_same_tree = bool(len(rows) == 0 or np.all(mjm.dof_treeid[rows] == mjm.dof_treeid[colind]))
+    cross_tree = mjm.dof_treeid[rows] != mjm.dof_treeid[colind]
+    m.efm_inverse_same_tree = not np.any(cross_tree)
+    m.efm_inverse_same_tree_col[colind[cross_tree]] = 0
 
   # inv(M) is block diagonal per tree: one dense block per tree
   tree_area = mjm.tree_dofnum * mjm.tree_dofnum
@@ -2446,6 +2452,7 @@ def put_model(
       "nbody_child": len(m.body_child),
       "nbody_com_group_ptr": len(m.body_com_group_ptr),
       "nbody_com_group_body": len(m.body_com_group_body),
+      "nbody_com_level_offsets": len(m.body_com_level_offsets),
       "nbodyfree": sum(body_is_free),
       "nbody_fluid_ellipsoid": len(m.body_fluid_ellipsoid_adr),
       "nbody_fluid_box": len(m.body_fluid_box_adr),
@@ -3066,6 +3073,14 @@ def _resolve_batch_size(na: int | None, n: int | None, nworld: int, default: int
   return default
 
 
+def _init_kinematics_workspace(mjm: mujoco.MjModel, d: types.Data):
+  d._kinematics_workspace = None
+  if d.qpos.device.is_cuda and mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP:
+    from mujoco_warp._src import smooth
+
+    d._kinematics_workspace = smooth._KinematicsWorkspace(mjm, d)
+
+
 def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
   # A cuSOLVER handle and its private stream must be created before graph capture.
   d._tree_mass_workspace = None
@@ -3497,6 +3512,7 @@ def make_data(
   d.cdof_dof.fill_(-1)
 
   _init_sparse_newton_backend(mjm, d)
+  _init_kinematics_workspace(mjm, d)
   warp_util.mark_batched(d)
   return d
 
@@ -3888,6 +3904,7 @@ def put_data(
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
   _init_sparse_newton_backend(mjm, d)
+  _init_kinematics_workspace(mjm, d)
   warp_util.mark_batched(d)
   return d
 

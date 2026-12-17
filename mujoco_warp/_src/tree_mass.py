@@ -37,6 +37,8 @@ class Workspace:
   """Graph-safe storage for the exact articulated factor and rank updates."""
 
   levels: tuple
+  level_offsets: wp.array
+  few_awake: wp.array
   log_depth: int
   rank: int
   active_count: int
@@ -336,7 +338,8 @@ def create(mjm, d):
 
   nr, ns, nnz, nt = len(active), len(selected), len(mci), len(transform_i)
   return Workspace(
-    tuple(offsets), log_depth, rank, nr, ns, nt,
+    tuple(offsets), ints([start for start, _ in offsets] + [offsets[-1][0] + offsets[-1][1]]),
+    wp.zeros(1, dtype=int, device=device), log_depth, rank, nr, ns, nt,
     ints(child_ptr), ints(child), ints(group_ptr), ints(group_body), ints(depth), ints(up.ravel()),
     ints(act_ptr), ints(act_id), ints(colptr), ints(mrow[perm]), ints(perm), ints(mrow), ints(efm_row),
     ints(active), ints(active_index), ints(inv_map), ints(selected), ints(selected_ptr), ints(jac_map.ravel()),
@@ -377,10 +380,10 @@ def _armatures(
       wp.atomic_or(bad_body, 0, 1)
 
 
-@wp.func_native(snippet='''
+_BODY_GROUP_CODE = '''
 #if defined(__CUDA_ARCH__)
- __shared__ double A[36], S[36], P[36], D[36], DI[36], LL[36], IL[36], K[36], BAR[36];
- const int lane=threadIdx.x;
+ BODY_SHARED_STORAGE
+ const int lane=BODY_LANE;
  const int* gb=(const int*)gbody.data;
  const int* count=(const int*)dcnt.data; const int* start=(const int*)dadr.data;
  const int* ptr=(const int*)cptr.data; const int* child=(const int*)cidx.data;
@@ -471,7 +474,19 @@ def _armatures(
    __syncwarp();
  }
 #endif
-''')
+'''
+
+_BODY_SHARED = "__shared__ double A[36], S[36], P[36], D[36], DI[36], LL[36], IL[36], K[36], BAR[36];"
+_BODY_SHARED_MULTI = """
+ __shared__ double A_s[8][36], S_s[8][36], P_s[8][36], D_s[8][36], DI_s[8][36];
+ __shared__ double LL_s[8][36], IL_s[8][36], K_s[8][36], BAR_s[8][36];
+ const int warp=threadIdx.x/32;
+ double *A=A_s[warp], *S=S_s[warp], *P=P_s[warp], *D=D_s[warp], *DI=DI_s[warp];
+ double *LL=LL_s[warp], *IL=IL_s[warp], *K=K_s[warp], *BAR=BAR_s[warp];
+"""
+
+
+@wp.func_native(snippet=_BODY_GROUP_CODE.replace("BODY_SHARED_STORAGE", _BODY_SHARED).replace("BODY_LANE", "threadIdx.x"))
 def _body_group(gstart: int, gend: int, gbody: wp.array[int], dcnt: wp.array[int], dadr: wp.array[int],
                 cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
                 s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array2d[float],
@@ -481,6 +496,53 @@ def _body_group(gstart: int, gend: int, gbody: wp.array[int], dcnt: wp.array[int
                 outk: wp.array[wp.float64], outf: wp.array[wp.float64], il: wp.array[wp.float64],
                 sp: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
   ...
+
+
+@wp.func_native(
+  snippet=_BODY_GROUP_CODE.replace("BODY_SHARED_STORAGE", _BODY_SHARED_MULTI).replace("BODY_LANE", "threadIdx.x % 32")
+)
+def _body_group_fused(gstart: int, gend: int, gbody: wp.array[int], dcnt: wp.array[int], dadr: wp.array[int],
+                      cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
+                      s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array2d[float],
+                      arm: wp.array[wp.float64], acts: wp.array2d[float], moment: wp.array2d[float],
+                      moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], M_rownnz: wp.array[int],
+                      M_rowadr: wp.array[int], M_colind: wp.array[int], bar: wp.array[wp.float64],
+                      outk: wp.array[wp.float64], outf: wp.array[wp.float64], il: wp.array[wp.float64],
+                      sp: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
+  ...
+
+
+@wp.func_native(snippet="#if defined(__CUDA_ARCH__)\n__syncthreads();\n#endif\n")
+def _body_level_barrier():
+  ...
+
+
+@wp.kernel
+def _select_fused_body_levels(nbody_awake: wp.array[int], few_awake: wp.array[int]):
+  few_awake[0] = int(nbody_awake[0] <= 64)
+
+
+@wp.kernel(enable_backward=False)
+def _body_levels_fused(offsets: wp.array[int], gptr: wp.array[int], body: wp.array[int], body_treeid: wp.array[int],
+                       tree_awake: wp.array2d[int], dcnt: wp.array[int], dadr: wp.array[int],
+                       cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
+                       s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array2d[float],
+                       arm: wp.array[wp.float64], acts: wp.array2d[float], moment: wp.array2d[float],
+                       moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int],
+                       M_rownnz: wp.array[int], M_rowadr: wp.array[int], M_colind: wp.array[int],
+                       bar: wp.array[wp.float64], outk: wp.array[wp.float64],
+                       outf: wp.array[wp.float64], il: wp.array[wp.float64], sp: wp.array[wp.float64],
+                       dinv: wp.array2d[wp.float64], bad: wp.array[int]):
+  warp, lane = wp.tid()
+  for level in range(offsets.shape[0] - 1):
+    for g in range(offsets[level] + warp, offsets[level + 1], 8):
+      gs = gptr[g]
+      ge = gptr[g + 1]
+      tree = body_treeid[body[gs]]
+      if tree < 0 or tree_awake[0, tree] != 0:
+        _body_group_fused(gs, ge, body, dcnt, dadr, cptr, cidx, actptr, actid, s, cin, diag, arm, acts, moment,
+                          moment_nnz, moment_adr, M_rownnz, M_rowadr, M_colind, bar, outk, outf, il, sp, dinv, bad)
+    _body_level_barrier()
 
 
 @cache_kernel
@@ -650,7 +712,7 @@ def _suffix_scan(stride: int, count: int, src: wp.array3d[wp.float64], dst: wp.a
 
 
 @cache_kernel
-def _rank_solve(rank: int):
+def _rank_solve(rank: int, enable_sleep: bool):
   # The shared array's size is specialized to the model's actual rank; each active
   # row only solves its exact connected component C(row) in the suffix coupling graph.
   snippet = f'''
@@ -736,21 +798,53 @@ def _rank_solve(rank: int):
     ...
 
   @wp.kernel(module="unique", enable_backward=False)
-  def kernel(na: int, active: wp.array[int], rank_ptr: wp.array[int], rank_cols: wp.array[int],
-             Z: wp.array2d[wp.float64], sums: wp.array3d[wp.float64],
-             base: wp.array2d[wp.float64], scale: wp.array[wp.float64], coeff: wp.array2d[wp.float64],
-             outdiag: wp.array2d[wp.float64], bad: wp.array[int]):
+  def kernel(
+    na: int,
+    active: wp.array[int],
+    rank_ptr: wp.array[int],
+    rank_cols: wp.array[int],
+    Z: wp.array2d[wp.float64],
+    sums: wp.array3d[wp.float64],
+    base: wp.array2d[wp.float64],
+    scale: wp.array[wp.float64],
+    dof_treeid: wp.array[int],
+    tree_awake: wp.array2d[int],
+    coeff: wp.array2d[wp.float64],
+    outdiag: wp.array2d[wp.float64],
+    bad: wp.array[int],
+  ):
     row, lane = wp.tid()
+    if wp.static(enable_sleep):
+      index = active[row]
+      tree = dof_treeid[index]
+      if tree >= 0 and tree_awake[0, tree] == 0:
+        # _jacobian zeroes sleeping rows.  Their transformed vector and all
+        # rank coefficients are therefore zero, even across tendon couplings.
+        # Clear old coefficients so an awake->sleep transition cannot reuse them.
+        for col in range(lane, rank, 32):
+          coeff[row, col] = wp.float64(0.0)
+        if lane == 0:
+          value = base[0, index]
+          if value > wp.float64(0.0) and wp.isfinite(value):
+            outdiag[0, index] = value
+            bad[row] = 0
+          else:
+            outdiag[0, index] = wp.float64(1.0)
+            bad[row] = 1
+        return
     solve(row, na, active, rank_ptr, rank_cols, Z, sums, base, scale, coeff, outdiag, bad)
 
   return kernel
 
 
 @wp.kernel
-def _row_prefix(rowadr: wp.array[int], rownnz: wp.array[int], cols: wp.array[int], base: wp.array2d[wp.float64],
+def _row_prefix(enable_sleep: bool, dof_treeid: wp.array[int], tree_awake: wp.array2d[int],
+                rowadr: wp.array[int], rownnz: wp.array[int], cols: wp.array[int], base: wp.array2d[wp.float64],
                 dinv: wp.array2d[wp.float64], z: wp.array2d[wp.float64], ptr: wp.array[int],
                 selected: wp.array[int], ecols: wp.array[int], out: wp.array2d[wp.float64]):
   row, t = wp.tid()
+  if enable_sleep and tree_awake[0, dof_treeid[row]] == 0:
+    return
   p = rowadr[row] + rownnz[row] - 1
   lo = rowadr[row]
   v = wp.float64(0.0)
@@ -791,10 +885,14 @@ def _inverse_init(enable_sleep: bool):
 
 
 @wp.kernel
-def _inverse_correct(rank: int, selected: wp.array[int], ecols: wp.array[int], active_index: wp.array[int],
-                     sums: wp.array2d[wp.float64], coeff: wp.array2d[wp.float64], out: wp.array2d[wp.float64]):
+def _inverse_correct(rank: int, enable_sleep: bool, dof_treeid: wp.array[int], tree_awake: wp.array2d[int],
+                     efm_row: wp.array[int], selected: wp.array[int], ecols: wp.array[int],
+                     active_index: wp.array[int], sums: wp.array2d[wp.float64], coeff: wp.array2d[wp.float64],
+                     out: wp.array2d[wp.float64]):
   q = wp.tid()
   a = selected[q]
+  if enable_sleep and tree_awake[0, dof_treeid[efm_row[a]]] == 0:
+    return
   j = active_index[ecols[a]]
   v = wp.float64(0.0)
   for t in range(rank):
@@ -872,15 +970,27 @@ def factor(m, d, factor, diag, build_factor: bool = True):
               m.actuator_trntype, m.actuator_trnid, m.actuator_armature, m.actuator_gear, w.tendon_has_armature],
       outputs=[w.joint_armature, w.tendon_armature, w.bad_body],
     )
-    body_level_k = _body_level(enable_sleep)
-    for start, count in w.levels:
-      wp.launch(body_level_k, dim=(count, 32), inputs=[start, w.group_ptr, w.group_body, m.body_treeid,
-                d.tree_awake, m.body_dofnum, m.body_dofadr,
-                w.child_ptr, w.child, w.actuator_ptr, w.actuator_id, d.cdof, d.cinert, d.efm_diag, w.joint_armature,
-                d.efm_as, d.actuator_moment, d.moment_rownnz, d.moment_rowadr,
-                m.M_rownnz, m.M_rowadr, m.M_colind],
-                outputs=[w.bar, w.gain, w.transition, w.local_inverse, w.projected, w.diagonal, w.bad_body],
-                block_dim=32)
+    body_inputs = [
+      w.group_ptr, w.group_body, m.body_treeid, d.tree_awake, m.body_dofnum, m.body_dofadr,
+      w.child_ptr, w.child, w.actuator_ptr, w.actuator_id, d.cdof, d.cinert, d.efm_diag, w.joint_armature,
+      d.efm_as, d.actuator_moment, d.moment_rownnz, d.moment_rowadr, m.M_rownnz, m.M_rowadr, m.M_colind,
+    ]
+    body_outputs = [w.bar, w.gain, w.transition, w.local_inverse, w.projected, w.diagonal, w.bad_body]
+
+    def _fused_levels():
+      wp.launch(_body_levels_fused, dim=(8, 32), inputs=[w.level_offsets, *body_inputs],
+                outputs=body_outputs, block_dim=256)
+
+    def _individual_levels():
+      body_level_k = _body_level(enable_sleep)
+      for start, count in w.levels:
+        wp.launch(body_level_k, dim=(count, 32), inputs=[start, *body_inputs], outputs=body_outputs, block_dim=32)
+
+    if enable_sleep and m.opt.graph_conditional:
+      wp.launch(_select_fused_body_levels, dim=1, inputs=[d.nbody_awake], outputs=[w.few_awake])
+      wp.capture_if(w.few_awake, on_true=_fused_levels, on_false=_individual_levels)
+    else:
+      _individual_levels()
     wp.launch(_initial_prefix(enable_sleep), dim=(m.nbody, 6, 6),
               inputs=[m.body_treeid, d.tree_awake, w.transition], outputs=[w.prefix])
     jump_k = _jump(enable_sleep)
@@ -912,14 +1022,30 @@ def factor(m, d, factor, diag, build_factor: bool = True):
         wp.launch(_suffix_scan, dim=shape, inputs=[stride, w.active_count, source], outputs=[target])
         source, target = target, source
         stride *= 2
-      wp.launch(_rank_solve(w.rank), dim=(w.active_count, 32),
-                inputs=[w.active_count, w.active, w.rank_cols_ptr, w.rank_cols, w.transformed, source,
-                        w.diagonal, w.scale],
-                outputs=[w.coefficients, diag, w.bad_rank], block_dim=32)
+      wp.launch(
+        _rank_solve(w.rank, enable_sleep),
+        dim=(w.active_count, 32),
+        inputs=[
+          w.active_count,
+          w.active,
+          w.rank_cols_ptr,
+          w.rank_cols,
+          w.transformed,
+          source,
+          w.diagonal,
+          w.scale,
+          m.dof_treeid,
+          d.tree_awake,
+        ],
+        outputs=[w.coefficients, diag, w.bad_rank],
+        block_dim=32,
+      )
       if w.correction_count > 0:
-        wp.launch(_row_prefix, dim=(m.nv, w.rank), inputs=[m.M_rowadr, m.M_rownnz, m.M_colind, w.base_inverse, w.diagonal,
+        wp.launch(_row_prefix, dim=(m.nv, w.rank), inputs=[enable_sleep, m.dof_treeid, d.tree_awake,
+                  m.M_rowadr, m.M_rownnz, m.M_colind, w.base_inverse, w.diagonal,
                   w.transformed, w.selected_ptr, w.selected, m.efm_qH_colind], outputs=[w.row_sums])
-        wp.launch(_inverse_correct, dim=w.correction_count, inputs=[w.rank, w.selected, m.efm_qH_colind, w.active_index,
+        wp.launch(_inverse_correct, dim=w.correction_count, inputs=[w.rank, enable_sleep, m.dof_treeid, d.tree_awake,
+                  w.efm_row, w.selected, m.efm_qH_colind, w.active_index,
                   w.row_sums, w.coefficients], outputs=[d.efm_inverse64])
     if build_factor:
       factor_from_inverse(m, d, factor, diag)

@@ -211,20 +211,50 @@ class TreeMassTest(absltest.TestCase):
       out = wp.empty_like(rhs)
       awake = np.ones((1, model.ntree), dtype=np.int32)
       sleeping = model.body_treeid[model.site_bodyid[model.site("b").id]]
+      isolated = int(model.body_treeid[-1])
+      local_columns = m.efm_inverse_same_tree_col.numpy().copy()
+      self.assertTrue(np.any(local_columns == 0))
+      self.assertTrue(np.any(local_columns != 0))
+      rhs64 = wp.array(rhs_np.astype(np.float64), dtype=wp.float64)
+      out64 = wp.empty_like(rhs64)
       m.opt.enableflags |= types.EnableBit.SLEEP
-      for asleep in (True, False):
+      d.nbody_awake.fill_(1)
+      derivative.eff_actuation(m, d)
+      with wp.ScopedCapture() as capture:
+        ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+        mass64.solve_inverse(m, d, out, rhs)
+      self.assertTrue(ready)
+      # Reuse one captured graph across wake and sleep transitions.  The two
+      # free trees share a spatial tendon, so stale sleeping coefficients can
+      # corrupt an awake solve and stale sleeping state can reappear on wake.
+      awake_result = None
+      for asleep in (False, True, False, True, False):
         awake[0, sleeping] = not asleep
+        awake[0, isolated] = not asleep
         d.tree_awake.assign(awake)
         derivative.eff_actuation(m, d)
-        ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
-        self.assertTrue(ready)
-        mass64.solve_inverse(m, d, out, rhs)
+        wp.capture_launch(capture.graph)
         active = awake[0, model.dof_treeid] != 0
         expected_rhs = rhs_np[0].astype(np.float64).copy()
         expected_rhs[~active] = 0
         expected = splu(_metric(m, d).tocsc()).solve(expected_rhs)
-        np.testing.assert_allclose(out.numpy()[0], expected, rtol=2e-6, atol=2e-6)
-        np.testing.assert_array_equal(out.numpy()[0, ~active], 0)
+        actual = out.numpy()[0]
+        np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6)
+        np.testing.assert_array_equal(actual[~active], 0)
+        if asleep:
+          mass64.solve_inverse64(m, d, out64, rhs64)
+          actual64 = out64.numpy().copy()
+          m.efm_inverse_same_tree_col.zero_()
+          mass64.solve_inverse(m, d, out, rhs)
+          mass64.solve_inverse64(m, d, out64, rhs64)
+          np.testing.assert_array_equal(out.numpy()[0].view(np.uint8), actual.view(np.uint8))
+          np.testing.assert_array_equal(out64.numpy().view(np.uint8), actual64.view(np.uint8))
+          m.efm_inverse_same_tree_col.assign(local_columns)
+        if not asleep:
+          if awake_result is None:
+            awake_result = actual.copy()
+          else:
+            np.testing.assert_array_equal(actual, awake_result)
 
       m.opt.enableflags &= ~types.EnableBit.SLEEP
       m.opt.solver = types.SolverType.CG
@@ -260,6 +290,35 @@ class TreeMassTest(absltest.TestCase):
       for world in range(2):
         expected = splu(_metric(m, multiple, world).tocsc()).solve(rhs2_np[world].astype(np.float64))
         np.testing.assert_allclose(actual[world], expected, rtol=2e-6, atol=2e-6)
+
+  def test_fused_levels_match_individual_levels_exactly(self):
+    """A captured level fusion preserves the exact awake factor across transitions."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA articulated factor")
+    with wp.ScopedDevice("cuda:0"):
+      model = _model()
+      cpu = mujoco.MjData(model)
+      mujoco.mj_forward(model, cpu)
+      m = mjw.put_model(model)
+      d = mjw.put_data(model, cpu, njmax=16, nconmax=16)
+      mjw.forward(m, d)
+      m.opt.enableflags |= types.EnableBit.SLEEP
+      d.nbody_awake.fill_(1)
+      awake = np.ones((1, model.ntree), dtype=np.int32)
+      tree = model.body_treeid[model.site_bodyid[model.site("b").id]]
+      with wp.ScopedCapture() as capture:
+        mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+      for asleep in (False, True, False):
+        awake[0, tree] = not asleep
+        d.tree_awake.assign(awake)
+        wp.capture_launch(capture.graph)
+        actual = [x.numpy() for x in (d.efm_qHLD64, d.efm_qHDiagInv64, d.efm_inverse64)]
+        m.opt.graph_conditional = False
+        mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
+        m.opt.graph_conditional = True
+        expected = [x.numpy() for x in (d.efm_qHLD64, d.efm_qHDiagInv64, d.efm_inverse64)]
+        for a, b in zip(actual, expected):
+          np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8))
 
   def test_pivot_failure_sets_overflow_under_capture(self):
     """Captured pivot failures set bad flags, overflow bit, and finite fallback outputs."""

@@ -82,6 +82,30 @@ def _tree_asleep(
   return treeid >= 0 and tree_awake_in[worldid, treeid] == 0
 
 
+@wp.func
+def _same_vec3_bits(a: wp.vec3, b: wp.vec3) -> bool:
+  for i in range(3):
+    if wp.cast(a[i], wp.int32) != wp.cast(b[i], wp.int32):
+      return False
+  return True
+
+
+@wp.func
+def _same_vec3d_bits(a: wp.vec3d, b: wp.vec3d) -> bool:
+  for i in range(3):
+    if wp.cast(a[i], wp.int64) != wp.cast(b[i], wp.int64):
+      return False
+  return True
+
+
+@wp.func
+def _same_quat_bits(a: wp.quat, b: wp.quat) -> bool:
+  for i in range(4):
+    if wp.cast(a[i], wp.int32) != wp.cast(b[i], wp.int32):
+      return False
+  return True
+
+
 @wp.kernel
 def _kinematics_branch(
   # Model:
@@ -90,6 +114,7 @@ def _kinematics_branch(
   body_mocapid: wp.array[int],
   body_jntnum: wp.array[int],
   body_jntadr: wp.array[int],
+  body_treeid: wp.array[int],
   body_pos: wp.array2d[wp.vec3],
   body_quat: wp.array2d[wp.quat],
   jnt_type: wp.array[int],
@@ -102,6 +127,10 @@ def _kinematics_branch(
   qpos_in: wp.array2d[float],
   mocap_pos_in: wp.array2d[wp.vec3],
   mocap_quat_in: wp.array2d[wp.quat],
+  tree_awake_in: wp.array2d[int],
+  use_cache: bool,
+  cache_valid: wp.array[int],
+  cache_dirty: wp.array2d[int],
   # Data out:
   xpos_out: wp.array2d[wp.vec3],
   xquat_out: wp.array2d[wp.quat],
@@ -114,6 +143,20 @@ def _kinematics_branch(
 
   start = body_branch_start[branchid]
   end = body_branch_start[branchid + 1]
+
+  # MuJoCo checks sleeping poses for external edits (engine_core_smooth.c:54-181).
+  # The preceding snapshot marks every tree affected by input or output edits.
+  if use_cache:
+    if branchid == 0:
+      cache_valid[worldid] = 1
+    treeid = body_treeid[body_branches[end - 1]]
+    if (
+      treeid >= 0
+      and tree_awake_in[worldid, treeid] == 0
+      and cache_dirty[worldid, treeid] == 0
+      and cache_dirty[worldid, cache_dirty.shape[1] - 1] == 0
+    ):
+      return
 
   qpos = qpos_in[worldid]
   prev_bodyid = int(-1)
@@ -207,6 +250,150 @@ def _kinematics_branch(
     prev_bodyid = bodyid
     prev_xpos64 = xpos64
     prev_xquat = xquat
+
+
+class _KinematicsWorkspace:
+  """Snapshots used to identify sleeping paths whose kinematics remain valid."""
+
+  def __init__(self, mjm, d):
+    device = d.qpos.device
+    body_shape = (d.nworld, mjm.nbody)
+    joint_shape = (d.nworld, mjm.njnt)
+    self.valid = wp.zeros(d.nworld, dtype=int, device=device)
+    self.dirty = wp.empty((d.nworld, mjm.ntree + 1), dtype=int, device=device)
+    self.mocap_pos = wp.empty_like(d.mocap_pos)
+    self.mocap_quat = wp.empty_like(d.mocap_quat)
+    self.qpos = wp.empty_like(d.qpos)
+    self.qpos0 = wp.empty_like(d.qpos)
+    self.body_pos = wp.empty(body_shape, dtype=wp.vec3, device=device)
+    self.body_quat = wp.empty(body_shape, dtype=wp.quat, device=device)
+    self.jnt_pos = wp.empty(joint_shape, dtype=wp.vec3, device=device)
+    self.jnt_axis = wp.empty(joint_shape, dtype=wp.vec3, device=device)
+    self.xpos = wp.empty_like(d.xpos)
+    self.xquat = wp.empty_like(d.xquat)
+    self.xpos64 = wp.empty_like(d.xpos64)
+    self.xanchor = wp.empty_like(d.xanchor)
+    self.xaxis = wp.empty_like(d.xaxis)
+    self.xanchor64 = wp.empty_like(d.xanchor64)
+
+
+@wp.kernel
+def _clear_kinematics_dirty(valid: wp.array[int], dirty: wp.array2d[int]):
+  world, tree = wp.tid()
+  dirty[world, tree] = int(tree == dirty.shape[1] - 1 and valid[world] == 0)
+
+
+@wp.kernel
+def _snapshot_kinematics(
+  body_treeid: wp.array[int],
+  body_mocapid: wp.array[int],
+  body_jntadr: wp.array[int],
+  body_jntnum: wp.array[int],
+  jnt_type: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  tree_awake: wp.array2d[int],
+  valid: wp.array[int],
+  mocap_pos: wp.array2d[wp.vec3],
+  mocap_quat: wp.array2d[wp.quat],
+  qpos: wp.array2d[float],
+  qpos0: wp.array2d[float],
+  body_pos: wp.array2d[wp.vec3],
+  body_quat: wp.array2d[wp.quat],
+  jnt_pos: wp.array2d[wp.vec3],
+  jnt_axis: wp.array2d[wp.vec3],
+  xpos: wp.array2d[wp.vec3],
+  xquat: wp.array2d[wp.quat],
+  xpos64: wp.array2d[wp.vec3d],
+  xanchor: wp.array2d[wp.vec3],
+  xaxis: wp.array2d[wp.vec3],
+  xanchor64: wp.array2d[wp.vec3d],
+  dirty_out: wp.array2d[int],
+  mocap_pos_out: wp.array2d[wp.vec3],
+  mocap_quat_out: wp.array2d[wp.quat],
+  qpos_out: wp.array2d[float],
+  qpos0_out: wp.array2d[float],
+  body_pos_out: wp.array2d[wp.vec3],
+  body_quat_out: wp.array2d[wp.quat],
+  jnt_pos_out: wp.array2d[wp.vec3],
+  jnt_axis_out: wp.array2d[wp.vec3],
+  xpos_out: wp.array2d[wp.vec3],
+  xquat_out: wp.array2d[wp.quat],
+  xpos64_out: wp.array2d[wp.vec3d],
+  xanchor_out: wp.array2d[wp.vec3],
+  xaxis_out: wp.array2d[wp.vec3],
+  xanchor64_out: wp.array2d[wp.vec3d],
+):
+  world, body = wp.tid()
+  tree = body_treeid[body]
+  compare = valid[world] != 0
+  if tree >= 0 and tree_awake[world, tree] != 0:
+    compare = False
+  bp = body_pos[world % body_pos.shape[0], body]
+  bq = body_quat[world % body_quat.shape[0], body]
+  xp, xq, xp64 = xpos[world, body], xquat[world, body], xpos64[world, body]
+  changed = bool(False)
+  if compare:
+    changed = (
+      not _same_vec3_bits(bp, body_pos_out[world, body])
+      or not _same_quat_bits(bq, body_quat_out[world, body])
+      or not _same_vec3_bits(xp, xpos_out[world, body])
+      or not _same_quat_bits(xq, xquat_out[world, body])
+      or not _same_vec3d_bits(xp64, xpos64_out[world, body])
+    )
+  body_pos_out[world, body] = bp
+  body_quat_out[world, body] = bq
+  xpos_out[world, body] = xp
+  xquat_out[world, body] = xq
+  xpos64_out[world, body] = xp64
+  mocap = body_mocapid[body]
+  if mocap >= 0:
+    mp = mocap_pos[world, mocap]
+    mq = mocap_quat[world, mocap]
+    if compare and not changed:
+      changed = (
+        not _same_vec3_bits(mp, mocap_pos_out[world, mocap])
+        or not _same_quat_bits(mq, mocap_quat_out[world, mocap])
+      )
+    mocap_pos_out[world, mocap] = mp
+    mocap_quat_out[world, mocap] = mq
+  first = body_jntadr[body]
+  for jnt in range(first, first + body_jntnum[body]):
+    jp = jnt_pos[world % jnt_pos.shape[0], jnt]
+    ja = jnt_axis[world % jnt_axis.shape[0], jnt]
+    xa, xx, xa64 = xanchor[world, jnt], xaxis[world, jnt], xanchor64[world, jnt]
+    if compare and not changed:
+      changed = (
+        not _same_vec3_bits(jp, jnt_pos_out[world, jnt])
+        or not _same_vec3_bits(ja, jnt_axis_out[world, jnt])
+        or not _same_vec3_bits(xa, xanchor_out[world, jnt])
+        or not _same_vec3_bits(xx, xaxis_out[world, jnt])
+        or not _same_vec3d_bits(xa64, xanchor64_out[world, jnt])
+      )
+    jnt_pos_out[world, jnt] = jp
+    jnt_axis_out[world, jnt] = ja
+    xanchor_out[world, jnt] = xa
+    xaxis_out[world, jnt] = xx
+    xanchor64_out[world, jnt] = xa64
+    qadr = jnt_qposadr[jnt]
+    qnum = int(1)
+    if jnt_type[jnt] == JointType.FREE:
+      qnum = 7
+    elif jnt_type[jnt] == JointType.BALL:
+      qnum = 4
+    for q in range(qadr, qadr + qnum):
+      v = qpos[world, q]
+      v0 = qpos0[world % qpos0.shape[0], q]
+      if compare and not changed:
+        if (
+          wp.cast(v, wp.int32) != wp.cast(qpos_out[world, q], wp.int32)
+          or wp.cast(v0, wp.int32) != wp.cast(qpos0_out[world, q], wp.int32)
+        ):
+          changed = True
+      qpos_out[world, q] = v
+      qpos0_out[world, q] = v0
+  if changed:
+    target = tree if tree >= 0 else dirty_out.shape[1] - 1
+    wp.atomic_or(dirty_out, world, target, 1)
 
 
 @wp.kernel
@@ -510,8 +697,26 @@ def _flex_edges(
 def kinematics1(m: Model, d: Data):
   """Computes body poses and joint anchors and axes."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  cache = getattr(d, "_kinematics_workspace", None) if enable_sleep else None
 
   def _run():
+    if cache is not None:
+      wp.launch(_clear_kinematics_dirty, dim=(d.nworld, m.ntree + 1), inputs=[cache.valid], outputs=[cache.dirty])
+      wp.launch(
+        _snapshot_kinematics,
+        dim=(d.nworld, m.nbody),
+        inputs=[
+          m.body_treeid, m.body_mocapid, m.body_jntadr, m.body_jntnum, m.jnt_type, m.jnt_qposadr,
+          d.tree_awake, cache.valid, d.mocap_pos, d.mocap_quat, d.qpos, m.qpos0,
+          m.body_pos, m.body_quat, m.jnt_pos, m.jnt_axis,
+          d.xpos, d.xquat, d.xpos64, d.xanchor, d.xaxis, d.xanchor64,
+        ],
+        outputs=[
+          cache.dirty, cache.mocap_pos, cache.mocap_quat, cache.qpos, cache.qpos0,
+          cache.body_pos, cache.body_quat, cache.jnt_pos, cache.jnt_axis,
+          cache.xpos, cache.xquat, cache.xpos64, cache.xanchor, cache.xaxis, cache.xanchor64,
+        ],
+      )
     wp.launch(
       _kinematics_branch,
       dim=(d.nworld, m.nbranch),
@@ -521,6 +726,7 @@ def kinematics1(m: Model, d: Data):
         m.body_mocapid,
         m.body_jntnum,
         m.body_jntadr,
+        m.body_treeid,
         m.body_pos,
         m.body_quat,
         m.jnt_type,
@@ -532,6 +738,10 @@ def kinematics1(m: Model, d: Data):
         d.qpos,
         d.mocap_pos,
         d.mocap_quat,
+        d.tree_awake,
+        cache is not None,
+        cache.valid if cache is not None else d.ntree_awake,
+        cache.dirty if cache is not None else d.tree_awake,
       ],
       outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis, d.xpos64, d.xanchor64],
     )
@@ -1017,10 +1227,11 @@ def _subtree_com(
   subtree_com_out[worldid, bodyid] = _to_vec3(com64)
 
 
-@wp.kernel
-def _subtree_com_level(
+@wp.func
+def _subtree_com_group(
+  worldid: int,
+  g: int,
   # Model:
-  offset: int,
   body_mass: wp.array2d[float],
   body_subtreemass: wp.array2d[float],
   body_child_ptr: wp.array[int],
@@ -1034,9 +1245,7 @@ def _subtree_com_level(
   subtree_com_out: wp.array2d[wp.vec3],
   subtree_com64_out: wp.array2d[wp.vec3d],
 ):
-  """Bottom-up parallel subtree CoM reduction along collapsed unary body chains."""
-  worldid, group = wp.tid()
-  g = offset + group
+  """Bottom-up subtree CoM reduction along one collapsed unary body chain."""
   start = body_com_group_ptr[g]
   end = body_com_group_ptr[g + 1]
   mass_id = worldid % body_mass.shape[0]
@@ -1073,6 +1282,79 @@ def _subtree_com_level(
     prev_mass64 = mass64
     if x == end - 1:
       subtree_mass64_out[worldid, bodyid] = mass64
+
+
+@wp.kernel
+def _subtree_com_level(
+  offset: int,
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  body_child_ptr: wp.array[int],
+  body_child: wp.array[int],
+  body_com_group_ptr: wp.array[int],
+  body_com_group_body: wp.array[int],
+  xipos64_in: wp.array2d[wp.vec3d],
+  subtree_mass64_out: wp.array2d[wp.float64],
+  subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
+):
+  worldid, group = wp.tid()
+  _subtree_com_group(
+    worldid,
+    offset + group,
+    body_mass,
+    body_subtreemass,
+    body_child_ptr,
+    body_child,
+    body_com_group_ptr,
+    body_com_group_body,
+    xipos64_in,
+    subtree_mass64_out,
+    subtree_com_out,
+    subtree_com64_out,
+  )
+
+
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _com_level_sync():
+  pass
+
+
+@wp.kernel
+def _subtree_com_fused(
+  level_offsets: wp.array[int],
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  body_child_ptr: wp.array[int],
+  body_child: wp.array[int],
+  body_com_group_ptr: wp.array[int],
+  body_com_group_body: wp.array[int],
+  xipos64_in: wp.array2d[wp.vec3d],
+  subtree_mass64_out: wp.array2d[wp.float64],
+  subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
+):
+  """Run the same bottom-up groups in one block, synchronizing between levels."""
+  worldid, lane = wp.tid()
+  for level in range(level_offsets.shape[0] - 1):
+    start = level_offsets[level]
+    end = level_offsets[level + 1]
+    for group in range(start + lane, end, wp.block_dim()):
+      _subtree_com_group(
+        worldid,
+        group,
+        body_mass,
+        body_subtreemass,
+        body_child_ptr,
+        body_child,
+        body_com_group_ptr,
+        body_com_group_body,
+        xipos64_in,
+        subtree_mass64_out,
+        subtree_com_out,
+        subtree_com64_out,
+      )
+    _com_level_sync()
 
 
 @wp.kernel
@@ -1258,7 +1540,26 @@ def com_pos(m: Model, d: Data):
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
 
   def _run():
-    if m.body_com_levels:
+    if m.body_com_levels and d.nworld == 1 and d.qpos.device.is_cuda and max(n for _, n in m.body_com_levels) <= 512:
+      # At most two groups per lane in the widest level. Barriers preserve
+      # the bottom-up order without one CUDA graph node per level.
+      wp.launch_tiled(
+        _subtree_com_fused,
+        dim=d.nworld,
+        inputs=[
+          m.body_com_level_offsets,
+          m.body_mass,
+          m.body_subtreemass,
+          m.body_child_ptr,
+          m.body_child,
+          m.body_com_group_ptr,
+          m.body_com_group_body,
+          d.xipos64,
+        ],
+        outputs=[d.subtree_mass64, d.subtree_com, d.subtree_com64],
+        block_dim=256,
+      )
+    elif m.body_com_levels:
       for start, count in m.body_com_levels:
         wp.launch(
           _subtree_com_level,

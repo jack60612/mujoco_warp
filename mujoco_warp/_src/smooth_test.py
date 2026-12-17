@@ -314,6 +314,111 @@ class SmoothTest(parameterized.TestCase):
       _assert_eq(d.mocap_pos.numpy()[i], mjd.mocap_pos, "mocap_pos")
       _assert_eq(d.mocap_quat.numpy()[i], mjd.mocap_quat, "mocap_quat")
 
+  def test_captured_sleeping_kinematics_matches_full_paths_after_edits(self):
+    """Sleep skips preserve full-path poses across wake, input edits, and output edits."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA captured sleeping kinematics")
+    with wp.ScopedDevice("cuda:0"):
+      xml = _TREE_XML.format(offset=150.0).replace(
+        "<mujoco>", '<mujoco><option><flag sleep="enable"/></option>', 1,
+      )
+      mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+      reference = mjw.make_data(mjm, nworld=2)
+      reference._kinematics_workspace = None
+      qpos = d.qpos.numpy()
+      reference.qpos.assign(qpos)
+      awake = np.ones((2, mjm.ntree), dtype=np.int32)
+      self.assertGreaterEqual(mjm.ntree, 2)
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      smooth.kinematics1(m, d)
+      smooth.kinematics1(m, reference)
+      with wp.ScopedCapture() as capture:
+        smooth.kinematics1(m, d)
+
+      def check():
+        wp.capture_launch(capture.graph)
+        smooth.kinematics1(m, reference)
+        for name in ("xpos", "xquat", "xpos64", "xanchor", "xaxis", "xanchor64"):
+          actual = getattr(d, name).numpy()
+          expected = getattr(reference, name).numpy()
+          np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8), err_msg=name)
+
+      check()
+      awake[0, 0] = 0
+      awake[1, 1] = 0
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      check()
+
+      qpos[0, 0] += np.float32(0.001)
+      d.qpos.assign(qpos)
+      reference.qpos.assign(qpos)
+      check()
+
+      body_pos = m.body_pos.numpy()
+      body_pos[0, 1, 0] += np.float32(0.015)
+      m.body_pos.assign(body_pos)
+      check()
+
+      xpos = d.xpos.numpy()
+      xpos[0, 1, 0] += np.float32(1.0)
+      d.xpos.assign(xpos)
+      reference.xpos.assign(xpos)
+      check()
+
+      awake[:] = 1
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      check()
+
+  def test_captured_sleeping_kinematics_tracks_mocap_motion(self):
+    """A moved mocap parent still updates sleeping descendants in each world."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA captured sleeping kinematics")
+    with wp.ScopedDevice("cuda:0"):
+      xml = _TREE_XML.format(offset=150.0).replace(
+        "<mujoco>", '<mujoco><option><flag sleep="enable"/></option>', 1,
+      ).replace(
+        "</worldbody>",
+        '''<body name="mocap_root" mocap="true">
+             <body name="mocap_child" pos="1 0 0">
+               <joint type="hinge"/><geom size=".05"/>
+             </body>
+           </body></worldbody>''',
+        1,
+      )
+      mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+      reference = mjw.make_data(mjm, nworld=2)
+      reference._kinematics_workspace = None
+      reference.qpos.assign(d.qpos.numpy())
+      reference.mocap_pos.assign(d.mocap_pos.numpy())
+      reference.mocap_quat.assign(d.mocap_quat.numpy())
+      awake = np.ones((2, mjm.ntree), dtype=np.int32)
+      tree = int(mjm.body_treeid[mjm.body("mocap_child").id])
+      self.assertGreaterEqual(tree, 0)
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      smooth.kinematics1(m, d)
+      smooth.kinematics1(m, reference)
+      with wp.ScopedCapture() as capture:
+        smooth.kinematics1(m, d)
+
+      awake[0, tree] = 0
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      for offset in (0.0, 0.3, 0.3, -0.2):
+        pos = d.mocap_pos.numpy()
+        pos[0, 0, 0] = offset
+        d.mocap_pos.assign(pos)
+        reference.mocap_pos.assign(pos)
+        wp.capture_launch(capture.graph)
+        smooth.kinematics1(m, reference)
+        for name in ("xpos", "xquat", "xpos64", "xanchor", "xaxis", "xanchor64"):
+          actual = getattr(d, name).numpy()
+          expected = getattr(reference, name).numpy()
+          np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8), err_msg=name)
+
   @parameterized.parameters(1, 2)
   def test_kinematics_phases(self, nworld):
     """Tests kinematics1 and kinematics2 phases."""
@@ -2826,6 +2931,55 @@ class SmoothTest(parameterized.TestCase):
     wp.capture_launch(cap.graph)
     wp.synchronize()
     np.testing.assert_allclose(d.subtree_com.numpy()[0], ref, atol=1e-6, rtol=1e-6)
+
+  def test_fused_com_levels_match_unfused_after_state_changes(self):
+    """A captured single-block traversal preserves branching-level dependencies."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA fused CoM traversal")
+
+    def branch(depth):
+      if depth == 0:
+        return ""
+      children = branch(depth - 1) + branch(depth - 1)
+      return (
+        f'<body pos=".02 .01 .03"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size=".01" mass=".1"/>{children}</body>'
+      )
+
+    mjm = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{branch(6)}</worldbody></mujoco>")
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd)
+    self.assertGreater(len(m.body_com_levels), 1)
+    self.assertLessEqual(max(count for _, count in m.body_com_levels), 512)
+
+    with wp.ScopedCapture() as cap:
+      mjw.com_pos(m, d)
+
+    for scale in (0.1, -0.2):
+      d.qpos.assign(np.linspace(-scale, scale, mjm.nq, dtype=np.float32)[None, :])
+      mjw.kinematics(m, d)
+      for start, count in m.body_com_levels:
+        wp.launch(
+          smooth._subtree_com_level,
+          dim=(1, count),
+          inputs=[
+            start,
+            m.body_mass,
+            m.body_subtreemass,
+            m.body_child_ptr,
+            m.body_child,
+            m.body_com_group_ptr,
+            m.body_com_group_body,
+            d.xipos64,
+          ],
+          outputs=[d.subtree_mass64, d.subtree_com, d.subtree_com64],
+        )
+      expected = d.subtree_com64.numpy()[0, 1:].copy()
+      d.subtree_com64.fill_(wp.inf)
+      d.subtree_mass64.zero_()
+      wp.capture_launch(cap.graph)
+      np.testing.assert_array_equal(d.subtree_com64.numpy()[0, 1:], expected)
 
 
 if __name__ == "__main__":
