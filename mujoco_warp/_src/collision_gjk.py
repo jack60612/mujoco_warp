@@ -447,6 +447,29 @@ def _S3D(s1: wp.vec3, s2: wp.vec3, s3: wp.vec3, s4: wp.vec3) -> wp.vec4:
 
 @wp.func
 def _S2D(s1: wp.vec3, s2: wp.vec3, s3: wp.vec3) -> wp.vec3:
+  # Almost coincident support points can make the triangle area smaller than
+  # float32 can resolve. Project onto its longest edge instead of dividing
+  # cancellation-dominated cofactors and producing non-affine weights.
+  e12 = s2 - s1
+  e13 = s3 - s1
+  e23 = s3 - s2
+  d12 = wp.dot(e12, e12)
+  d13 = wp.dot(e13, e13)
+  d23 = wp.dot(e23, e23)
+  longest = wp.max(d12, wp.max(d13, d23))
+  if longest == 0.0:
+    return wp.vec3(1.0, 0.0, 0.0)
+  if wp.length(wp.cross(e12, e13)) <= 1.1920928955078125e-7 * longest:
+    if d12 >= d13 and d12 >= d23:
+      t = wp.clamp(-wp.dot(s1, e12) / d12, 0.0, 1.0)
+      return wp.vec3(1.0 - t, t, 0.0)
+    elif d13 >= d23:
+      t = wp.clamp(-wp.dot(s1, e13) / d13, 0.0, 1.0)
+      return wp.vec3(1.0 - t, 0.0, t)
+    else:
+      t = wp.clamp(-wp.dot(s2, e23) / d23, 0.0, 1.0)
+      return wp.vec3(0.0, 1.0 - t, t)
+
   # project origin onto affine hull of the simplex
   p_o, ret = _project_origin_plane(s1, s2, s3)
   if ret:

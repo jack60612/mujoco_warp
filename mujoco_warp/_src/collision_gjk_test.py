@@ -25,8 +25,10 @@ from mujoco_warp import test_data
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
+from mujoco_warp._src.collision_gjk import _S2D
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
+from mujoco_warp._src.collision_gjk import gjk_phase
 from mujoco_warp._src.collision_gjk import multicontact
 from mujoco_warp._src.collision_gjk import multicontact_from_features
 from mujoco_warp._src.collision_gjk import support
@@ -35,6 +37,39 @@ from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat63
+
+
+@wp.kernel
+def _sphere_thin_mesh_gap(vertices: wp.array[wp.vec3], out: wp.array[float]):
+  sphere = Geom()
+  sphere.index = -1
+  sphere.pos = wp.vec3(0.0)
+  sphere.size = wp.vec3(0.03855, 0.0, 0.0)
+  sphere.margin = 0.00034
+  mesh = Geom()
+  mesh.index = -1
+  mesh.pos = wp.vec3(-0.018823623657226562, -0.051730528473854065, 0.019323885440826416)
+  mesh.rot = quat_to_mat(wp.quat(-0.6869659423828125, 0.20167972147464752, 0.6878270506858826, 0.11957080662250519))
+  mesh.margin = 0.00034
+  mesh.vert = vertices
+  mesh.vertadr = 0
+  mesh.vertnum = 24
+  mesh.graphadr = -1
+  _, dist, _, _, _, _, _, _ = gjk_phase(
+    1e-6, 0.0, 50, sphere, mesh, GeomType.SPHERE, GeomType.MESH, sphere.pos, mesh.pos
+  )
+  # gjk_phase works on margin-inflated shapes; return the true surface gap.
+  out[0] = dist + 0.00034
+
+
+@wp.kernel
+def _triangle_origin_distances(triangles: wp.array2d[wp.vec3], out: wp.array[float]):
+  i = wp.tid()
+  a = triangles[i, 0]
+  b = triangles[i, 1]
+  c = triangles[i, 2]
+  weights = _S2D(a, b, c)
+  out[i] = wp.length(weights[0] * a + weights[1] * b + weights[2] * c)
 
 
 def _geom_dist(
@@ -895,6 +930,62 @@ class GJKTest(parameterized.TestCase):
 
     dist, _, _, _ = _geom_dist(m, d, 0, 1, multiccd=False, margin=0.05)
     self.assertAlmostEqual(dist, -0.001)
+
+  @parameterized.parameters("cpu", "cuda:0")
+  def test_sphere_thin_mesh_nearly_duplicate_support(self, device):
+    """A near-degenerate simplex must not turn a separated leaf into deep penetration."""
+    if device == "cuda:0" and not wp.is_cuda_available():
+      self.skipTest("CUDA is not available")
+    outline = np.array(
+      [
+        (7.33572653909979e-20, -0.028210891410708427),
+        (0.011394000612199306, -0.023250889033079147),
+        (0.01898999884724617, -0.014570890925824642),
+        (0.0210999995470047, -0.0034108906984329224),
+        (0.018146000802516937, 0.00898910965770483),
+        (0.011394000612199306, 0.021389110013842583),
+        (7.33572653909979e-20, 0.03378910943865776),
+        (-0.011394000612199306, 0.021389110013842583),
+        (-0.018146000802516937, 0.00898910965770483),
+        (-0.0210999995470047, -0.0034108906984329224),
+        (-0.01898999884724617, -0.014570890925824642),
+        (-0.011394000612199306, -0.023250889033079147),
+      ],
+      dtype=np.float32,
+    )
+    vertices = np.concatenate(
+      [np.column_stack((np.full(12, x, dtype=np.float32), outline)) for x in (-0.0002, 0.0002)]
+    )
+    with wp.ScopedDevice(device):
+      mesh = wp.array(vertices, dtype=wp.vec3)
+      gap = wp.zeros(1, dtype=float)
+      wp.launch(_sphere_thin_mesh_gap, dim=1, inputs=[mesh, gap])
+      actual = float(gap.numpy()[0])
+    # Independent point-to-triangle distance and MuJoCo C agree at 0.3354 mm.
+    self.assertAlmostEqual(actual, 0.000335403109063763, delta=1e-7)
+
+  @parameterized.parameters("cpu", "cuda:0")
+  def test_degenerate_triangle_distance_in_all_vertex_orders(self, device):
+    """Near-duplicate and coincident vertices retain the nearest geometric distance."""
+    if device == "cuda:0" and not wp.is_cuda_available():
+      self.skipTest("CUDA is not available")
+    simplex = np.array(
+      [
+        (0.0064151291735470295, 0.0343298502266407, -0.01676955819129944),
+        (0.01884029060602188, 0.03148341923952103, -0.01676050014793873),
+        (0.018840288743376732, 0.03148341923952103, -0.01676050014793873),
+      ],
+      dtype=np.float32,
+    )
+    orders = ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))
+    triangles = np.stack([simplex[list(order)] for order in orders] + [np.tile(simplex[0], (3, 1))])
+    with wp.ScopedDevice(device):
+      points = wp.array(triangles, dtype=wp.vec3)
+      distance = wp.zeros(len(triangles), dtype=float)
+      wp.launch(_triangle_origin_distances, dim=len(triangles), inputs=[points, distance])
+      actual = distance.numpy()
+    expected = np.array([0.03871538286480221] * len(orders) + [np.linalg.norm(simplex[0])])
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-9)
 
   def test_cylinder_box(self):
     """Test cylinder box collision."""
