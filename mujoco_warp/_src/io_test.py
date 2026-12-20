@@ -527,6 +527,113 @@ class IOTest(parameterized.TestCase):
   @parameterized.parameters((15, 16), (16, 16), (31, 32), (32, 32), (33, 48), (47, 48), (48, 48), (49, 64), (63, 64), (64, 80))
   def test_augmented_cholesky_nvmax_padding(self, nvmax, expected):
     self.assertEqual(io._nvmax_pad(nvmax), expected)
+  @parameterized.named_parameters(
+    ("empty", "empty"),
+    ("diagonal", "diagonal"),
+    ("branched", "branched"),
+    ("long_chain", "long_chain"),
+    ("tile_word_boundary", "tile_word_boundary"),
+    ("tile_word_empty", "tile_word_empty"),
+    ("tile_word_diagonal", "tile_word_diagonal"),
+  )
+  def test_put_model_csr_tables_match_scalar(self, topology):
+    """Compare the constructed tables, including absent entries, to scalar CSR traversal."""
+    geom = '<geom size=".1" contype="0" conaffinity="0"/>'
+    large_tile = types.TILE_SIZE_JTDAJ_DENSE
+    joint_body = f"<body><joint/>{geom}</body>"
+    if topology == "empty":
+      bodies = ""
+    elif topology == "diagonal":
+      bodies = joint_body * 4
+    elif topology == "branched":
+      partial = f"<body><joint/>{geom}{joint_body}{joint_body}</body>"
+      bodies = partial * 2 + f"<body><freejoint/>{geom}</body>"
+    elif topology == "long_chain":
+      chain = (f"<body><joint/>{geom}" * 24) + ("</body>" * 24)
+      bodies = chain * 2
+    elif topology == "tile_word_boundary":
+      chain = (f"<body><joint/>{geom}" * (3 * large_tile + 1)) + ("</body>" * (3 * large_tile + 1))
+      bodies = joint_body * (62 * large_tile) + chain
+    elif topology == "tile_word_empty":
+      chain = (f"<body><joint/>{geom}" * (large_tile + 1)) + ("</body>" * (large_tile + 1))
+      bodies = joint_body * (64 * large_tile) + chain
+    else:
+      bodies = joint_body * (65 * large_tile + 1)
+    mjm = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{bodies}</worldbody></mujoco>")
+    m = put_model(mjm)
+    tile_size = types.TILE_SIZE_JTDAJ_DENSE
+    perm = np.arange(mjm.nv, dtype=np.int32)
+    if topology.startswith("tile_word_"):
+      self.assertEqual(mjm.nv, 65 * tile_size + 1)  # tile 65 contains exactly one DOF
+    ntiles = max(1, (m.nv_pad + tile_size - 1) // tile_size)
+    elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32)
+    hinit_i = np.zeros(mjm.nC, dtype=np.int32)
+    colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
+    offdiag = np.zeros(ntiles, dtype=np.int32)
+    row_elements = [[] for _ in range(mjm.nv)]
+    for i in range(mjm.nv):
+      for adr in range(int(mjm.M_rowadr[i]), int(mjm.M_rowadr[i] + mjm.M_rownnz[i])):
+        j = int(mjm.M_colind[adr])
+        elemid[i, j] = adr
+        hinit_i[adr] = i
+        ti, tj = int(perm[i]) // tile_size, int(perm[j]) // tile_size
+        hi, lo = max(ti, tj), min(ti, tj)
+        if lo < hi:
+          colmask[hi, lo // 64] |= np.uint64(1) << np.uint64(lo % 64)
+        elif i != j:
+          offdiag[hi] = 1
+        row_elements[i].append((j, adr))
+        if i != j:
+          row_elements[j].append((i, adr))
+
+    np.testing.assert_array_equal(m.M_elemid.numpy(), elemid, strict=True)
+    np.testing.assert_array_equal(m.M_hinit_i.numpy(), hinit_i, strict=True)
+    np.testing.assert_array_equal(m.M_tile_colmask.numpy(), colmask, strict=True)
+    np.testing.assert_array_equal(m.M_tile_offdiag.numpy(), offdiag, strict=True)
+
+    rowadr, entries = [0], []
+    for row in row_elements:
+      entries.extend((adr << 32) | col for col, adr in row)
+      rowadr.append(len(entries))
+    np.testing.assert_array_equal(m.M_mulm_rowadr.numpy(), np.asarray(rowadr, dtype=np.int32), strict=True)
+    np.testing.assert_array_equal(m.M_mulm_entry.numpy(), np.asarray(entries, dtype=np.uint64), strict=True)
+
+    d_i, d_j = [], []
+    for i in range(mjm.nv):
+      for adr in range(int(mjm.D_rowadr[i]), int(mjm.D_rowadr[i] + mjm.D_rownnz[i])):
+        d_i.append(i)
+        d_j.append(int(mjm.D_colind[adr]))
+    np.testing.assert_array_equal(m.qD_fullm_i.numpy(), np.asarray(d_i, dtype=np.int32), strict=True)
+    np.testing.assert_array_equal(m.qD_fullm_j.numpy(), np.asarray(d_j, dtype=np.int32), strict=True)
+
+    missing = 0
+    for tile in m.M_tiles:
+      if not tile.elemid.size:  # scalar layout uses no gather table
+        continue
+      expected = []
+      for start in tile.adr.numpy():
+        for i in range(start, start + tile.size):
+          for j in range(start, start + tile.size):
+            adr = elemid[max(i, j), min(i, j)]
+            missing += int(adr < 0)
+            expected.append(adr if adr >= 0 else mjm.nC)
+      np.testing.assert_array_equal(tile.elemid.numpy(), np.asarray(expected, dtype=np.int32), strict=True)
+    if topology == "branched":
+      self.assertGreater(missing, 0)
+    if topology == "tile_word_boundary":
+      # Distinct contributions must accumulate into word 0, then cross into word 1.
+      np.testing.assert_array_equal(colmask[65], np.array([(1 << 62) | (1 << 63), 1], dtype=np.uint64))
+      self.assertEqual(offdiag[65], 0)  # one DOF in the final tile
+    elif topology == "tile_word_empty":
+      # Word 0 is empty while word 1 is populated; earlier rows have no bits at all.
+      np.testing.assert_array_equal(colmask[65], np.array([0, 1], dtype=np.uint64))
+      np.testing.assert_array_equal(colmask[63], np.array([0, 0], dtype=np.uint64))
+      self.assertEqual(offdiag[65], 0)
+    elif topology == "tile_word_diagonal":
+      # Multiple mask words are allocated even though no row has an off-diagonal.
+      self.assertEqual(colmask.shape[1], 2)
+      self.assertFalse(np.any(colmask))
+      self.assertFalse(np.any(offdiag))
 
   def test_default_njmax_nnz_includes_scalar_joint_limits(self):
     """Include slide and hinge limits in the sparse Jacobian capacity."""

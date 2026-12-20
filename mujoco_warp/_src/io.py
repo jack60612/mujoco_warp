@@ -2026,46 +2026,34 @@ def put_model(
   m.qLD_all_updates = all_updates_flat if all_updates_flat else [(0, 0, 0)]
   m.qLD_level_offsets = level_offsets
 
-  # M_elemid maps (row, col) -> madr index in the native CSR M layout; omit the O(nv^2)
-  # table on large discrete models where CSR binary search handles any dense fallback.
+  # MuJoCo's M CSR rows are packed in row order, with columns in the lower triangle.
+  m_rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.M_rownnz)
+  m_cols = np.asarray(mjm.M_colind, dtype=np.int32)
+  m_adrs = np.arange(mjm.nC, dtype=np.int32)
+  nv_int = int(mjm.nv)
+
+  # Omit the O(nv^2) table on large discrete models; CSR search handles the fallback.
   build_m_elemid = not (mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and mjm.nv > 4096)
   M_elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32) if build_m_elemid else np.zeros((0, 0), dtype=np.int32)
-  # M_hinit_i: row index of each CSR entry (its madr is the flat index). The dense Newton H-init
-  # uses (M_hinit_i, M_colind) to scatter M's upper triangle into the dense H tile from CSR.
-  M_hinit_i = np.zeros(mjm.nC, dtype=np.int32)
-  # M_tile_colmask/M_tile_offdiag: tile pattern of M, which seeds the sparse-tile Newton Cholesky
+  if build_m_elemid:
+    M_elemid[m_rows, m_cols] = m_adrs
+  M_hinit_i = m_rows
+
+  # Tile pattern of M seeds the sparse-tile Newton Cholesky.
   tile = types.TILE_SIZE_JTDAJ_DENSE
   ntiles = max(1, (m.nv_pad + tile - 1) // tile)
   M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
   M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
-  nv_int = int(mjm.nv)
-  if nv_int > 0 and mjm.nM > 0:
-    m_rownnz_arr = np.asarray(mjm.M_rownnz, dtype=np.int64)
-    m_row_arr = np.repeat(np.arange(nv_int, dtype=np.int32), m_rownnz_arr)
-    n_m_entries = int(m_row_arr.size)
-    m_col_arr = np.asarray(mjm.M_colind[:n_m_entries], dtype=np.int32)
-    m_adr_arr = np.arange(n_m_entries, dtype=np.int32)
-    M_hinit_i[:n_m_entries] = m_row_arr
-    if build_m_elemid:
-      M_elemid[m_row_arr, m_col_arr] = m_adr_arr
-    ti = m_row_arr // tile
-    tj = m_col_arr // tile
-    below = tj < ti
-    if np.any(below):
-      np.bitwise_or.at(
-        M_tile_colmask,
-        (ti[below], tj[below] // 64),
-        np.uint64(1) << (tj[below] % 64).astype(np.uint64),
-      )
-    same_off = (~below) & (m_col_arr != m_row_arr)
-    if np.any(same_off):
-      M_tile_offdiag[ti[same_off]] = 1
-    m_csr_keys = m_row_arr.astype(np.int64) * nv_int + m_col_arr.astype(np.int64)
-  else:
-    m_row_arr = np.zeros(0, dtype=np.int32)
-    m_col_arr = np.zeros(0, dtype=np.int32)
-    m_adr_arr = np.zeros(0, dtype=np.int32)
-    m_csr_keys = np.zeros(0, dtype=np.int64)
+  ti, tc = m_rows // tile, m_cols // tile
+  hi, lo = np.maximum(ti, tc), np.minimum(ti, tc)
+  off_tile = hi != lo
+  np.bitwise_or.at(
+    M_tile_colmask,
+    (hi[off_tile], lo[off_tile] // 64),
+    np.uint64(1) << (lo[off_tile] % 64).astype(np.uint64),
+  )
+  M_tile_offdiag[ti[(~off_tile) & (m_rows != m_cols)]] = 1
+  m_csr_keys = m_rows.astype(np.int64) * nv_int + m_cols.astype(np.int64)
 
   def _lookup_madr_batch(rows_i: np.ndarray, cols_j: np.ndarray) -> np.ndarray:
     if rows_i.size == 0 or m_csr_keys.size == 0:
@@ -2082,7 +2070,6 @@ def put_model(
       out_idx = np.flatnonzero(valid)[hit]
       out.ravel()[out_idx] = vp[hit].astype(np.int32)
     return out
-
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
   # Include every tendon irrespective of its current or per-world armature value.
@@ -2169,31 +2156,23 @@ def put_model(
 
   # indices for sparse qD_fullm (used in RNE derivatives)
   # D-structure is the full square sparsity pattern (both upper and lower triangle)
-  if nv_int > 0 and mjm.nD > 0:
-    d_rownnz = np.asarray(mjm.D_rownnz, dtype=np.int64)
-    m.qD_fullm_i = np.repeat(np.arange(nv_int, dtype=np.int32), d_rownnz)
-    m.qD_fullm_j = np.asarray(mjm.D_colind[: m.qD_fullm_i.size], dtype=np.int32)
-  else:
-    m.qD_fullm_i = np.zeros(0, dtype=np.int32)
-    m.qD_fullm_j = np.zeros(0, dtype=np.int32)
+  # D's full-square CSR rows are packed just like M's lower-triangular rows.
+  m.qD_fullm_i = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.D_rownnz)
+  m.qD_fullm_j = np.asarray(mjm.D_colind, dtype=np.int32)
   m.nD = mjm.nD
 
   # Gather-based sparse mul_m: for each row, all (col, madr) including diagonal
-  if m_row_arr.size > 0:
-    off = m_row_arr != m_col_arr
-    mulm_rows = np.concatenate((m_row_arr, m_col_arr[off]))
-    mulm_cols = np.concatenate((m_col_arr, m_row_arr[off]))
-    mulm_adrs = np.concatenate((m_adr_arr, m_adr_arr[off]))
-    order = np.argsort(mulm_rows, kind="stable")
-    mulm_rows = mulm_rows[order]
-    mulm_cols = mulm_cols[order]
-    mulm_adrs = mulm_adrs[order]
-    m.M_mulm_entry = (mulm_adrs.astype(np.int64) << np.int64(32)) | mulm_cols.astype(np.int64)
-    counts = np.bincount(mulm_rows, minlength=nv_int)
-    m.M_mulm_rowadr = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
-  else:
-    m.M_mulm_entry = np.zeros(0, dtype=np.int64)
-    m.M_mulm_rowadr = np.zeros(nv_int + 1, dtype=np.int32)
+  off = m_rows != m_cols
+  mulm_rows = np.concatenate((m_rows, m_cols[off]))
+  mulm_cols = np.concatenate((m_cols, m_rows[off]))
+  mulm_adrs = np.concatenate((m_adrs, m_adrs[off]))
+  # A lower-triangular row precedes all mirrored entries from its descendants.
+  # Stable grouping therefore preserves the original per-row accumulation order.
+  order = np.argsort(mulm_rows, kind="stable")
+  m.M_mulm_entry = (mulm_adrs[order].astype(np.uint64) << np.uint64(32)) | mulm_cols[order].astype(np.uint64)
+  m.M_mulm_rowadr = np.empty(mjm.nv + 1, dtype=np.int32)
+  m.M_mulm_rowadr[0] = 0
+  m.M_mulm_rowadr[1:] = np.cumsum(np.bincount(mulm_rows, minlength=mjm.nv))
 
   m.flexedge_J_rownnz = mjm.flexedge_J_rownnz
   m.flexedge_J_rowadr = mjm.flexedge_J_rowadr
