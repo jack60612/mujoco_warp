@@ -948,6 +948,25 @@ def _segmented_sort(tile_size: int):
   return segmented_sort
 
 
+@wp.kernel
+def _sap_occlusion_block_upper(
+  ngeom: int,
+  skip_asleep: bool,
+  ntree_awake: wp.array[int],
+  sort_index: wp.array2d[int],
+  projection_upper: wp.array2d[float],
+  block_upper: wp.array2d[float],
+):
+  worldid, block = wp.tid()
+  if skip_asleep and ntree_awake[worldid] == 0:
+    block_upper[worldid, block] = -MJ_MAXVAL
+    return
+  upper = float(-MJ_MAXVAL)
+  for i in range(block * 32, wp.min((block + 1) * 32, ngeom)):
+    upper = wp.max(upper, projection_upper[worldid, sort_index[worldid, i]])
+  block_upper[worldid, block] = upper
+
+
 def _ensure_speculative_motion(m: Model, d: Data, ctx: CollisionContext, incremental: bool) -> tuple[bool, wp.array, wp.array]:
   """Ensure speculative context and step motion exist, returning (enabled, geom_dx, geom_sweep)."""
   if not speculative_enabled(m):
@@ -1103,9 +1122,18 @@ def sap_broadphase(
 
     sort_index_2d = sort_index.reshape((-1, m.ngeom))
     cumulative_sum_1d = cumulative_sum.reshape(-1)
-    if enable_sleep and not incremental:
+    if (enable_sleep or enable_speculative) and not incremental:
       ctx.sap_sort_index = sort_index_2d
       ctx.sap_cumulative_sum = cumulative_sum_1d
+    if enable_speculative:
+      ctx.sap_projection_lower = projection_lower.reshape((-1, m.ngeom))
+      ctx.sap_projection_upper = projection_upper
+      wp.launch(
+        _sap_occlusion_block_upper,
+        dim=(d.nworld, (m.ngeom + 31) // 32),
+        inputs=[m.ngeom, skip_asleep, d.ntree_awake, sort_index_2d, projection_upper],
+        outputs=[ctx.sap_block_upper],
+      )
 
   # estimate number of overlap checks
   # assumes each geom has 5 other geoms (batched over all worlds)

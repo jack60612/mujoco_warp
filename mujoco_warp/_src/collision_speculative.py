@@ -87,6 +87,7 @@ _SPEC_WORKSPACE_FIELDS = (
   "spec_fast_cid",
   "spec_pair_state",
   "spec_state",
+  "sap_block_upper",
   "multiccd_polygon",
   "multiccd_clipped",
   "multiccd_pnormal",
@@ -113,6 +114,7 @@ def _make_speculative_workspace(ngeom: int, d: Data, npolygonmax: int, nmeshdegm
     workspace.spec_fast_cid = wp.empty(d.naconmax, dtype=int)
     workspace.spec_pair_state = wp.empty(d.naconmax, dtype=int)
     workspace.spec_state = wp.zeros(4, dtype=int)
+    workspace.sap_block_upper = wp.empty((d.nworld, (ngeom + 31) // 32), dtype=float)
     allocate_multiccd_scratch(workspace, d.naccdmax, npolygonmax, nmeshdegmax)
   return workspace
 
@@ -463,6 +465,7 @@ def _is_ray_occluded(
   has_pairs: bool,
   has_body_excludes: bool,
   has_geom_excludes: bool,
+  use_sap: bool,
 ):
   @wp.func
   def func(
@@ -493,6 +496,10 @@ def _is_ray_occluded(
     geom_exclude_signature: wp.array[wp.int64],
     pair_signature: wp.array[wp.int64],
     pair_signature_id: wp.array[int],
+    sap_lower: wp.array2d[float],
+    sap_upper: wp.array2d[float],
+    sap_sort: wp.array2d[int],
+    sap_block_upper: wp.array2d[float],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -527,98 +534,126 @@ def _is_ray_occluded(
     size_id = worldid % geom_size.shape[0]
     dataid_id = worldid % geom_dataid.shape[0]
 
-    for g3 in range(ngeom):
-      g3_type = geom_type[g3]
-      if g3 == g1 or g3 == g2 or not _geom_supported(g3_type):
-        continue
-
-      # g3 must not share a weld with g1 (or a moving weld with g2)
-      weld3 = body_weldid[geom_bodyid[g3]]
-      if weld3 == weld1 or (weld3 == weld2 and weld2 != 0):
-        continue
-
-      # Apply the same compiled contact filter as broadphase, including sparse exceptions.
-      if wp.static(use_nxn_table):
-        if g1 < g3:
-          pid = nxn_pairid[upper_tri_index(ngeom, g1, g3)][0]
+    end = ngeom
+    query_lower = float(0.0)
+    if wp.static(use_sap):
+      direction = wp.normalize(wp.vec3(0.5935, 0.7790, 0.1235))
+      pa, pb = wp.dot(direction, a), wp.dot(direction, b)
+      query_lower = wp.min(pa, pb) - 1.0e-5
+      query_upper = wp.max(pa, pb) + 1.0e-5
+      lo, hi = int(0), ngeom
+      while lo < hi:
+        search_mid = (lo + hi) // 2
+        if sap_lower[worldid, search_mid] <= query_upper:
+          lo = search_mid + 1
         else:
-          pid = nxn_pairid[upper_tri_index(ngeom, g3, g1)][0]
-      else:
-        pid = _sap_filter_pair_contact(
-          g1, g3, wp.static(filterparent), wp.static(has_pairs), wp.static(has_body_excludes),
-          wp.static(has_geom_excludes), body_parentid, body_weldid, body_dofnum, geom_bodyid,
-          geom_contype, geom_conaffinity, exclude_signature, geom_exclude_signature, pair_signature, pair_signature_id,
-        )
-      if pid < -1:
-        continue
+          hi = search_mid
+      end = lo
 
-      dataid3 = int(-1)
-      if wp.static(has_mesh):
-        if g3_type == GeomType.MESH:
-          dataid3 = geom_dataid[dataid_id, g3]
-          if dataid3 < 0:
+    for block in range((end + 31) // 32):
+      if wp.static(use_sap):
+        if sap_block_upper[worldid, block] < query_lower:
+          continue
+      for lane in range(32):
+        index = block * 32 + lane
+        if index >= end:
+          break
+        g3 = index
+        if wp.static(use_sap):
+          g3 = sap_sort[worldid, index]
+          if sap_upper[worldid, g3] < query_lower:
             continue
-
-      rbound3 = geom_rbound[rbound_id, g3]
-      gpos = geom_xpos_in[worldid, g3]
-      if rbound3 > 0.0:
-        diff = gpos - mid
-        max_r = rbound3 + half_len
-        if wp.dot(diff, diff) > max_r * max_r:
+        g3_type = geom_type[g3]
+        if g3 == g1 or g3 == g2 or not _geom_supported(g3_type):
           continue
 
-      size3 = geom_size[size_id, g3]
-      hit = bool(False)
-      if g3_type == GeomType.SPHERE:
-        ray_dist, _ray_n = ray_sphere(gpos, size3[0] * size3[0], pnt, seg_dir)
-        hit = (ray_dist >= 0.0) and (ray_dist <= max_ray_dist)
-      elif wp.static(has_plane) and g3_type == GeomType.PLANE:
-        n = rot_vec_quat(wp.vec3(0.0, 0.0, 1.0), geom_xquat_in[worldid, g3])
-        da = wp.dot(a - gpos, n)
-        db = da + wp.dot(ab, n)
-        hit = (da * db <= 0.0) and (wp.abs(da) > eps or wp.abs(db) > eps)
-      else:
-        gmat = quat_to_mat(geom_xquat_in[worldid, g3])
-        if wp.static(has_mesh) and g3_type == GeomType.MESH:
-          # TODO(team): use mesh BVH traversal instead of linear triangle scan for high-poly meshes
-          ray_dist, _ray_n = ray_mesh(
-            nmeshface,
-            mesh_vertadr,
-            mesh_faceadr,
-            mesh_vert,
-            mesh_face,
-            dataid3,
-            gpos,
-            gmat,
-            size3,
-            pnt,
-            seg_dir,
-          )
-        else:
-          ray_dist, _ray_n = ray_geom(gpos, gmat, size3, pnt, seg_dir, g3_type)
-        hit = (ray_dist >= 0.0) and (ray_dist <= max_ray_dist)
+        # g3 must not share a weld with g1 (or a moving weld with g2)
+        weld3 = body_weldid[geom_bodyid[g3]]
+        if weld3 == weld1 or (weld3 == weld2 and weld2 != 0):
+          continue
 
-      if hit:
-        margin3 = contact_margin(geom_margin, pair_margin, wp.vec2i(g1, g3), pid, worldid)
-        if not _is_geom_pair_within_margin(
-          geom_type,
-          geom_dataid,
-          geom_size,
-          mesh_vertadr,
-          mesh_vertnum,
-          mesh_graphadr,
-          mesh_vert,
-          mesh_graph,
-          geom_xpos_in,
-          geom_xquat_in,
-          g1,
-          g3,
-          margin3,
-          ccd_tolerance,
-          ccd_iterations,
-          worldid,
-        ):
-          return True
+        # Apply the same compiled contact filter as broadphase, including sparse exceptions.
+        if wp.static(use_nxn_table):
+          if g1 < g3:
+            pid = nxn_pairid[upper_tri_index(ngeom, g1, g3)][0]
+          else:
+            pid = nxn_pairid[upper_tri_index(ngeom, g3, g1)][0]
+        else:
+          pid = _sap_filter_pair_contact(
+            g1, g3, wp.static(filterparent), wp.static(has_pairs), wp.static(has_body_excludes),
+            wp.static(has_geom_excludes), body_parentid, body_weldid, body_dofnum, geom_bodyid,
+            geom_contype, geom_conaffinity, exclude_signature, geom_exclude_signature, pair_signature, pair_signature_id,
+          )
+        if pid < -1:
+          continue
+
+        dataid3 = int(-1)
+        if wp.static(has_mesh):
+          if g3_type == GeomType.MESH:
+            dataid3 = geom_dataid[dataid_id, g3]
+            if dataid3 < 0:
+              continue
+
+        rbound3 = geom_rbound[rbound_id, g3]
+        gpos = geom_xpos_in[worldid, g3]
+        if rbound3 > 0.0:
+          diff = gpos - mid
+          max_r = rbound3 + half_len
+          if wp.dot(diff, diff) > max_r * max_r:
+            continue
+
+        size3 = geom_size[size_id, g3]
+        hit = bool(False)
+        if g3_type == GeomType.SPHERE:
+          ray_dist, _ray_n = ray_sphere(gpos, size3[0] * size3[0], pnt, seg_dir)
+          hit = (ray_dist >= 0.0) and (ray_dist <= max_ray_dist)
+        elif wp.static(has_plane) and g3_type == GeomType.PLANE:
+          n = rot_vec_quat(wp.vec3(0.0, 0.0, 1.0), geom_xquat_in[worldid, g3])
+          da = wp.dot(a - gpos, n)
+          db = da + wp.dot(ab, n)
+          hit = (da * db <= 0.0) and (wp.abs(da) > eps or wp.abs(db) > eps)
+        else:
+          gmat = quat_to_mat(geom_xquat_in[worldid, g3])
+          if wp.static(has_mesh) and g3_type == GeomType.MESH:
+            # TODO(team): use mesh BVH traversal instead of linear triangle scan for high-poly meshes
+            ray_dist, _ray_n = ray_mesh(
+              nmeshface,
+              mesh_vertadr,
+              mesh_faceadr,
+              mesh_vert,
+              mesh_face,
+              dataid3,
+              gpos,
+              gmat,
+              size3,
+              pnt,
+              seg_dir,
+            )
+          else:
+            ray_dist, _ray_n = ray_geom(gpos, gmat, size3, pnt, seg_dir, g3_type)
+          hit = (ray_dist >= 0.0) and (ray_dist <= max_ray_dist)
+
+        if hit:
+          margin3 = contact_margin(geom_margin, pair_margin, wp.vec2i(g1, g3), pid, worldid)
+          if not _is_geom_pair_within_margin(
+            geom_type,
+            geom_dataid,
+            geom_size,
+            mesh_vertadr,
+            mesh_vertnum,
+            mesh_graphadr,
+            mesh_vert,
+            mesh_graph,
+            geom_xpos_in,
+            geom_xquat_in,
+            g1,
+            g3,
+            margin3,
+            ccd_tolerance,
+            ccd_iterations,
+            worldid,
+          ):
+            return True
 
     return False
 
@@ -851,9 +886,10 @@ def _speculative_narrowphase(
   has_pairs: bool,
   has_body_excludes: bool,
   has_geom_excludes: bool,
+  use_sap: bool,
 ):
   is_ray_occluded = _is_ray_occluded(
-    has_mesh, has_plane, use_nxn_table, filterparent, has_pairs, has_body_excludes, has_geom_excludes
+    has_mesh, has_plane, use_nxn_table, filterparent, has_pairs, has_body_excludes, has_geom_excludes, use_sap
   )
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -909,6 +945,10 @@ def _speculative_narrowphase(
     geom_exclude_signature: wp.array[wp.int64],
     pair_signature: wp.array[wp.int64],
     pair_signature_id: wp.array[int],
+    sap_lower: wp.array2d[float],
+    sap_upper: wp.array2d[float],
+    sap_sort: wp.array2d[int],
+    sap_block_upper: wp.array2d[float],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1301,6 +1341,10 @@ def _speculative_narrowphase(
             geom_exclude_signature,
             pair_signature,
             pair_signature_id,
+            sap_lower,
+            sap_upper,
+            sap_sort,
+            sap_block_upper,
             geom_xpos_in,
             geom_xquat_in,
             ga,
@@ -1510,6 +1554,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
     m.pair_signature.shape[0] > 0,
     m.exclude_signature.shape[0] > 0,
     m.geom_exclude_signature.shape[0] > 0,
+    ctx.sap_projection_lower is not None,
   )
   spec_grid = ccd_grid_size(spec_k, d.naconmax, d.ncollision.device)
   if (use_multiccd or has_plane) and d.naccdmax > 0:
@@ -1568,6 +1613,10 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.geom_exclude_signature,
       m.pair_signature,
       m.pair_signature_id,
+      ctx.sap_projection_lower if ctx.sap_projection_lower is not None else d.qvel,
+      ctx.sap_projection_upper if ctx.sap_projection_upper is not None else d.qvel,
+      ctx.sap_sort_index if ctx.sap_sort_index is not None else d.body_awake,
+      ctx.sap_block_upper,
       d.geom_xpos,
       d.geom_xquat,
       d.naconmax,
