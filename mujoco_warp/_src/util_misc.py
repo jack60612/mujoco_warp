@@ -26,6 +26,7 @@ from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import CtrlInput
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import ObjType
+from mujoco_warp._src.types import TendonType
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import vec10
@@ -1178,6 +1179,114 @@ def tendon_damping_total(
   damping += tendon_damping[worldid % tendon_damping.shape[0], tenid]
   dpoly += tendon_dampingpoly[worldid % tendon_dampingpoly.shape[0], tenid]
   return damping, dpoly
+
+
+@wp.func
+def tendon_cable(
+  tendon_type: int,
+  lower: float,
+  upper: float,
+  length: float,
+  velocity: float,
+  stiffness: float,
+  spoly: wp.vec2,
+  damping: float,
+  dpoly: wp.vec2,
+  dsbl_spring: bool,
+  dsbl_damper: bool,
+) -> Tuple[bool, float, float, float, float, float]:
+  """Returns cable force, spring/damper components and length/velocity tension derivatives.
+
+  A cable is a spatial tendon with spring range [0, L], L > 0. Its tension
+  is zero when slack and otherwise smoothly saturates between zero and 3*S,
+  where S is the spring tension.
+  """
+  is_cable = tendon_type == TendonType.SPATIAL and lower == 0.0 and upper > 0.0
+  frc = float(0.0)
+  frc_spring = float(0.0)
+  frc_damper = float(0.0)
+  dTdx = float(0.0)
+  dTdv = float(0.0)
+
+  x = length - upper
+  S = float(0.0)
+  if is_cable and x > 0.0 and not dsbl_spring:
+    S = x * _poly_force(stiffness, spoly, x, 0)
+
+  if S > 0.0:
+    has_damper = not dsbl_damper and (damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0)
+    D = float(0.0)
+    if has_damper:
+      D = velocity * _poly_force(damping, dpoly, velocity, 1)
+
+    # T and its partials T_S, T_D, saturated outside |D/S| < 4096*g.
+    g = wp.where(D > 0.0, 2.0, 1.0)
+    T_S = wp.where(D > 0.0, 3.0, 0.0)
+    T_D = float(0.0)
+    T = wp.where(D > 0.0, 3.0 * S, 0.0)
+    frc_damper = wp.where(D > 0.0, -2.0 * S, S)
+    ds = D / S
+    if wp.abs(ds) < 4096.0 * g:
+      z = ds / g
+      r2 = 1.0 / (1.0 + z * z)
+      r = wp.sqrt(r2)
+      u = z * r
+      if D > 0.0:
+        T_S = 1.0 + 2.0 * u * u * u
+        T = S * (1.0 + 2.0 * u)
+        frc_damper = wp.max(-D * r, -2.0 * S)
+      else:
+        a = r2 / (1.0 - u)
+        T_S = a * (1.0 - u + u * u)
+        T = S * a
+        frc_damper = wp.where(D < 0.0, wp.min(-D * r, S), 0.0)
+      T_D = r2 * r
+
+    frc = -T
+    frc_spring = -S
+    if T_S != 0.0:
+      dTdx = T_S * _poly_force_deriv(stiffness, spoly, x, 0)
+    if T_D != 0.0 and has_damper:
+      dTdv = T_D * _poly_force_deriv(damping, dpoly, velocity, 1)
+
+  return is_cable, frc, frc_spring, frc_damper, dTdx, dTdv
+
+
+@wp.func
+def tendon_damping_deriv(
+  tendon_type: wp.array[int],
+  tendon_plasticadr: wp.array[int],
+  tendon_lengthspring: wp.array2d[wp.vec2],
+  tendon_stiffness: wp.array2d[float],
+  tendon_stiffnesspoly: wp.array2d[wp.vec2],
+  plastic: wp.array2d[float],
+  ten_length: wp.array2d[float],
+  velocity: float,
+  damping: float,
+  dpoly: wp.vec2,
+  dsbl_spring: bool,
+  worldid: int,
+  tenid: int,
+) -> float:
+  """Derivative of passive tendon tension with respect to tendon velocity."""
+  if tendon_type[tenid] == TendonType.SPATIAL:
+    padr = tendon_plasticadr[tenid]
+    if padr >= 0:
+      lower = plastic[worldid, padr]
+      upper = plastic[worldid, padr + 1]
+    else:
+      spring_range = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
+      lower = spring_range[0]
+      upper = spring_range[1]
+    if lower == 0.0 and upper > 0.0:
+      stiffness = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
+      spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
+      _is_cable, _frc, _fs, _fd, _dTdx, dTdv = tendon_cable(
+        TendonType.SPATIAL, lower, upper, ten_length[worldid, tenid], velocity,
+        stiffness, spoly, damping, dpoly, dsbl_spring, False,
+      )
+      return dTdv
+  return _poly_force_deriv(damping, dpoly, velocity, 1)
 
 
 @wp.func

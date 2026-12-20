@@ -3015,37 +3015,42 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     frc = ten_frc_in[worldid, tenid]
 
     # ten_frc += spring and damper
-    if not dsbl_spring:
-      stiffness = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
-      spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
-      if stiffness != 0.0 or spoly[0] != 0.0 or spoly[1] != 0.0:
-        length = ten_length_in[worldid, tenid]
-        padr = tendon_plasticadr[tenid]
-        if padr >= 0:
-          lower = plastic_in[worldid, padr + 0]
-          upper = plastic_in[worldid, padr + 1]
-        else:
-          lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
-          lower = lengthspring[0]
-          upper = lengthspring[1]
+    stiffness = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
+    spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
+    damping, dpoly = util_misc.tendon_damping_total(
+      tendon_actuatorid,
+      tendon_damping,
+      tendon_dampingpoly,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_damping,
+      actuator_dampingpoly,
+      actuator_gear,
+      worldid,
+      tenid,
+    )
+    length = ten_length_in[worldid, tenid]
+    v = ten_velocity_in[worldid, tenid]
+    padr = tendon_plasticadr[tenid]
+    if padr >= 0:
+      lower = plastic_in[worldid, padr + 0]
+      upper = plastic_in[worldid, padr + 1]
+    else:
+      lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
+      lower = lengthspring[0]
+      upper = lengthspring[1]
+
+    # Direct -T avoids cancellation between the spring and damper components.
+    is_cable, frc_cable, _fs, _fd, _dTdx, _dTdv = util_misc.tendon_cable(
+      TendonType.SPATIAL, lower, upper, length, v, stiffness, spoly, damping, dpoly, dsbl_spring, dsbl_damper
+    )
+    if is_cable:
+      frc += frc_cable
+    else:
+      if not dsbl_spring and (stiffness != 0.0 or spoly[0] != 0.0 or spoly[1] != 0.0):
         x = wp.where(length > upper, length - upper, wp.where(length < lower, length - lower, 0.0))
         frc += -x * util_misc._poly_force(stiffness, spoly, x, 0)
-
-    if not dsbl_damper:
-      damping, dpoly = util_misc.tendon_damping_total(
-        tendon_actuatorid,
-        tendon_damping,
-        tendon_dampingpoly,
-        actuator_trntype,
-        actuator_trnid,
-        actuator_damping,
-        actuator_dampingpoly,
-        actuator_gear,
-        worldid,
-        tenid,
-      )
-      if damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0:
-        v = ten_velocity_in[worldid, tenid]
+      if not dsbl_damper and (damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0):
         frc += -v * util_misc._poly_force(damping, dpoly, v, 1)
 
     # ten_frc -= armature * tendon acceleration: reaction of the armature inertia
