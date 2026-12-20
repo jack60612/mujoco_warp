@@ -6994,8 +6994,9 @@ def _update_gradient_newton_factor_solve(
       efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = efm_con
       wp.launch(
         _add_flexcon_metric_dense(m.efm_con_max_dof if det_atomics else 0, det_atomics),
-        dim=d.naconmax,
+        dim=m.efm_con_stride * d.naconmax,
         inputs=[
+          m.efm_con_stride,
           d.contact.worldid,
           d.nacon,
           efm_con_dof,
