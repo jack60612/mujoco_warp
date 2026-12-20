@@ -78,26 +78,90 @@ _PAIR_DISCRETE_ACTIVE = 1
 _PAIR_SPEC_HIT = 2
 
 
+_SPEC_WORKSPACE_FIELDS = (
+  "geom_dx",
+  "geom_dw",
+  "geom_sweep",
+  "spec_pair_table",
+  "spec_fast_cid",
+  "spec_pair_state",
+  "spec_state",
+  "multiccd_polygon",
+  "multiccd_clipped",
+  "multiccd_pnormal",
+  "multiccd_pdist",
+  "multiccd_idx1",
+  "multiccd_idx2",
+  "multiccd_n1",
+  "multiccd_n2",
+  "multiccd_edge",
+  "multiccd_endvert",
+  "multiccd_face1",
+  "multiccd_face2",
+)
+
+
+def _make_speculative_workspace(ngeom: int, d: Data, npolygonmax: int, nmeshdegmax: int) -> CollisionContext:
+  workspace = CollisionContext(None, None, None)
+  with wp.ScopedDevice(d.qpos.device):
+    workspace.geom_dx = wp.empty((d.nworld, ngeom), dtype=wp.vec3)
+    workspace.geom_dw = wp.empty((d.nworld, ngeom), dtype=wp.vec3)
+    workspace.geom_sweep = wp.empty((d.nworld, ngeom), dtype=float)
+    table_size = 1 << max(1, (2 * d.naconmax - 1).bit_length())
+    workspace.spec_pair_table = wp.full(table_size, -1, dtype=int)
+    workspace.spec_fast_cid = wp.empty(d.naconmax, dtype=int)
+    workspace.spec_pair_state = wp.empty(d.naconmax, dtype=int)
+    workspace.spec_state = wp.zeros(4, dtype=int)
+    allocate_multiccd_scratch(workspace, d.naccdmax, npolygonmax, nmeshdegmax)
+  return workspace
+
+
+def init_speculative_workspace(mjm, d: Data):
+  """Allocate sufficient scratch before a graph can capture the first step."""
+  geom_types = set(mjm.geom_type)
+  npolygonmax = max(
+    16 if GeomType.CYLINDER in geom_types else 0,
+    4 if GeomType.BOX in geom_types else 0,
+    2 if GeomType.CAPSULE in geom_types else 0,
+    max(mjm.npolygonmax, 1) if GeomType.MESH in geom_types else 0,
+    1 if GeomType.PLANE in geom_types else 0,
+  )
+  nmeshdegmax = max(
+    3 if GeomType.CYLINDER in geom_types or GeomType.BOX in geom_types else 0,
+    2 if GeomType.CAPSULE in geom_types else 0,
+    max(mjm.nmeshdegmax, 3) if GeomType.MESH in geom_types else 0,
+    1 if GeomType.PLANE in geom_types else 0,
+  )
+  d._speculative_workspace = _make_speculative_workspace(mjm.ngeom, d, npolygonmax, nmeshdegmax)
+
+
 def prepare_speculative_context(
   m: Model,
   d: Data,
   ctx: CollisionContext,
   convex_pairs: list[tuple[GeomType, GeomType]] | None = None,
 ):
-  """Pre-allocate speculative collision scratch arrays on ctx outside graph capture."""
-  ctx.geom_dx = wp.empty((d.nworld, m.ngeom), dtype=wp.vec3)
-  ctx.geom_dw = wp.empty((d.nworld, m.ngeom), dtype=wp.vec3)
-  ctx.geom_sweep = wp.empty((d.nworld, m.ngeom), dtype=float)
-
-  table_size = 1 << max(1, (2 * d.naconmax - 1).bit_length())
-  ctx.spec_pair_table = wp.full(table_size, -1, dtype=int)
-  ctx.spec_fast_cid = wp.empty(d.naconmax, dtype=int)
-  ctx.spec_pair_state = wp.empty(d.naconmax, dtype=int)
-  ctx.spec_state = wp.zeros(4, dtype=int)
-
-  # Ensure multicontact scratch arrays cover both discrete convex and speculative pair types
+  """Reuse speculative scratch; never retain graph-local allocations beyond capture."""
   npolygonmax, nmeshdegmax = multiccd_scratch_dims(m, convex_pairs, speculative=True)
-  allocate_multiccd_scratch(ctx, d.naccdmax, npolygonmax, nmeshdegmax)
+  if ctx.multiccd_polygon is not None:
+    npolygonmax = max(npolygonmax, ctx.multiccd_polygon.shape[1] // 2)
+    nmeshdegmax = max(nmeshdegmax, ctx.multiccd_n1.shape[1])
+
+  workspace = getattr(d, "_speculative_workspace", None)
+  capturing = d.qpos.device.is_capturing
+  if workspace is not None and capturing and (
+    workspace.multiccd_polygon.shape[1] < 2 * npolygonmax or workspace.multiccd_n1.shape[1] < nmeshdegmax
+  ):
+    workspace = None
+  if workspace is None:
+    workspace = _make_speculative_workspace(m.ngeom, d, npolygonmax, nmeshdegmax)
+    if not capturing:
+      d._speculative_workspace = workspace
+  else:
+    with wp.ScopedDevice(d.qpos.device):
+      allocate_multiccd_scratch(workspace, d.naccdmax, npolygonmax, nmeshdegmax)
+  for name in _SPEC_WORKSPACE_FIELDS:
+    setattr(ctx, name, getattr(workspace, name))
 
 
 @wp.func

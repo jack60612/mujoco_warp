@@ -1551,8 +1551,9 @@ def put_model(
     m.nsensorcollision = 0
     m.sensor_collision_start_adr = np.zeros((0,), dtype=np.int32)
     m.nxn_geom_pair = np.zeros((0, 2), dtype=np.int32)
-    m.nxn_filtered_index = np.zeros((0,), dtype=np.int32)
+    m.nxn_geom_pair_filtered = np.zeros((0, 2), dtype=np.int32)
     m.nxn_pairid = np.zeros((0, 2), dtype=np.int32)
+    m.nxn_pairid_filtered = np.zeros((0, 2), dtype=np.int32)
     m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, None, body_isdofancestor[:, : mjm.nv])
     ntypes = len(types.GeomType)
     colliding = (mjm.geom_contype != 0) | (mjm.geom_conaffinity != 0)
@@ -1626,20 +1627,22 @@ def put_model(
     else:
       opt.broadphase = types.BroadphaseType.SAP_SEGMENTED
 
-    m.nxn_filtered_index = np.flatnonzero(nxn_include).astype(np.int32)
     m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
+    m.nxn_geom_pair_filtered = m.nxn_geom_pair[nxn_include]
+    m.nxn_pairid_filtered = m.nxn_pairid[nxn_include]
 
-    if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_filtered_index.size:
-      b1 = mjm.geom_bodyid[geom1[m.nxn_filtered_index]]
-      b2 = mjm.geom_bodyid[geom2[m.nxn_filtered_index]]
+    if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_geom_pair_filtered.shape[0]:
+      b1 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 0]]
+      b2 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 1]]
       t1 = mjm.body_treeid[b1]
       t2 = mjm.body_treeid[b2]
       order = np.lexsort((np.maximum(t1, t2), np.minimum(t1, t2)))
-      m.nxn_filtered_index = m.nxn_filtered_index[order]
+      m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
+      m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
 
     # Count precisely the included unordered contact and sensor pairs by geom type.
-    pair_type1 = mjm.geom_type[geom1[m.nxn_filtered_index]]
-    pair_type2 = mjm.geom_type[geom2[m.nxn_filtered_index]]
+    pair_type1 = mjm.geom_type[m.nxn_geom_pair_filtered[:, 0]]
+    pair_type2 = mjm.geom_type[m.nxn_geom_pair_filtered[:, 1]]
     lo = np.minimum(pair_type1, pair_type2)
     hi = np.maximum(pair_type1, pair_type2)
     ntypes = len(types.GeomType)
@@ -2506,7 +2509,7 @@ def put_model(
       "njnt_limited_slide_hinge": len(m.jnt_limited_slide_hinge_adr),
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
-      "nnxn_geom_pair_filtered": len(m.nxn_filtered_index),
+      "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
       "ngeom_exclude": len(m.geom_exclude_signature),
       "nM_elemid": m.M_elemid.shape[0],
       "neq_connect": len(m.eq_connect_adr),
@@ -3364,6 +3367,17 @@ def _quat_to_mat(quat: np.ndarray) -> np.ndarray:
   return mat.reshape(quat.shape[:-1] + (3, 3))
 
 
+def _init_speculative_workspace(mjm: mujoco.MjModel, d: types.Data):
+  if (
+    d.naconmax > 0
+    and mjm.opt.enableflags & types.EnableBit.SPECULATIVE
+    and not mjm.opt.disableflags & types.DisableBit.NATIVECCD
+  ):
+    from mujoco_warp._src.collision_speculative import init_speculative_workspace
+
+    init_speculative_workspace(mjm, d)
+
+
 def make_data(
   mjm: mujoco.MjModel,
   nworld: int = 1,
@@ -3597,6 +3611,7 @@ def make_data(
 
   _init_sparse_newton_backend(mjm, d)
   _init_kinematics_workspace(mjm, d)
+  _init_speculative_workspace(mjm, d)
   warp_util.mark_batched(d)
   return d
 
@@ -3997,6 +4012,7 @@ def put_data(
 
   _init_sparse_newton_backend(mjm, d)
   _init_kinematics_workspace(mjm, d)
+  _init_speculative_workspace(mjm, d)
   warp_util.mark_batched(d)
   return d
 

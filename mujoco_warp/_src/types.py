@@ -1736,10 +1736,11 @@ class Model:
     jnt_limited_ball_adr: limited/ball jntadr
     body_isdofancestor: precomputed mask of which DOFs affect each body
     nxn_geom_pair: collision pair geom ids [-2, ngeom-1]
-    nxn_filtered_index: indices of included pairs in the full collision pair tables
+    nxn_geom_pair_filtered: valid collision pair geom ids
     nxn_pairid: contact pair id, -1 if not predefined,
                   -2 if skipped
                 collision id, else -1
+    nxn_pairid_filtered: active subset of nxn_pairid
     geom_exclude_signature: sorted unordered (g1 << 32) | g2 geom pairs excluded from automatic contacts
     pair_signature: sorted unordered (g1 << 32) | g2 keys for explicit contact pairs
     pair_signature_id: pair index in [0, npair) matching pair_signature
@@ -2362,8 +2363,9 @@ class Model:
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
   body_isdofancestor: array("nbody", "nv_pad", int)
   nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
-  nxn_filtered_index: array("nnxn_geom_pair_filtered", int)
+  nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
+  nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   geom_exclude_signature: array("ngeom_exclude", wp.int64)
   pair_signature: array("npair", wp.int64)
   pair_signature_id: array("npair", int)

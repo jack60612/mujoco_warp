@@ -25,6 +25,7 @@ from mujoco_warp import BroadphaseType
 from mujoco_warp import ConeType
 from mujoco_warp import DeterminismType
 from mujoco_warp import DisableBit
+from mujoco_warp import EnableBit
 from mujoco_warp import IntegratorType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
@@ -1054,6 +1055,33 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     got = _extract_world_contacts(d)
     self.assertEqual(len(got), 1)
     self.assertEqual(got[0]["geom"], (2, 0))
+
+  @parameterized.parameters(False, True)
+  def test_captured_then_eager_collision(self, initially_enabled):
+    """Contacts remain correct after captured scratch is released and collision runs eagerly."""
+    xml = _card_pad_xml()
+    if not initially_enabled:
+      xml = xml.replace('<flag speculative="enable"/>', "")
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    if d.qpos.device.is_cpu:
+      self.skipTest("CUDA graph capture requires a CUDA device")
+    mjm.opt.enableflags |= int(mujoco.mjtEnableBit.mjENBL_SPECULATIVE)
+    m.opt.enableflags |= int(EnableBit.SPECULATIVE)
+    mjd.qvel[2] = -5.0
+    d.qvel.assign(mjd.qvel.astype(np.float32)[None, :])
+    mujoco.mj_fwdPosition(mjm, mjd)
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+
+    with wp.ScopedCapture() as capture:
+      mjw.collision(m, d)
+    for _ in range(2):
+      wp.capture_launch(capture.graph)
+      _assert_contact_parity(self, mjd, d)
+    del capture
+
+    _sync_state(mjm, mjd, m, d)
+    _assert_contact_parity(self, mjd, d)
 
   @parameterized.named_parameters(
     ("normal", "normal"),
