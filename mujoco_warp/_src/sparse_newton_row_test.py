@@ -13,6 +13,8 @@
 # limitations under the License.
 # ==============================================================================
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import pytest
@@ -56,6 +58,16 @@ def _native_forward(mjm, qvel, qpos=None):
   return data
 
 
+def _dense_forward(mjm, model, qvel, qpos=None):
+  data = mjw.make_data(mjm, nconmax=4, njmax=16, njmax_nnz=128)
+  data.qvel.assign(np.asarray(qvel, dtype=np.float32).reshape(1, -1))
+  if qpos is not None:
+    data.qpos.assign(np.asarray(qpos, dtype=np.float32).reshape(1, -1))
+  with mock.patch.object(sparse_newton_cusolver, "use_row_newton", return_value=False):
+    mjw.forward(model, data)
+  return data
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 def test_newton_dispatch_solves_and_reports_row_overflow(device):
   if device.startswith("cuda") and not wp.is_cuda_available():
@@ -64,25 +76,29 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
     # The small multi-world model must use the v4 blocked solver, with independent states.
     small = _model(2)
     velocities = np.array([[0.15, -0.1], [-0.08, 0.2]], dtype=np.float32)
-    references = [_native_forward(small, velocity) for velocity in velocities]
+    native_references = [_native_forward(small, velocity) for velocity in velocities]
     sm = mjw.put_model(small)
+    references = [_dense_forward(small, sm, velocity) for velocity in velocities]
     sd = mjw.make_data(small, nworld=2, nconmax=4, njmax=16, njmax_nnz=128)
     sd.qvel.assign(velocities)
     assert not sparse_newton_cusolver.use_row_newton(sm, sd)
     assert solver.create_solver_context(sm, sd).h.shape[1] > 0
     mjw.forward(sm, sd)
     for world, reference in enumerate(references):
-      np.testing.assert_allclose(sd.qacc.numpy()[world], reference.qacc, atol=3e-3, rtol=3e-3)
-      np.testing.assert_allclose(sd.qfrc_constraint.numpy()[world], reference.qfrc_constraint, atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(sd.qacc.numpy()[world], reference.qacc.numpy()[0], atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(sd.qfrc_constraint.numpy()[world], reference.qfrc_constraint.numpy()[0], atol=3e-3, rtol=3e-3)
+      assert sd.nefc.numpy()[world] == native_references[world].nefc
     assert not np.any(sd.overflow.numpy())
 
     # A genuine 1024-DOF, single-world model takes the row path and solves both contacts.
     large = _model(1024)
     velocity = np.zeros(large.nv, dtype=np.float32)
     velocity[:2] = velocities[0]
-    reference = _native_forward(large, velocity)
-    assert reference.nefc > 3
+    native = _native_forward(large, velocity)
+    assert native.nefc > 3
     model = mjw.put_model(large)
+    reference = _dense_forward(large, model, velocity)
+    assert reference.nefc.numpy()[0] == native.nefc
     data = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128)
     data.qvel.assign(velocity.reshape(1, -1))
     assert data.newton_row_capacity == data.njmax
@@ -92,9 +108,9 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
     assert first.h.shape[1] == 0
     assert first.sparse_gram is second.sparse_gram
     mjw.forward(model, data)
-    np.testing.assert_allclose(data.qacc.numpy()[0], reference.qacc, atol=3e-3, rtol=3e-3)
-    np.testing.assert_allclose(data.qfrc_constraint.numpy()[0], reference.qfrc_constraint, atol=3e-3, rtol=3e-3)
-    assert data.nefc.numpy()[0] == reference.nefc
+    np.testing.assert_allclose(data.qacc.numpy()[0], reference.qacc.numpy()[0], atol=3e-3, rtol=3e-3)
+    np.testing.assert_allclose(data.qfrc_constraint.numpy()[0], reference.qfrc_constraint.numpy()[0], atol=3e-3, rtol=3e-3)
+    assert data.nefc.numpy()[0] == native.nefc
     assert not np.any(data.overflow.numpy())
     multiple = mjw.make_data(large, nworld=2, nconmax=4, njmax=16, njmax_nnz=128)
     assert not sparse_newton_cusolver.use_row_newton(model, multiple)
@@ -106,33 +122,33 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
       with wp.ScopedCapture() as capture:
         mjw.forward(model, captured)
       wp.capture_launch(capture.graph)
-      np.testing.assert_allclose(captured.qacc.numpy()[0], reference.qacc, atol=3e-3, rtol=3e-3)
-      np.testing.assert_allclose(captured.qfrc_constraint.numpy()[0], reference.qfrc_constraint, atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(captured.qacc.numpy()[0], reference.qacc.numpy()[0], atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(captured.qfrc_constraint.numpy()[0], reference.qfrc_constraint.numpy()[0], atol=3e-3, rtol=3e-3)
       assert not np.any(captured.overflow.numpy())
       next_qpos = np.zeros(large.nq, dtype=np.float32)
       next_qpos[0] = 0.005
       next_velocity = velocity.copy()
       next_velocity[0] = -0.12
-      next_reference = _native_forward(large, next_velocity, next_qpos)
+      next_reference = _dense_forward(large, model, next_velocity, next_qpos)
       captured.qpos.assign(next_qpos.reshape(1, -1))
       captured.qvel.assign(next_velocity.reshape(1, -1))
       wp.capture_launch(capture.graph)
-      np.testing.assert_allclose(captured.qacc.numpy()[0], next_reference.qacc, atol=3e-3, rtol=3e-3)
-      np.testing.assert_allclose(captured.qfrc_constraint.numpy()[0], next_reference.qfrc_constraint, atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(captured.qacc.numpy()[0], next_reference.qacc.numpy()[0], atol=3e-3, rtol=3e-3)
+      np.testing.assert_allclose(captured.qfrc_constraint.numpy()[0], next_reference.qfrc_constraint.numpy()[0], atol=3e-3, rtol=3e-3)
       assert not np.any(captured.overflow.numpy())
 
     # The exact active-row capacity must solve; one fewer row must stop with overflow.
-    exact = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128, newton_row_capacity=reference.nefc)
+    exact = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128, newton_row_capacity=native.nefc)
     exact.qvel.assign(velocity.reshape(1, -1))
     mjw.forward(model, exact)
-    np.testing.assert_allclose(exact.qacc.numpy()[0], reference.qacc, atol=3e-3, rtol=3e-3)
-    assert exact.nefc.numpy()[0] == reference.nefc
+    np.testing.assert_allclose(exact.qacc.numpy()[0], reference.qacc.numpy()[0], atol=3e-3, rtol=3e-3)
+    assert exact.nefc.numpy()[0] == native.nefc
     assert not np.any(exact.overflow.numpy())
-    limited = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128, newton_row_capacity=reference.nefc - 1)
+    limited = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128, newton_row_capacity=native.nefc - 1)
     assert sparse_newton_cusolver.use_row_newton(model, limited)
     limited.qvel.assign(velocity.reshape(1, -1))
     mjw.forward(model, limited)
-    assert limited.nefc.numpy()[0] == reference.nefc
+    assert limited.nefc.numpy()[0] == native.nefc
     assert limited.overflow.numpy()[0] & int(types.OverflowType.NEWTON_ROWS)
     assert limited.solver_niter.numpy()[0] == 0
     np.testing.assert_allclose(limited.qacc.numpy(), limited.qacc_smooth.numpy(), atol=1e-6, rtol=1e-6)
@@ -146,7 +162,7 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
     assert medium.newton_row_capacity == large.nv + 64
     override = mjw.make_data(large, nconmax=4, njmax=4100, njmax_nnz=128, newton_row_capacity=4100)
     assert override.newton_row_capacity == 4100
-    imported = mjw.put_data(large, reference, nconmax=4, njmax=4100, njmax_nnz=128)
+    imported = mjw.put_data(large, native, nconmax=4, njmax=4100, njmax_nnz=128)
     assert imported.newton_row_capacity == 4096
     over_4096 = _model(4100)
     default_limit = mjw.make_data(over_4096, nconmax=4, njmax=4100, njmax_nnz=128)
@@ -261,10 +277,11 @@ def test_row_newton_with_sleep_matches_awake_and_keeps_asleep_zero(device):
     velocity = np.zeros(mjm.nv, dtype=np.float32)
     velocity[0] = 0.15
     velocity[1] = -0.1
-    reference = _native_forward(mjm, velocity)
-    assert reference.nefc > 3
+    native = _native_forward(mjm, velocity)
+    assert native.nefc > 3
 
     m = mjw.put_model(mjm)
+    reference = _dense_forward(mjm, m, velocity)
     d = mjw.make_data(mjm, nworld=1, nconmax=8, njmax=32, njmax_nnz=256)
     assert sparse_newton_cusolver.use_row_newton(m, d)
     assert solver.create_solver_context(m, d).h.shape[1] == 0
@@ -283,8 +300,8 @@ def test_row_newton_with_sleep_matches_awake_and_keeps_asleep_zero(device):
     tree_awake = d.tree_awake.numpy()[0]
     assert tree_awake[0] == 1 and tree_awake[1] == 1
     np.testing.assert_array_equal(tree_awake[2:], 0)
-    np.testing.assert_allclose(qacc[:2], reference.qacc[:2], atol=1e-4, rtol=1e-4)
-    np.testing.assert_allclose(qfrc[:2], reference.qfrc_constraint[:2], atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(qacc[:2], reference.qacc.numpy()[0, :2], atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(qfrc[:2], reference.qfrc_constraint.numpy()[0, :2], atol=1e-4, rtol=1e-4)
     np.testing.assert_array_equal(qacc[2:], 0.0)
     np.testing.assert_array_equal(qfrc[2:], 0.0)
     assert not np.any(d.overflow.numpy())
