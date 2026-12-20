@@ -314,6 +314,111 @@ class SmoothTest(parameterized.TestCase):
       _assert_eq(d.mocap_pos.numpy()[i], mjd.mocap_pos, "mocap_pos")
       _assert_eq(d.mocap_quat.numpy()[i], mjd.mocap_quat, "mocap_quat")
 
+  def test_captured_sleeping_kinematics_matches_full_paths_after_edits(self):
+    """Sleep skips preserve full-path poses across wake, input edits, and output edits."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA captured sleeping kinematics")
+    with wp.ScopedDevice("cuda:0"):
+      xml = _TREE_XML.format(offset=150.0).replace(
+        "<mujoco>", '<mujoco><option><flag sleep="enable"/></option>', 1,
+      )
+      mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+      reference = mjw.make_data(mjm, nworld=2)
+      reference._kinematics_workspace = None
+      qpos = d.qpos.numpy()
+      reference.qpos.assign(qpos)
+      awake = np.ones((2, mjm.ntree), dtype=np.int32)
+      self.assertGreaterEqual(mjm.ntree, 2)
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      smooth.kinematics1(m, d)
+      smooth.kinematics1(m, reference)
+      with wp.ScopedCapture() as capture:
+        smooth.kinematics1(m, d)
+
+      def check():
+        wp.capture_launch(capture.graph)
+        smooth.kinematics1(m, reference)
+        for name in ("xpos", "xquat", "xpos64", "xanchor", "xaxis", "xanchor64"):
+          actual = getattr(d, name).numpy()
+          expected = getattr(reference, name).numpy()
+          np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8), err_msg=name)
+
+      check()
+      awake[0, 0] = 0
+      awake[1, 1] = 0
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      check()
+
+      qpos[0, 0] += np.float32(0.001)
+      d.qpos.assign(qpos)
+      reference.qpos.assign(qpos)
+      check()
+
+      body_pos = m.body_pos.numpy()
+      body_pos[0, 1, 0] += np.float32(0.015)
+      m.body_pos.assign(body_pos)
+      check()
+
+      xpos = d.xpos.numpy()
+      xpos[0, 1, 0] += np.float32(1.0)
+      d.xpos.assign(xpos)
+      reference.xpos.assign(xpos)
+      check()
+
+      awake[:] = 1
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      check()
+
+  def test_captured_sleeping_kinematics_tracks_mocap_motion(self):
+    """A moved mocap parent still updates sleeping descendants in each world."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA captured sleeping kinematics")
+    with wp.ScopedDevice("cuda:0"):
+      xml = _TREE_XML.format(offset=150.0).replace(
+        "<mujoco>", '<mujoco><option><flag sleep="enable"/></option>', 1,
+      ).replace(
+        "</worldbody>",
+        '''<body name="mocap_root" mocap="true">
+             <body name="mocap_child" pos="1 0 0">
+               <joint type="hinge"/><geom size=".05"/>
+             </body>
+           </body></worldbody>''',
+        1,
+      )
+      mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+      reference = mjw.make_data(mjm, nworld=2)
+      reference._kinematics_workspace = None
+      reference.qpos.assign(d.qpos.numpy())
+      reference.mocap_pos.assign(d.mocap_pos.numpy())
+      reference.mocap_quat.assign(d.mocap_quat.numpy())
+      awake = np.ones((2, mjm.ntree), dtype=np.int32)
+      tree = int(mjm.body_treeid[mjm.body("mocap_child").id])
+      self.assertGreaterEqual(tree, 0)
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      smooth.kinematics1(m, d)
+      smooth.kinematics1(m, reference)
+      with wp.ScopedCapture() as capture:
+        smooth.kinematics1(m, d)
+
+      awake[0, tree] = 0
+      d.tree_awake.assign(awake)
+      reference.tree_awake.assign(awake)
+      for offset in (0.0, 0.3, 0.3, -0.2):
+        pos = d.mocap_pos.numpy()
+        pos[0, 0, 0] = offset
+        d.mocap_pos.assign(pos)
+        reference.mocap_pos.assign(pos)
+        wp.capture_launch(capture.graph)
+        smooth.kinematics1(m, reference)
+        for name in ("xpos", "xquat", "xpos64", "xanchor", "xaxis", "xanchor64"):
+          actual = getattr(d, name).numpy()
+          expected = getattr(reference, name).numpy()
+          np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8), err_msg=name)
+
   @parameterized.parameters(1, 2)
   def test_kinematics_phases(self, nworld):
     """Tests kinematics1 and kinematics2 phases."""
@@ -524,6 +629,79 @@ class SmoothTest(parameterized.TestCase):
     _assert_eq(d.crb.numpy()[0], mjd.crb, "crb")
 
     _assert_eq(d.M.numpy()[0], mjd.M, "M")
+
+  def test_mass_solve_preserves_small_parent_inertia(self):
+    """A small parent inertia must not disappear into a heavy child during assembly."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete"/>
+      <worldbody>
+        <body>
+          <inertial pos="0 0 0" mass="1" diaginertia="1e-9 1e-9 1e-9"/>
+          <joint type="hinge" axis="0 0 1"/>
+          <body>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <joint type="hinge" axis="0 0 1"/>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mjw.crb(m, d)
+    mjw.factor_m(m, d)
+    rhs = wp.array([[1.0, 0.0]], dtype=float)
+    result = wp.zeros_like(rhs)
+    mjw.solve_m(m, d, result, rhs)
+    expected = np.zeros((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, np.array([[1.0, 0.0]]))
+    np.testing.assert_allclose(result.numpy(), expected, rtol=1e-5)
+
+  def test_joint_and_tendon_actuator_armature_retain_small_terms(self):
+    """Accumulate batched actuator and tendon armature before rounding the public mass."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete"/>
+      <worldbody>
+        <body>
+          <inertial pos="0 0 0" mass="1" diaginertia="1e-9 1e-9 1e-9"/>
+          <joint name="j" armature="1e-9"/>
+        </body>
+      </worldbody>
+      <tendon><fixed name="t" armature="1e-9"><joint joint="j" coef="1"/></fixed></tendon>
+      <actuator>
+        <motor joint="j" armature="1"/>
+        <motor joint="j" armature="1e-9"/>
+        <motor tendon="t" armature="2"/>
+        <motor tendon="t" armature="1e-9"/>
+      </actuator>
+    </mujoco>
+    """
+    _, mjd, m, d = test_data.fixture(xml=xml, nworld=2)
+    mjw.crb(m, d)
+    mjw._src.smooth.tendon_armature(m, d)
+    actual = d.M64.numpy()
+    for w in range(d.nworld):
+      np.testing.assert_allclose(actual[w], mjd.M, rtol=0, atol=1e-14)
+    self.assertGreater(actual[0, 0] - float(d.M.numpy()[0, 0]), 4e-9)
+
+  def test_mass_solve_compact_free_body(self):
+    """The compact free-joint rows must each retain their own diagonal."""
+    xml = """
+    <mujoco><option integrator="discrete"/><worldbody><body>
+      <freejoint/><geom type="sphere" size=".1" mass=".15"/>
+    </body></worldbody></mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mjw.crb(m, d)
+    mjw.factor_m(m, d)
+    values = np.array([[1., 2., 3., 4., 5., 6.]])
+    rhs = wp.array(values.astype(np.float32), dtype=float)
+    result = wp.zeros_like(rhs)
+    mjw.solve_m(m, d, result, rhs)
+    expected = np.zeros((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, values)
+    np.testing.assert_allclose(result.numpy(), expected, rtol=1e-5)
 
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_factor_m(self, jacobian):
@@ -1928,6 +2106,33 @@ class SmoothTest(parameterized.TestCase):
     mjw.solve_m(m, d, res, d.qfrc_smooth)
     _assert_eq(res.numpy()[0], ref[0], "M \\ qfrc_smooth (mixed blocks)")
 
+  @parameterized.parameters(False, True)
+  def test_solve_m_tree_mask(self, deterministic):
+    def chain(n):
+      return '<body pos="0 0 .05"><joint/><geom size=".02"/>' * n + "</body>" * n
+
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco><default><joint armature="1"/></default><worldbody>
+        {chain(70)}{chain(7)}{chain(6)}
+      </worldbody></mujoco>
+      """,
+      nworld=2,
+    )
+    if deterministic:
+      m.opt.deterministic |= types.DeterminismType.ATOMICS
+    mjw.crb(m, d)
+    mjw.factor_m(m, d)
+    rhs = wp.ones((2, m.nv), dtype=float)
+    baseline = wp.empty_like(rhs)
+    masked = wp.empty_like(rhs)
+    mjw.solve_m(m, d, baseline, rhs)
+    active = np.array([[1, 0, 1], [0, 1, 0]], dtype=np.int32)
+    mjw.solve_m(m, d, masked, rhs, tree_active=wp.array(active, dtype=int))
+    expected = baseline.numpy()
+    expected[active[:, m.dof_treeid.numpy()] == 0] = 0
+    np.testing.assert_allclose(masked.numpy(), expected, rtol=1e-6, atol=1e-6)
+
   @parameterized.product(nworld=(1, 2), mode=("separate", "combined", "deterministic", "all_sparse", "wide"))
   def test_sparse_factor_sleep(self, nworld, mode):
     def chain(n):
@@ -2628,6 +2833,153 @@ class SmoothTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(dense_moments[0], dense_moments[1]))
+
+  @parameterized.parameters((150.0, -40.0, -7.0), (1000.0, -500.0, 200.0))
+  def test_translation_invariance_far_offset(self, ox: float, oy: float, oz: float):
+    """Articulated slender chains far from origin match origin without float32 cancellation."""
+    def _build_chain(x: float, y: float, z: float) -> str:
+      links = []
+      depth = 12
+      for k in range(depth):
+        if k == 0:
+          links.append(f'<body name="b0" pos="{x} {y} {z}">')
+          links.append('  <geom type="capsule" size="0.005" fromto="0 0 0 0.1 0 0" density="800"/>')
+        else:
+          links.append(f'<body name="b{k}" pos="0.1 0 0">')
+          links.append(f'  <joint name="j{k}" type="hinge" axis="0 1 0" stiffness="1.0" damping="0.05"/>')
+          links.append('  <geom type="capsule" size="0.005" fromto="0 0 0 0.1 0 0" density="800"/>')
+      links.append('  <body name="tip_load" pos="0.1 0 0">')
+      links.append('    <joint type="hinge" axis="0 1 0" stiffness="0.5" damping="0.02"/>')
+      links.append('    <geom type="sphere" size="0.02" density="1000"/>')
+      links.append('  </body>')
+      for _ in range(depth):
+        links.append("</body>")
+      links.append(
+        f'<body name="arm" pos="{x} {y} {z}"><body name="anchor" pos="{0.1 * depth:.6f} 0 0"><geom type="sphere" size="0.01" mass="0.05" contype="0" conaffinity="0"/></body></body>'
+      )
+      body_xml = "\n".join(links)
+      return f"""
+      <mujoco>
+        <option timestep="0.002" integrator="discrete" gravity="0 0 -9.81" solver="Newton"/>
+        <worldbody>
+          {body_xml}
+        </worldbody>
+        <contact>
+          <exclude body1="b0" body2="b1"/>
+        </contact>
+        <equality>
+          <connect body1="b{depth - 1}" body2="anchor" anchor="0.1 0 0"/>
+        </equality>
+      </mujoco>
+      """
+
+    def _run(x: float, y: float, z: float):
+      xml = _build_chain(x, y, z)
+      mjm = mujoco.MjModel.from_xml_string(xml)
+      mjd = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd)
+      m = mjw.put_model(mjm)
+      d = mjw.make_data(mjm)
+      mjw.forward(m, d)
+      cinert0 = d.cinert.numpy()[0].copy()
+      cdof0 = d.cdof.numpy()[0].copy()
+      qfrc0 = d.qfrc_bias.numpy()[0].copy()
+      efc0 = d.efc.pos.numpy()[0, : d.nefc.numpy()[0]].copy()
+      for _ in range(100):
+        mjw.step(m, d)
+      return cinert0, cdof0, qfrc0, efc0, d.qpos.numpy()[0].copy(), mjm, mjd
+
+    c0, d0, b0, e0, q0, mjm0, mjd0 = _run(0.0, 0.0, 0.0)
+    c1, d1, b1, e1, q1, _, _ = _run(ox, oy, oz)
+
+    np.testing.assert_allclose(c1, c0, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(d1, d0, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(b1, b0, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(b1, mjd0.qfrc_bias, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(e1, e0, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(q1, q0, atol=1e-6, rtol=1e-6)
+
+  def test_com_pos_in_conditional_graph(self):
+    """com_pos (parallel _subtree_com_level) must not allocate inside wp.capture_if."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph conditional test requires CUDA")
+
+    # Build a 96-body tree so io._unary_chain_levels populates m.body_com_levels.
+    branches = []
+    for br in range(8):
+      seg = [f'<body name="b{br}_0" pos="{0.2 * br:.2f} 0 0"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size="0.02" mass="0.1"/>']
+      for k in range(1, 12):
+        seg.append(f'<body name="b{br}_{k}" pos="0 0 0.1"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size="0.02" mass="0.1"/>')
+      seg.extend(["</body>"] * 12)
+      branches.append("".join(seg))
+    xml = f"<mujoco><worldbody>{''.join(branches)}</worldbody></mujoco>"
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd)
+    self.assertTrue(bool(m.body_com_levels))
+
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+    ref = d.subtree_com.numpy()[0].copy()
+
+    cond = wp.array([1], dtype=int)
+    d.subtree_com.zero_()
+    with wp.ScopedCapture() as cap:
+      wp.capture_if(cond, mjw.com_pos, m=m, d=d)
+    wp.capture_launch(cap.graph)
+    wp.synchronize()
+    np.testing.assert_allclose(d.subtree_com.numpy()[0], ref, atol=1e-6, rtol=1e-6)
+
+  def test_fused_com_levels_match_unfused_after_state_changes(self):
+    """A captured single-block traversal preserves branching-level dependencies."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA fused CoM traversal")
+
+    def branch(depth):
+      if depth == 0:
+        return ""
+      children = branch(depth - 1) + branch(depth - 1)
+      return (
+        f'<body pos=".02 .01 .03"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size=".01" mass=".1"/>{children}</body>'
+      )
+
+    mjm = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{branch(6)}</worldbody></mujoco>")
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd)
+    self.assertGreater(len(m.body_com_levels), 1)
+    self.assertLessEqual(max(count for _, count in m.body_com_levels), 512)
+
+    with wp.ScopedCapture() as cap:
+      mjw.com_pos(m, d)
+
+    for scale in (0.1, -0.2):
+      d.qpos.assign(np.linspace(-scale, scale, mjm.nq, dtype=np.float32)[None, :])
+      mjw.kinematics(m, d)
+      for start, count in m.body_com_levels:
+        wp.launch(
+          smooth._subtree_com_level,
+          dim=(1, count),
+          inputs=[
+            start,
+            m.body_mass,
+            m.body_subtreemass,
+            m.body_child_ptr,
+            m.body_child,
+            m.body_com_group_ptr,
+            m.body_com_group_body,
+            d.xipos64,
+          ],
+          outputs=[d.subtree_mass64, d.subtree_com, d.subtree_com64],
+        )
+      expected = d.subtree_com64.numpy()[0, 1:].copy()
+      d.subtree_com64.fill_(wp.inf)
+      d.subtree_mass64.zero_()
+      wp.capture_launch(cap.graph)
+      np.testing.assert_array_equal(d.subtree_com64.numpy()[0, 1:], expected)
 
 
 if __name__ == "__main__":

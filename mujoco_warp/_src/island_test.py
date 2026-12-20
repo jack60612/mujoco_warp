@@ -426,6 +426,35 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     np.testing.assert_array_equal(tree_island[1], np.full(mjm.ntree, -1, dtype=np.int32))
     np.testing.assert_array_equal(d.efc.island.numpy()[0, : mjd.nefc], mjd.efc_island[: mjd.nefc])
 
+  def test_row_reachability_through_discrete_metric(self):
+    """A row reaches its metric component, not another row-free coupled component."""
+    bodies = "".join(
+      f'<body pos="{i * 0.5} 0 {0.08 if i == 0 else 1}">'
+      f'<freejoint/><geom size=".1"/><site name="s{i}"/></body>'
+      for i in range(4)
+    )
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody><geom type="plane" size="3 3 .1"/>{bodies}</worldbody>
+        <tendon>
+          <spatial damping="2"><site site="s0"/><site site="s1"/></spatial>
+          <spatial damping="2"><site site="s2"/><site site="s3"/></spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    qpos = d.qpos.numpy()
+    qpos[1, 2] = 1.0
+    d.qpos.assign(qpos)
+    mjwarp.fwd_position(m, d)
+    parent = wp.empty((d.nworld, m.ntree), dtype=int)
+    row_active = wp.empty((d.nworld, m.ntree), dtype=int)
+    island.direct_dsu(m, d, parent, row_active)
+    np.testing.assert_array_equal(row_active.numpy(), [[1, 1, 0, 0], [0, 0, 0, 0]])
+
   @parameterized.product(
     mode=("tendon", "slidercrank"),
     nworld=(1, 2),

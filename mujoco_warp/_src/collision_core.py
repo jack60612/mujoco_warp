@@ -39,6 +39,88 @@ def speculative_enabled(m: Model) -> bool:
   return bool(m.opt.enableflags & EnableBit.SPECULATIVE) and not bool(m.opt.disableflags & DisableBit.NATIVECCD)
 
 
+@wp.func
+def _bsearch_int32(arr: wp.array[int], key: int) -> bool:
+  lo = int(0)
+  hi = arr.shape[0] - 1
+  while lo <= hi:
+    mid = (lo + hi) >> 1
+    v = arr[mid]
+    if v == key:
+      return True
+    elif v < key:
+      lo = mid + 1
+    else:
+      hi = mid - 1
+  return False
+
+
+@wp.func
+def _bsearch_int64(arr: wp.array[wp.int64], key: wp.int64) -> int:
+  lo = int(0)
+  hi = arr.shape[0] - 1
+  while lo <= hi:
+    mid = (lo + hi) >> 1
+    v = arr[mid]
+    if v == key:
+      return mid
+    elif v < key:
+      lo = mid + 1
+    else:
+      hi = mid - 1
+  return -1
+
+
+@wp.func
+def _sap_filter_pair_contact(
+  g1: int,
+  g2: int,
+  filterparent: bool,
+  has_pairs: bool,
+  has_body_excludes: bool,
+  has_geom_excludes: bool,
+  body_parentid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  geom_bodyid: wp.array[int],
+  geom_contype: wp.array[int],
+  geom_conaffinity: wp.array[int],
+  exclude_signature: wp.array[int],
+  geom_exclude_signature: wp.array[wp.int64],
+  pair_signature: wp.array[wp.int64],
+  pair_signature_id: wp.array[int],
+) -> int:
+  lo = wp.min(g1, g2)
+  hi = wp.max(g1, g2)
+  key64 = (wp.int64(lo) << wp.int64(32)) | wp.int64(hi)
+  if has_pairs:
+    pos = _bsearch_int64(pair_signature, key64)
+    if pos >= 0:
+      return pair_signature_id[pos]
+
+  b1 = geom_bodyid[lo]
+  b2 = geom_bodyid[hi]
+  w1 = body_weldid[b1]
+  w2 = body_weldid[b2]
+  if w1 == w2:
+    return -2
+  if body_dofnum[w1] == 0 and body_dofnum[w2] == 0:
+    return -2
+  if filterparent and w1 != 0 and w2 != 0:
+    if w1 == body_weldid[body_parentid[w2]] or w2 == body_weldid[body_parentid[w1]]:
+      return -2
+  if ((geom_contype[lo] & geom_conaffinity[hi]) | (geom_contype[hi] & geom_conaffinity[lo])) == 0:
+    return -2
+  if has_body_excludes:
+    bkey = (wp.min(b1, b2) << 16) + wp.max(b1, b2)
+    if _bsearch_int32(exclude_signature, bkey):
+      return -2
+  if has_geom_excludes:
+    if _bsearch_int64(geom_exclude_signature, key64) >= 0:
+      return -2
+  return -1
+
+
 @wp.struct
 class Geom:
   """Geom properties for pairwise collision detection.
@@ -673,6 +755,8 @@ class CollisionContext:
   ncollision_inc: wp.array = None
   woke: wp.array = None
   awake_prev: wp.array = None
+  sap_sort_index: wp.array = None
+  sap_cumulative_sum: wp.array = None
   nsdf: wp.array = None
   sdf_collisionid: wp.array = None
   nccd: wp.array = None

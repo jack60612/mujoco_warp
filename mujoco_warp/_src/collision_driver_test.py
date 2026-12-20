@@ -1328,7 +1328,7 @@ class CollisionTest(parameterized.TestCase):
 
   def test_contact_exclude(self):
     """Tests contact exclude."""
-    _, _, m, _ = test_data.fixture(
+    mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
@@ -1353,6 +1353,15 @@ class CollisionTest(parameterized.TestCase):
     )
     self.assertEqual(m.nxn_geom_pair.numpy().shape[0], 3)
     np.testing.assert_equal(m.nxn_pairid.numpy()[:][:, 0], np.array([-2, -1, -1]))
+    mujoco.mj_collision(mjm, mjd)
+    mjw.kinematics(m, d)
+    mjw.collision(m, d)
+    self.assertEqual(mjd.ncon, 2)
+    self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
+    actual = {tuple(sorted(pair)) for pair in d.contact.geom.numpy()[:mjd.ncon]}
+    expected = {tuple(sorted(pair)) for pair in mjd.contact.geom[:mjd.ncon]}
+    self.assertEqual(actual, expected)
+    self.assertEqual(sum(m.geom_pair_type_count), 2)
 
   @parameterized.product(scale=[1.0, 0.001], sphere_pos=[(0, 0.15, 0), (1, 0.15, 0), (1.1, 0.1, 0), (0, 0.3, 0)])
   def test_sphere_capsule_scale(self, scale, sphere_pos):
@@ -3674,6 +3683,82 @@ class BoxBoxTest(parameterized.TestCase):
     self.assertGreater(sum(n > 1 for n in ncon), 10)
     self.assertGreater(sum(n == 1 for n in ncon), 10)
     self.assertGreater(sum(n == 0 for n in ncon), 10)
+
+  def test_geom_exclude_pairs_and_sparse_sap_match_nxn(self):
+    """Sparse SAP (ngeom >= 1000) and NXN enforce geom_exclude_pairs and explicit pair overrides identically."""
+    # Small model (NXN): 2 bodies x 2 overlapping spheres each; exclude only (g0, g2), keep (g1, g3).
+    small_xml = """
+    <mujoco>
+      <worldbody>
+        <body name="b0" pos="0 0 0">
+          <freejoint/>
+          <geom name="g0" type="sphere" size="0.2" pos="0 0 0"/>
+          <geom name="g1" type="sphere" size="0.2" pos="1 0 0"/>
+        </body>
+        <body name="b1" pos="0 0 0.1">
+          <freejoint/>
+          <geom name="g2" type="sphere" size="0.2" pos="0 0 0"/>
+          <geom name="g3" type="sphere" size="0.2" pos="1 0 0"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm_small = mujoco.MjModel.from_xml_string(small_xml)
+    mjd_small = mujoco.MjData(mjm_small)
+    mujoco.mj_forward(mjm_small, mjd_small)
+    m_small = mjw.put_model(mjm_small, geom_exclude_pairs=np.array([[0, 2]], dtype=np.int32))
+    d_small = mjw.put_data(mjm_small, mjd_small)
+    mjw.collision(m_small, d_small)
+    nacon = int(d_small.nacon.numpy()[0])
+    pairs = {tuple(sorted(map(int, row))) for row in d_small.contact.geom.numpy()[:nacon]}
+    self.assertEqual(pairs, {(1, 3)})
+
+    # Large model (ngeom >= 1000 -> sparse SAP with empty nxn_pairid): verify body exclude,
+    # geom_exclude_pairs, and explicit <pair> override match exact expectations.
+    filler = "".join(f'<geom type="sphere" size="0.01" pos="{10 + i * 0.05:.3f} 10 0"/>' for i in range(1000))
+    large_xml = f"""
+    <mujoco>
+      <worldbody>
+        {filler}
+        <body name="b0" pos="0 0 0">
+          <freejoint/>
+          <geom name="g0" type="sphere" size="0.2" pos="0 0 0"/>
+          <geom name="g1" type="sphere" size="0.2" pos="1 0 0"/>
+          <geom name="g2" type="sphere" size="0.2" pos="2 0 0"/>
+        </body>
+        <body name="b1" pos="0 0 0.1">
+          <freejoint/>
+          <geom name="g3" type="sphere" size="0.2" pos="0 0 0"/>
+          <geom name="g4" type="sphere" size="0.2" pos="1 0 0"/>
+          <geom name="g5" type="sphere" size="0.2" pos="2 0 0"/>
+        </body>
+        <body name="b2" pos="0 0 0.1">
+          <freejoint/>
+          <geom name="g6" type="sphere" size="0.2" pos="0 0 0"/>
+        </body>
+      </worldbody>
+      <contact>
+        <exclude body1="b0" body2="b2"/>
+        <pair geom1="g2" geom2="g5"/>
+      </contact>
+    </mujoco>
+    """
+    mjm_large = mujoco.MjModel.from_xml_string(large_xml)
+    mjd_large = mujoco.MjData(mjm_large)
+    mujoco.mj_forward(mjm_large, mjd_large)
+    g0, g1, g2, g3, g4, g5, g6 = (
+      mujoco.mj_name2id(mjm_large, mujoco.mjtObj.mjOBJ_GEOM, name)
+      for name in ("g0", "g1", "g2", "g3", "g4", "g5", "g6")
+    )
+    # Exclude (g0, g3) and (g2, g5); explicit <pair geom1="g2" geom2="g5"/> must still override.
+    m_large = mjw.put_model(mjm_large, geom_exclude_pairs=np.array([[g0, g3], [g2, g5]], dtype=np.int32))
+    self.assertEqual(m_large.opt.broadphase, mjw.BroadphaseType.SAP_SEGMENTED)
+    self.assertEqual(m_large.nxn_pairid.shape[0], 0)
+    d_large = mjw.put_data(mjm_large, mjd_large, nconmax=64, njmax=256)
+    mjw.collision(m_large, d_large)
+    nacon_l = int(d_large.nacon.numpy()[0])
+    pairs_l = {tuple(sorted(map(int, row))) for row in d_large.contact.geom.numpy()[:nacon_l]}
+    self.assertEqual(pairs_l, {(g1, g4), (g2, g5), (g3, g6)})
 
 
 if __name__ == "__main__":

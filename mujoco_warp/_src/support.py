@@ -914,6 +914,136 @@ def mul_m_indices(entry: wp.uint64):
   return wp.int32(entry), wp.int32(entry >> wp.uint64(32))
 
 
+@wp.func_native(snippet="""
+  float sum = value;
+#if defined(__CUDA_ARCH__)
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffffu, sum, offset);
+  }
+#endif
+  return sum;
+""")
+def _warp_sum_f32(value: float) -> float:
+  ...
+
+
+@cache_kernel
+def mul_m_warp_kernel(check_skip: bool, skip_sleeping: bool = False):
+  @wp.kernel(module="unique", grid_stride=False)
+  def _mul_m_warp(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    dof_treeid: wp.array[int],
+    # Data in:
+    M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    # Out:
+    res: wp.array2d[float],
+  ):
+    """Sparse matmul: one warp per DOF, coalesced gather + warp reduction."""
+    worldid, dofid, lane = wp.tid()
+
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+
+    if wp.static(skip_sleeping):
+      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+        if lane == 0:
+          res[worldid, dofid] = 0.0
+        return
+
+    acc = float(0.0)
+    start = M_mulm_rowadr[dofid]
+    end = M_mulm_rowadr[dofid + 1]
+    for k in range(start + lane, end, 32):
+      col, madr = mul_m_indices(M_mulm_entry[k])
+      acc += M_in[worldid, madr] * vec[worldid, col]
+
+    acc = _warp_sum_f32(acc)
+    if lane == 0:
+      res[worldid, dofid] = acc
+
+  return _mul_m_warp
+
+
+@wp.func_native(snippet="""
+  double sum = value;
+#if defined(__CUDA_ARCH__)
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffffu, sum, offset);
+  }
+#endif
+  return sum;
+""")
+def _warp_sum_f64(value: wp.float64) -> wp.float64:
+  ...
+
+
+@cache_kernel
+def mul_m64_warp_kernel(check_skip: bool, skip_sleeping: bool = False):
+  @wp.kernel(module="unique", grid_stride=False)
+  def _mul_m64_warp(
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    dof_treeid: wp.array[int],
+    M64_in: wp.array2d[wp.float64],
+    tree_awake_in: wp.array2d[int],
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    res64: wp.array2d[wp.float64],
+  ):
+    """Double-precision sparse matmul: one warp per DOF, deterministic warp reduction."""
+    worldid, dofid, lane = wp.tid()
+
+    if wp.static(check_skip):
+      if skip[worldid]:
+        return
+
+    if wp.static(skip_sleeping):
+      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+        if lane == 0:
+          res64[worldid, dofid] = wp.float64(0.0)
+        return
+
+    acc = wp.float64(0.0)
+    start = M_mulm_rowadr[dofid]
+    end = M_mulm_rowadr[dofid + 1]
+    for k in range(start + lane, end, 32):
+      col, madr = mul_m_indices(M_mulm_entry[k])
+      acc += M64_in[worldid, madr] * wp.float64(vec[worldid, col])
+
+    acc = _warp_sum_f64(acc)
+    if lane == 0:
+      res64[worldid, dofid] = acc
+
+  return _mul_m64_warp
+
+
+def mul_m64(
+  m: Model,
+  d: Data,
+  res64: wp.array2d[wp.float64],
+  vec: wp.array2d[float],
+  skip: Optional[wp.array] = None,
+  skip_sleeping: bool = False,
+):
+  """Double-precision M64 @ vec for sparse CUDA models."""
+  check_skip = skip is not None
+  skip = skip or wp.empty(0, dtype=bool)
+  wp.launch(
+    mul_m64_warp_kernel(check_skip, skip_sleeping),
+    dim=(d.nworld, m.nv, 32),
+    inputs=[m.M_mulm_rowadr, m.M_mulm_entry, m.dof_treeid, d.M64, d.tree_awake, vec, skip],
+    outputs=[res64],
+    block_dim=128,
+  )
+
+
 @cache_kernel
 def mul_m_kernel(check_skip: bool):
   @wp.kernel(module="unique", grid_stride=False)
@@ -984,6 +1114,7 @@ def mul_m(
   vec: wp.array2d[float],
   skip: Optional[wp.array] = None,
   M: Optional[wp.array] = None,
+  skip_sleeping: bool = False,
 ):
   """Multiply vectors by inertia matrix; optionally skip per world.
 
@@ -1008,6 +1139,14 @@ def mul_m(
       dim=(d.nworld, m.nv),
       inputs=[M, vec, skip],
       outputs=[res],
+    )
+  elif M.device.is_cuda and m.nv >= 128:
+    wp.launch(
+      mul_m_warp_kernel(check_skip, skip_sleeping),
+      dim=(d.nworld, m.nv, 32),
+      inputs=[m.M_mulm_rowadr, m.M_mulm_entry, m.dof_treeid, M, d.tree_awake, vec, skip],
+      outputs=[res],
+      block_dim=128,
     )
   else:
     wp.launch(
@@ -1317,6 +1456,32 @@ def _compute_jacr(cdof_clip: wp.spatial_vector, affect: int) -> wp.vec3:
 
 
 @wp.func
+def jac_dof_offset(
+  # Model:
+  dof_bodyid: wp.array[int],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  offset: wp.vec3,
+  bodyid: int,
+  dofid: int,
+  worldid: int,
+) -> Tuple[wp.vec3, wp.vec3]:
+  if body_isdofancestor[bodyid, dofid] == 0:
+    return wp.vec3(0.0), wp.vec3(0.0)
+
+  cdof = cdof_in[worldid, dofid]
+  cdof_ang = wp.spatial_top(cdof)
+  cdof_lin = wp.spatial_bottom(cdof)
+
+  jacp = cdof_lin + wp.cross(cdof_ang, offset)
+  jacr = cdof_ang
+
+  return jacp, jacr
+
+
+@wp.func
 def jac_dof(
   # Model:
   body_parentid: wp.array[int],
@@ -1336,15 +1501,7 @@ def jac_dof(
     return wp.vec3(0.0), wp.vec3(0.0)
 
   offset = point - wp.vec3(subtree_com_in[worldid, body_rootid[bodyid]])
-
-  cdof = cdof_in[worldid, dofid]
-  cdof_ang = wp.spatial_top(cdof)
-  cdof_lin = wp.spatial_bottom(cdof)
-
-  jacp = cdof_lin + wp.cross(cdof_ang, offset)
-  jacr = cdof_ang
-
-  return jacp, jacr
+  return jac_dof_offset(dof_bodyid, body_isdofancestor, cdof_in, offset, bodyid, dofid, worldid)
 
 
 @cache_kernel
@@ -1427,31 +1584,25 @@ def jac(
 
 
 @wp.func
-def jac_dot_dof(
+def jac_dot_dof_offset(
   # Model:
-  body_parentid: wp.array[int],
-  body_rootid: wp.array[int],
   jnt_type: wp.array[int],
   jnt_dofadr: wp.array[int],
   dof_bodyid: wp.array[int],
   dof_jntid: wp.array[int],
   body_isdofancestor: wp.array2d[int],
   # Data in:
-  subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
   cvel_in: wp.array2d[wp.spatial_vector],
   cdof_dot_in: wp.array2d[wp.spatial_vector],
   # In:
-  point: wp.vec3,
+  offset: wp.vec3,
   bodyid: int,
   dofid: int,
   worldid: int,
 ) -> Tuple[wp.vec3, wp.vec3]:
   if body_isdofancestor[bodyid, dofid] == 0:
     return wp.vec3(0.0), wp.vec3(0.0)
-
-  com = subtree_com_in[worldid, body_rootid[bodyid]]
-  offset = point - com
 
   # transform spatial
   cvel = cvel_in[worldid, bodyid]
@@ -1484,6 +1635,37 @@ def jac_dot_dof(
   jacr = cdof_dot_ang
 
   return jacp, jacr
+
+
+@wp.func
+def jac_dot_dof(
+  # Model:
+  body_parentid: wp.array[int],
+  body_rootid: wp.array[int],
+  jnt_type: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  dof_bodyid: wp.array[int],
+  dof_jntid: wp.array[int],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  cvel_in: wp.array2d[wp.spatial_vector],
+  cdof_dot_in: wp.array2d[wp.spatial_vector],
+  # In:
+  point: wp.vec3,
+  bodyid: int,
+  dofid: int,
+  worldid: int,
+) -> Tuple[wp.vec3, wp.vec3]:
+  if body_isdofancestor[bodyid, dofid] == 0:
+    return wp.vec3(0.0), wp.vec3(0.0)
+
+  com = subtree_com_in[worldid, body_rootid[bodyid]]
+  offset = point - com
+  return jac_dot_dof_offset(
+    jnt_type, jnt_dofadr, dof_bodyid, dof_jntid, body_isdofancestor, cdof_in, cvel_in, cdof_dot_in, offset, bodyid, dofid, worldid
+  )
 
 
 def get_state(m: Model, d: Data, state: wp.array2d[float], sig: int, active: Optional[wp.array] = None):

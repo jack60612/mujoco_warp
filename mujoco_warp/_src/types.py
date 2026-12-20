@@ -72,6 +72,7 @@ class BlockDim:
     convex_ccd: convex CCD kernel block dimension (collision_convex)
     flex_fps: flex contact FPS block dimension (collision_flex)
     island_dsu: island discovery DSU block dimension (island)
+    actuator_velocity: actuator velocity block dimension (forward)
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
     energy_vel_kinetic: energy velocity kinetic block dimension (sensor)
@@ -108,6 +109,8 @@ class BlockDim:
   flex_fps: int = 256
   # island
   island_dsu: int = 32
+  # forward
+  actuator_velocity: int = 32
   # ray
   ray: int = 64
   # sensor
@@ -119,7 +122,7 @@ class BlockDim:
   cholesky_solve: int = 64
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
-  solve_LD_sparse_fused: int = 128
+  solve_LD_sparse_fused: int = 512
   # solver
   update_gradient_cholesky: int = 32
   update_gradient_cholesky_blocked: int = 32
@@ -189,7 +192,9 @@ class OverflowType(enum.IntFlag):
     ITERATIONS: solver iteration limit reached
     LS_ITERATIONS: linesearch iteration limit reached
     TACTILE: tactile sensor collision pair overflow
-    BADQACC: bad number in qacc (NaN, Inf, or |qacc| > MJ_MAXVAL)
+    BADQACC: bad number in integrated acceleration (NaN, Inf, or |qacc| > MJ_MAXVAL)
+    NEWTON_REFINEMENT: sparse Newton factorization or refinement failed
+    NEWTON_ROWS: sparse Newton row workspace capacity exceeded
     ALL: all overflows
   """
 
@@ -207,6 +212,8 @@ class OverflowType(enum.IntFlag):
   LS_ITERATIONS = 1 << 10
   TACTILE = 1 << 11
   BADQACC = 1 << 12
+  NEWTON_REFINEMENT = 1 << 13
+  NEWTON_ROWS = 1 << 14
   ALL = (
     NEFC
     | NJMAX_NNZ
@@ -221,6 +228,8 @@ class OverflowType(enum.IntFlag):
     | LS_ITERATIONS
     | TACTILE
     | BADQACC
+    | NEWTON_REFINEMENT
+    | NEWTON_ROWS
   )
 
 
@@ -1025,6 +1034,7 @@ vec5 = vec5f
 vec6 = vec6f
 vec8 = vec8f
 vec10 = vec10f
+vec10d = wp.types.vector(length=10, dtype=wp.float64)
 vec11 = vec11f
 vec12 = vec12f
 vec16 = vec16f
@@ -1708,6 +1718,12 @@ class Model:
     block_dim: block dim options
     body_tree: list of body ids by tree level
     body_subtreenum: number of bodies in subtree, including self (nbody,)
+    body_child_ptr: child start offset per body in body_child     (nbody + 1,)
+    body_child: direct child body ids excluding world body 0     (nbody - 1,)
+    body_com_group_ptr: group start offset in body_com_group_body
+    body_com_group_body: unary-chain body ids for bottom-up CoM reduction
+    body_com_levels: (group_start, group_count) per topological level
+    body_com_level_offsets: offsets of those levels for a fused device traversal
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
     mocap_bodyid: id of body for mocap                       (nmocap,)
@@ -1720,12 +1736,13 @@ class Model:
     jnt_limited_ball_adr: limited/ball jntadr
     body_isdofancestor: precomputed mask of which DOFs affect each body
     nxn_geom_pair: collision pair geom ids [-2, ngeom-1]
-    nxn_geom_pair_filtered: valid collision pair geom ids
-                            [-1, ngeom - 1]
+    nxn_filtered_index: indices of included pairs in the full collision pair tables
     nxn_pairid: contact pair id, -1 if not predefined,
                   -2 if skipped
                 collision id, else -1
-    nxn_pairid_filtered: active subset of nxn_pairid
+    geom_exclude_signature: sorted unordered (g1 << 32) | g2 geom pairs excluded from automatic contacts
+    pair_signature: sorted unordered (g1 << 32) | g2 keys for explicit contact pairs
+    pair_signature_id: pair index in [0, npair) matching pair_signature
     geom_pair_type_count: count of max number of each
                           potential collision
     geom_plugin_index: geom index in plugin array            (ngeom,)
@@ -1789,6 +1806,11 @@ class Model:
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
     qLD_level_offsets: tuple of start offsets for each level
+    efm_qH_coupled: whether the discrete metric has a static coupled factor layout
+    efm_qH_maxrow: bound on a constraint row's factor forward-solve support
+    ten_J_pair_madr: native mass addresses with tendon products
+    ten_J_pair_adr: offsets of tendon products for each mass address
+    ten_J_pair: (tendon, row Jacobian address, column Jacobian address) triples
     M_elemid: (row, col) -> CSR madr addresses; -1 if not a chain ancestor
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
@@ -2322,6 +2344,12 @@ class Model:
   block_dim: BlockDim
   body_tree: tuple[array("nbody", int), ...]
   body_subtreenum: array("nbody", int)
+  body_child_ptr: array("nbody_plus_1", int)
+  body_child: array("nbody_child", int)
+  body_com_group_ptr: array("nbody_com_group_ptr", int)
+  body_com_group_body: array("nbody_com_group_body", int)
+  body_com_levels: tuple[tuple[int, int], ...]
+  body_com_level_offsets: array("nbody_com_level_offsets", int)
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
   mocap_bodyid: array("nmocap", int)
@@ -2334,9 +2362,11 @@ class Model:
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
   body_isdofancestor: array("nbody", "nv_pad", int)
   nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
-  nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
+  nxn_filtered_index: array("nnxn_geom_pair_filtered", int)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
-  nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
+  geom_exclude_signature: array("ngeom_exclude", wp.int64)
+  pair_signature: array("npair", wp.int64)
+  pair_signature_id: array("npair", int)
   geom_pair_type_count: tuple[int, ...]
   geom_plugin_index: array("ngeom", int)
   eq_connect_adr: array("neq_connect", int)
@@ -2394,7 +2424,33 @@ class Model:
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
   qLD_level_offsets: array("nqLD_level_offsets", int)
-  M_elemid: array("nv", "nv", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
+  ten_J_pair_madr: array("nten_J_pair_madr", int)
+  ten_J_pair_adr: array("nten_J_pair_adr", int)
+  ten_J_pair: array("nten_J_pair", wp.vec3i)
+  efm_qH_coupled: bool
+  efm_qH_maxrow: int
+  efm_qH_rownnz: array("nv", int)
+  efm_qH_rowadr: array("nv", int)
+  efm_qH_colind: array("nefm_qH", int)
+  efm_qH_madr: array("nefm_qH", int)
+  efm_qH_ten_adr: array("nefm_qH_plus_1", int)
+  efm_qH_ten_pair: array("nefm_qH_ten_pair", wp.vec3i)
+  efm_qH_act_adr: array("nefm_qH_plus_1", int)
+  efm_qH_act_pair: array("nefm_qH_act_pair", wp.vec3i)
+  efm_qH_all_updates: array("nefm_qH_all_updates", wp.vec3i)
+  efm_qH_level_offsets: array("nefm_qH_level_offsets", int)
+  efm_qH_factor_elem: array("nefm_qH_factor_elem", wp.vec4i)
+  efm_qH_factor_elem_offsets: array("nefm_qH_level_offsets", int)
+  efm_qH_level_offsets_host: tuple[int, ...]
+  efm_qH_factor_elem_offsets_host: tuple[int, ...]
+  efm_inverse_groups: array("nefm_inverse_groups", wp.vec3i)
+  efm_inverse_colptr: array("nefm_inverse_colptr", int)
+  efm_inverse_colrow: array("nefm_inverse", int)
+  efm_inverse_perm: array("nefm_inverse", int)
+  efm_inverse_same_tree_col: array("nv", int)
+  efm_inverse_offsets_host: tuple[int, ...]
+  efm_inverse_same_tree: bool
+  M_elemid: array("nM_elemid", "nM_elemid", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
@@ -2675,6 +2731,20 @@ class Data:
     cacc: com-based acceleration                                (nworld, nbody, 6)
     cfrc_int: com-based interaction force with parent           (nworld, nbody, 6)
     cfrc_ext: com-based external force on body                  (nworld, nbody, 6)
+    xpos64: double-precision body frame Cartesian position      (nworld, nbody, 3)
+    xipos64: double-precision body CoM Cartesian position       (nworld, nbody, 3)
+    xanchor64: double-precision joint anchor position           (nworld, njnt, 3)
+    site_xpos64: double-precision site Cartesian position       (nworld, nsite, 3)
+    subtree_com64: double-precision subtree CoM position        (nworld, nbody, 3)
+    subtree_mass64: double-precision subtree mass scratch       (nworld, nbody)
+    crb64: double-precision composite inertia                    (nworld, nbody, 10)
+    M64, qH64: double-precision mass and modified mass matrices (nworld, nC)
+    qLD64, qHLD64: double-precision packed mass factors         (nworld, qld_total)
+    qLDiagInv64, qHDiagInv64: reciprocal factor diagonals       (nworld, nv)
+    solve_m64_rhs, solve_m64_x: double-precision solve scratch (nworld, nv)
+    efm_qH64, efm_qHLD64: coupled metric and its factor         (nworld, nefm_qH)
+    efm_qHDiagInv64: reciprocal coupled-factor diagonal          (nworld, nv if coupled else 0)
+    efm_inverse64: inverse of a chain-closed coupled factor     (nworld, nefm_inverse_data)
     efm_c: smooth-force shift h*K*qvel                          (nworld, nv)
     efm_diag: effective-metric diagonal h*D + h^2*K             (nworld, nv)
     efm_fluid: fluid drag blocks in M's sparsity pattern        (nworld, nC)
@@ -2719,6 +2789,7 @@ class Data:
     naconmax: maximum number of contacts (shared across all worlds)
     naccdmax: maximum number of contacts for CCD (all worlds)
     njmax: maximum number of constraints per world
+    newton_row_capacity: sparse Newton workspace rows per world
     nvmax: capacity for compacted active DOFs per world
     nvmax_pad: nvmax rounded up to the nearest multiple of TILE_SIZE_JTDAJ_DENSE
     njmax_pad: njmax rounded up to the nearest multiple of TILE_SIZE_JTDAJ
@@ -2731,6 +2802,8 @@ class Data:
     overflow: overflow bitmask (OverflowType)                   (nworld,)
     face_xpos: cartesian flex face positions                    (nworld, nflexface, 9, 3)
     face_quat: cartesian flex face orientations                 (nworld, nflexface, 4)
+    qacc_constraint: previous discrete step's qacc - qacc_smooth, used to warm start
+                     the next discrete solve                    (nworld, nv)
     flex_rod_chain_ok: whether 1D rod DER chain succeeded       (nworld, nflex)
     flex_rodhinge_g: 1D rod hinge kb-space gradient             (nworld, nflexrodhinge, 3)
     flex_rodhinge_Wk: 1D rod hinge kb-space stiffness weight    (nworld, nflexrodhinge, 3, 3)
@@ -2818,6 +2891,25 @@ class Data:
   M: array("nworld", "nC", float)
   qLD: array("nworld", "qld_total", float)
   qLDiagInv: array("nworld", "nv", float)
+  xpos64: array("nworld", "nbody", wp.vec3d)
+  xipos64: array("nworld", "nbody", wp.vec3d)
+  xanchor64: array("nworld", "njnt", wp.vec3d)
+  site_xpos64: array("nworld", "nsite", wp.vec3d)
+  subtree_com64: array("nworld", "nbody", wp.vec3d)
+  subtree_mass64: array("nworld", "nbody", wp.float64)
+  crb64: array("nworld", "nbody", vec10d)
+  M64: array("nworld", "nC", wp.float64)
+  qLD64: array("nworld", "qld_total", wp.float64)
+  qLDiagInv64: array("nworld", "nv", wp.float64)
+  solve_m64_rhs: array("nworld", "nv", wp.float64)
+  solve_m64_x: array("nworld", "nv", wp.float64)
+  qH64: array("nworld", "nC", wp.float64)
+  qHLD64: array("nworld", "qld_total", wp.float64)
+  qHDiagInv64: array("nworld", "nv", wp.float64)
+  efm_qH64: array("nworld", "nefm_qH", wp.float64)
+  efm_qHLD64: array("nworld", "nefm_qH", wp.float64)
+  efm_qHDiagInv64: array("nworld", "nefm_qH_nv", wp.float64)
+  efm_inverse64: array("nworld", "nefm_inverse_data", wp.float64)
   tree_awake: array("nworld", "ntree", int)
   body_awake: array("nworld", "nbody", int)
   body_awake_ind: array("nworld", "nbody", int)
@@ -2892,6 +2984,7 @@ class Data:
   naconmax: int
   naccdmax: int
   njmax: int
+  newton_row_capacity: int
   nvmax: int
   nvmax_pad: int
   njmax_pad: int
@@ -2904,6 +2997,7 @@ class Data:
   overflow: array("nworld", int)
   face_xpos: array("nworld", "nflexface", 9, wp.vec3)
   face_quat: array("nworld", "nflexface", wp.quat)
+  qacc_constraint: array("nworld", "nv", float)
   flex_rod_chain_ok: array("nworld", "nflex", bool)
   flex_rodhinge_g: array("nworld", "nflexrodhinge", wp.vec3)
   flex_rodhinge_Wk: array("nworld", "nflexrodhinge", wp.mat33)

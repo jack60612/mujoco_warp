@@ -1055,6 +1055,52 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     self.assertEqual(len(got), 1)
     self.assertEqual(got[0]["geom"], (2, 0))
 
+  @parameterized.named_parameters(
+    ("normal", "normal"),
+    ("body_exclude", "body_exclude"),
+    ("geom_exclude", "geom_exclude"),
+    ("explicit_override", "explicit_override"),
+  )
+  def test_sparse_sap_occlusion_filters(self, mode):
+    """Sparse SAP applies the same pair filtering to the speculative occlusion ray."""
+    filler = "".join(
+      f'<geom type="sphere" size="0.01" contype="0" conaffinity="0" pos="{10 + i * 0.05:.3f} 10 0"/>'
+      for i in range(997)
+    )
+    body_exclude = '<exclude body1="ball" body2="shield"/>' if mode == "body_exclude" else ""
+    explicit = '<pair geom1="ball_geom" geom2="shield_geom"/>' if mode == "explicit_override" else ""
+    mjm = mujoco.MjModel.from_xml_string(
+      f"""
+      <mujoco>
+        <option timestep="0.01" gravity="0 0 0"><flag speculative="enable"/></option>
+        <worldbody>
+          {filler}
+          <geom name="far" type="box" size="1 1 0.02" pos="0 0 -0.15"/>
+          <body name="shield"><geom name="shield_geom" type="box" size="0.5 0.5 0.02"/></body>
+          <body name="ball" pos="0 0 0.25">
+            <freejoint/><geom name="ball_geom" size="0.03" mass="1"/>
+          </body>
+        </worldbody>
+        <contact>{body_exclude}{explicit}</contact>
+      </mujoco>
+      """
+    )
+    mjd = mujoco.MjData(mjm)
+    ball = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ball_geom")
+    shield = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "shield_geom")
+    far = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "far")
+    excludes = np.array([[ball, shield]], dtype=np.int32) if mode in ("geom_exclude", "explicit_override") else None
+    m = mjw.put_model(mjm, geom_exclude_pairs=excludes)
+    self.assertEqual(m.nxn_pairid.shape[0], 0)
+    d = mjw.put_data(mjm, mjd, nconmax=64, njmax=256)
+    mjd.qvel[2] = -60.0
+    _sync_state(mjm, mjd, m, d)
+    expected = (ball, far) if mode in ("geom_exclude", "body_exclude") else (ball, shield)
+    got = [tuple(sorted(contact["geom"])) for contact in _extract_world_contacts(d)]
+    self.assertEqual(got, [tuple(sorted(expected))])
+    if mode != "geom_exclude":
+      _assert_contact_parity(self, mjd, d)
+
   def test_ray_occlusion_weld_orthogonal_and_floor(self):
     """Test ray occlusion ignores same moving weld, orthogonal overhang, and supporting floor."""
     # Same moving weld: rotor hub does not self-occlude paddle hitting target fin

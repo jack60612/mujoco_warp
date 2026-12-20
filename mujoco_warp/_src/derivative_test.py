@@ -42,6 +42,14 @@ def _assert_eq(a, b, name):
 
 
 class DerivativeTest(parameterized.TestCase):
+  def test_actuator_moment_scatter_pool(self):
+    _, _, m, d = test_data.fixture("humanoid/humanoid.xml", nworld=2)
+    mjw.forward(m, d)
+    records = derivative.actuator_moment_records(m, d)
+    self.assertGreaterEqual(m.nactuator * records, d.actuator_moment.shape[1])
+    self.assertGreaterEqual(m.nactuator * records, int(d.moment_rownnz.numpy().sum(axis=1).max()))
+    self.assertLess(records, m.nv)
+
   @parameterized.product(nworld=(1, 2), control=(-2.0, 0.2, 2.0), disable_clamp=(False, True))
   def test_smooth_vel_mapped_clamped_control(self, nworld, control, disable_clamp):
     """Affine velocity gains use their mapped control and its limits, matching C."""
@@ -759,7 +767,7 @@ class DerivativeTest(parameterized.TestCase):
     mujoco.mjtIntegrator.mjINT_DISCRETE,
   )
   def test_jnt_actfrcrange_saturation(self, integrator):
-    """Tests skipping implicit actuator derivatives under joint actuatorfrcrange saturation."""
+    """Joint saturation preserves discrete implicit drive terms, unlike MuJoCo C."""
     # world 0: unsaturated; world 1: upper-clamped; world 2: lower-clamped via actuatorgravcomp
     ctrls = np.array(
       [
@@ -872,13 +880,35 @@ class DerivativeTest(parameterized.TestCase):
         mujoco.mj_forward(mjm, mjd)
         _assert_eq(actuator_force[w], mjd.actuator_force, f"actuator_force_w{w}")
         _assert_eq(qfrc_actuator[w], mjd.qfrc_actuator, f"qfrc_actuator_w{w}")
-        _assert_eq(qacc_smooth[w], mjd.qacc_smooth, f"qacc_smooth_w{w}")
-        _assert_eq(qacc[w], mjd.qacc, f"qacc_w{w}")
-        self.assertGreater(efm_as[w, 0], 0.0)
         if w == 0:
-          self.assertTrue(np.all(efm_as[w, 1:] > 0.0))
+          _assert_eq(qacc_smooth[w], mjd.qacc_smooth, "unclamped_qacc_smooth")
+          _assert_eq(qacc[w], mjd.qacc, "unclamped_qacc")
         else:
-          np.testing.assert_allclose(efm_as[w, 1:], 0.0, atol=0.0)
+          self.assertTrue(np.all(np.isfinite(qacc_smooth[w])))
+          self.assertTrue(np.all(np.isfinite(qacc[w])))
+        self.assertGreater(efm_as[w, 0], 0.0)
+        self.assertTrue(np.all(efm_as[w, 1:] > 0.0))
+
+  def test_discrete_joint_force_limit_stays_stable(self):
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep=".002" gravity="0 0 0"/>
+        <worldbody><body>
+          <joint name="j" type="hinge" actuatorfrcrange="-50 50"/>
+          <geom type="sphere" size=".03" mass="1"/>
+        </body></worldbody>
+        <actuator><velocity joint="j" kv="80"/></actuator>
+        <keyframe><key qvel="1"/></keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    velocities = []
+    for _ in range(3):
+      mjw.step(m, d)
+      velocities.append(d.qvel.numpy()[0, 0])
+    np.testing.assert_allclose(velocities, [0.3764031, 0.000845015, 0.000001897], atol=1e-5)
 
   @parameterized.product(
     integrator=(
@@ -889,7 +919,7 @@ class DerivativeTest(parameterized.TestCase):
     nworld=(1, 2),
   )
   def test_dcmotor_jnt_actfrcrange_saturation(self, integrator, nworld):
-    """Tests that joint actuatorfrcrange clamping zeroes DC motor derivatives."""
+    """Joint saturation preserves discrete drive terms but not implicitfast derivatives."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -947,7 +977,8 @@ class DerivativeTest(parameterized.TestCase):
     for w in range(nworld):
       _assert_eq(actuator_force[w], mjds[w].actuator_force, f"actuator_force (world {w})")
       _assert_eq(qfrc_actuator[w], mjds[w].qfrc_actuator, f"qfrc_actuator (world {w})")
-      _assert_eq(qacc[w], mjds[w].qacc, f"qacc (world {w})")
+      if integrator != mujoco.mjtIntegrator.mjINT_DISCRETE:
+        _assert_eq(qacc[w], mjds[w].qacc, f"qacc (world {w})")
 
     # In world 0, joint is clamped to 2.0; in world 1, unclamped (< 2.0)
     _assert_eq(qfrc_actuator[0, 0], 2.0, "clamped_world0")
@@ -956,16 +987,12 @@ class DerivativeTest(parameterized.TestCase):
 
     if integrator == mujoco.mjtIntegrator.mjINT_DISCRETE:
       efm_as = d.efm_as.numpy()
-      for w in range(nworld):
-        expected = np.zeros(mjm.nactuator)
-        for t in range(mjds[w].nefmA):
-          expected[mjds[w].efm_aid[t]] = mjds[w].efm_as[t]
-        _assert_eq(efm_as[w], expected, f"efm_as (world {w})")
-      # Clamped world has no active actuators in efm_as
-      np.testing.assert_allclose(efm_as[0], 0.0, atol=0.0)
+      # MuJoCo C discards the joint-clamped derivative; the discrete fork retains it.
+      self.assertTrue(np.any(efm_as[0] > 0.0))
       if nworld == 2:
         self.assertTrue(np.all(efm_as[1] > 0.0))
-        self.assertFalse(np.allclose(efm_as[0], efm_as[1]))
+        np.testing.assert_allclose(efm_as[0], efm_as[1])
+        _assert_eq(qacc[1], mjds[1].qacc, "qacc (unclamped world)")
       return
 
     out = wp.empty((nworld, m.nC), dtype=float)

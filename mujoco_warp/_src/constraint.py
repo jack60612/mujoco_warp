@@ -25,7 +25,10 @@ from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import SleepState
+from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
@@ -55,6 +58,16 @@ def _zero_constraint_counts(
   nefc_out[worldid] = 0
   efc_jtdaj_nblock_out[worldid] = 0
   efc_nnz_out[worldid] = 0
+
+
+@wp.func
+def _to_vec3d(v: wp.vec3) -> wp.vec3d:
+  return wp.vec3d(wp.float64(v[0]), wp.float64(v[1]), wp.float64(v[2]))
+
+
+@wp.func
+def _to_vec3(v: wp.vec3d) -> wp.vec3:
+  return wp.vec3(float(v[0]), float(v[1]), float(v[2]))
 
 
 @wp.func
@@ -321,8 +334,43 @@ def _reject_contact_efc(
     efc_id_out[worldid, efcid] = -1
 
 
+@wp.func
+def _tendon_is_awake(
+  body_treeid: wp.array[int],
+  jnt_bodyid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  site_bodyid: wp.array[int],
+  tendon_adr: wp.array[int],
+  tendon_num: wp.array[int],
+  wrap_type: wp.array[int],
+  wrap_objid: wp.array[int],
+  tree_awake_in: wp.array2d[int],
+  worldid: int,
+  tenid: int,
+) -> bool:
+  """Returns True if any tree in the tendon's wrap path is awake."""
+  if tenid < 0:
+    return False
+  adr = tendon_adr[tenid]
+  num = tendon_num[tenid]
+  for i in range(num):
+    idx = adr + i
+    t_type = wrap_type[idx]
+    t_objid = wrap_objid[idx]
+    t = int(-1)
+    if t_type == WrapType.JOINT:
+      t = body_treeid[jnt_bodyid[t_objid]]
+    elif t_type == WrapType.SITE:
+      t = body_treeid[site_bodyid[t_objid]]
+    elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER:
+      t = body_treeid[geom_bodyid[t_objid]]
+    if t >= 0 and tree_awake_in[worldid, t] == 1:
+      return True
+  return False
+
+
 @cache_kernel
-def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -353,10 +401,11 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
-    xpos_in: wp.array2d[wp.vec3],
+    body_awake_in: wp.array2d[int],
+    xpos64_in: wp.array2d[wp.vec3d],
     xquat_in: wp.array2d[wp.quat],
-    site_xpos_in: wp.array2d[wp.vec3],
-    subtree_com_in: wp.array2d[wp.vec3],
+    site_xpos64_in: wp.array2d[wp.vec3d],
+    subtree_com64_in: wp.array2d[wp.vec3d],
     cdof_in: wp.array2d[wp.spatial_vector],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
@@ -401,16 +450,24 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     if nsite > 0 and eq_objtype[eqid] == types.ObjType.SITE:
       body1 = site_bodyid[obj1id]
       body2 = site_bodyid[obj2id]
-      pos1 = site_xpos_in[worldid, obj1id]
-      pos2 = site_xpos_in[worldid, obj2id]
+      if wp.static(enable_sleep):
+        if body_awake_in[worldid, body1] != SleepState.AWAKE and body_awake_in[worldid, body2] != SleepState.AWAKE:
+          return
+      pos1_64 = site_xpos64_in[worldid, obj1id]
+      pos2_64 = site_xpos64_in[worldid, obj2id]
     else:
       body1 = obj1id
       body2 = obj2id
-      pos1 = xpos_in[worldid, body1] + math.quat_to_mat(xquat_in[worldid, body1]) @ anchor1
-      pos2 = xpos_in[worldid, body2] + math.quat_to_mat(xquat_in[worldid, body2]) @ anchor2
+      if wp.static(enable_sleep):
+        if body_awake_in[worldid, body1] != SleepState.AWAKE and body_awake_in[worldid, body2] != SleepState.AWAKE:
+          return
+      pos1_64 = xpos64_in[worldid, body1] + _to_vec3d(math.quat_to_mat(xquat_in[worldid, body1]) @ anchor1)
+      pos2_64 = xpos64_in[worldid, body2] + _to_vec3d(math.quat_to_mat(xquat_in[worldid, body2]) @ anchor2)
 
     # error is difference in global positions
-    pos = pos1 - pos2
+    pos = _to_vec3(pos1_64 - pos2_64)
+    offset1 = _to_vec3(pos1_64 - subtree_com64_in[worldid, body_rootid[body1]])
+    offset2 = _to_vec3(pos2_64 - subtree_com64_in[worldid, body_rootid[body2]])
 
     rownnz = int(0)
     rowadr = int(0)
@@ -470,62 +527,50 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
         if da2 == da:
           da2 = dof_parentid[da2]
 
-        jacp1, _ = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp1, _ = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos1,
+          offset1,
           body1,
           da,
           worldid,
         )
-        jacp2, _ = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp2, _ = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos2,
+          offset2,
           body2,
           da,
           worldid,
         )
         j1mj2 = jacp1 - jacp2
 
-        jacp1_dot, _ = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp1_dot, _ = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos1,
+          offset1,
           body1,
           da,
           worldid,
         )
-        jacp2_dot, _ = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp2_dot, _ = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos2,
+          offset2,
           body2,
           da,
           worldid,
@@ -547,62 +592,50 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     else:
       # TODO(team): dof tree traversal
       for dofid in range(nv):
-        jacp1, _ = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp1, _ = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos1,
+          offset1,
           body1,
           dofid,
           worldid,
         )
-        jacp2, _ = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp2, _ = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos2,
+          offset2,
           body2,
           dofid,
           worldid,
         )
         j1mj2 = jacp1 - jacp2
 
-        jacp1_dot, _ = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp1_dot, _ = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos1,
+          offset1,
           body1,
           dofid,
           worldid,
         )
-        jacp2_dot, _ = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp2_dot, _ = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos2,
+          offset2,
           body2,
           dofid,
           worldid,
@@ -659,7 +692,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -669,6 +702,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
     qpos0: wp.array2d[float],
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     dof_invweight0: wp.array2d[float],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
@@ -680,6 +714,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -711,6 +746,12 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     jntid_1 = eq_obj1id[eqid]
     jntid_2 = eq_obj2id[eqid]
+
+    if wp.static(enable_sleep):
+      awake1 = jntid_1 >= 0 and body_awake_in[worldid, jnt_bodyid[jntid_1]] == SleepState.AWAKE
+      awake2 = jntid_2 >= 0 and body_awake_in[worldid, jnt_bodyid[jntid_2]] == SleepState.AWAKE
+      if not awake1 and not awake2:
+        return
 
     rownnz = int(0)
     rowadr = int(0)
@@ -805,18 +846,26 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    body_treeid: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    site_bodyid: wp.array[int],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
     eq_solref: wp.array2d[wp.vec2],
     eq_solimp: wp.array2d[vec5],
     eq_data: wp.array2d[vec12],
+    tendon_adr: wp.array[int],
+    tendon_num: wp.array[int],
+    wrap_type: wp.array[int],
+    wrap_objid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
@@ -826,6 +875,7 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
+    tree_awake_in: wp.array2d[int],
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
     njmax_in: int,
@@ -859,6 +909,35 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     obj1id = eq_obj1id[eqid]
     obj2id = eq_obj2id[eqid]
+    if wp.static(enable_sleep):
+      awake1 = _tendon_is_awake(
+        body_treeid,
+        jnt_bodyid,
+        geom_bodyid,
+        site_bodyid,
+        tendon_adr,
+        tendon_num,
+        wrap_type,
+        wrap_objid,
+        tree_awake_in,
+        worldid,
+        obj1id,
+      )
+      awake2 = _tendon_is_awake(
+        body_treeid,
+        jnt_bodyid,
+        geom_bodyid,
+        site_bodyid,
+        tendon_adr,
+        tendon_num,
+        wrap_type,
+        wrap_objid,
+        tree_awake_in,
+        worldid,
+        obj2id,
+      )
+      if not awake1 and not awake2:
+        return
     rownnz1 = ten_J_rownnz[obj1id]
     rownnz2 = int(0)
     if obj2id > -1:
@@ -1211,7 +1290,7 @@ def _equality_flex(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -1242,11 +1321,12 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
-    xpos_in: wp.array2d[wp.vec3],
+    body_awake_in: wp.array2d[int],
+    xpos64_in: wp.array2d[wp.vec3d],
     xquat_in: wp.array2d[wp.quat],
-    site_xpos_in: wp.array2d[wp.vec3],
+    site_xpos64_in: wp.array2d[wp.vec3d],
     site_xquat_in: wp.array2d[wp.quat],
-    subtree_com_in: wp.array2d[wp.vec3],
+    subtree_com64_in: wp.array2d[wp.vec3d],
     cdof_in: wp.array2d[wp.spatial_vector],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
@@ -1285,6 +1365,12 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     obj1id = eq_obj1id[eqid]
     obj2id = eq_obj2id[eqid]
 
+    body1 = site_bodyid[obj1id] if is_site else obj1id
+    body2 = site_bodyid[obj2id] if is_site else obj2id
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, body1] != SleepState.AWAKE and body_awake_in[worldid, body2] != SleepState.AWAKE:
+        return
+
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3(data[0], data[1], data[2])
     anchor2 = wp.vec3(data[3], data[4], data[5])
@@ -1292,25 +1378,24 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     torquescale = data[10]
 
     if is_site:
-      body1 = site_bodyid[obj1id]
-      body2 = site_bodyid[obj2id]
-      pos1 = site_xpos_in[worldid, obj1id]
-      pos2 = site_xpos_in[worldid, obj2id]
+      pos1_64 = site_xpos64_in[worldid, obj1id]
+      pos2_64 = site_xpos64_in[worldid, obj2id]
 
       quat = site_xquat_in[worldid, obj1id]
       qfull1 = site_xquat_in[worldid, obj2id]
       quat1 = math.quat_inv(qfull1)
 
     else:
-      body1 = obj1id
-      body2 = obj2id
       xquat1 = xquat_in[worldid, body1]
       xquat2 = xquat_in[worldid, body2]
-      pos1 = xpos_in[worldid, body1] + math.quat_to_mat(xquat1) @ anchor2
-      pos2 = xpos_in[worldid, body2] + math.quat_to_mat(xquat2) @ anchor1
+      pos1_64 = xpos64_in[worldid, body1] + _to_vec3d(math.quat_to_mat(xquat1) @ anchor2)
+      pos2_64 = xpos64_in[worldid, body2] + _to_vec3d(math.quat_to_mat(xquat2) @ anchor1)
 
       quat = math.mul_quat(xquat1, relpose)
       quat1 = math.quat_inv(xquat2)
+
+    offset1 = _to_vec3(pos1_64 - subtree_com64_in[worldid, body_rootid[body1]])
+    offset2 = _to_vec3(pos2_64 - subtree_com64_in[worldid, body_rootid[body2]])
 
     # compute rotational Jdotv helper quaternions
     omega1 = wp.spatial_top(cvel_in[worldid, body1])
@@ -1396,26 +1481,20 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         if da2 == da:
           da2 = dof_parentid[da]
 
-        jacp1, jacr1 = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp1, jacr1 = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos1,
+          offset1,
           body1,
           da,
           worldid,
         )
-        jacp2, jacr2 = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp2, jacr2 = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos2,
+          offset2,
           body2,
           da,
           worldid,
@@ -1427,36 +1506,30 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         jacdifrq = math.mul_quat(math.quat_mul_axis(quat1, jacdifr), quat)
         jacdifr = 0.5 * wp.vec3(jacdifrq[1], jacdifrq[2], jacdifrq[3])
 
-        jacp1_dot, jacr1_dot = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp1_dot, jacr1_dot = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos1,
+          offset1,
           body1,
           da,
           worldid,
         )
-        jacp2_dot, jacr2_dot = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp2_dot, jacr2_dot = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos2,
+          offset2,
           body2,
           da,
           worldid,
@@ -1484,26 +1557,20 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         nnz += 1
     else:
       for dofid in range(nv):
-        jacp1, jacr1 = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp1, jacr1 = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos1,
+          offset1,
           body1,
           dofid,
           worldid,
         )
-        jacp2, jacr2 = support.jac_dof(
-          body_parentid,
-          body_rootid,
+        jacp2, jacr2 = support.jac_dof_offset(
           dof_bodyid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
-          pos2,
+          offset2,
           body2,
           dofid,
           worldid,
@@ -1519,36 +1586,30 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         jacdifrq = math.mul_quat(math.quat_mul_axis(quat1, jacdifr), quat)
         jacdifr = 0.5 * wp.vec3(jacdifrq[1], jacdifrq[2], jacdifrq[3])
 
-        jacp1_dot, jacr1_dot = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp1_dot, jacr1_dot = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos1,
+          offset1,
           body1,
           dofid,
           worldid,
         )
-        jacp2_dot, jacr2_dot = support.jac_dot_dof(
-          body_parentid,
-          body_rootid,
+        jacp2_dot, jacr2_dot = support.jac_dot_dof_offset(
           jnt_type,
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
           body_isdofancestor,
-          subtree_com_in,
           cdof_in,
           cvel_in,
           cdof_dot_in,
-          pos2,
+          offset2,
           body2,
           dofid,
           worldid,
@@ -1567,7 +1628,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         Jdotv_r0 += jacdifr_dot * qvel_in[worldid, dofid]
 
     # error is difference in global position and orientation
-    cpos = pos1 - pos2
+    cpos = _to_vec3(pos1_64 - pos2_64)
 
     crotq = math.mul_quat(quat1, quat)  # copy axis components
     crot = wp.vec3(crotq[1], crotq[2], crotq[3]) * torquescale
@@ -1995,7 +2056,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
 
 
 @cache_kernel
-def _friction_dof(is_sparse: bool, is_discrete: bool = False):
+def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool = False):
   # sparse Newton adds these rows to the Hessian diagonal directly, so they get no JTDAJ block
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -2003,12 +2064,14 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_bodyid: wp.array[int],
     dof_solref: wp.array2d[wp.vec2],
     dof_solimp: wp.array2d[vec5],
     dof_frictionloss: wp.array2d[float],
     dof_invweight0: wp.array2d[float],
     # Data in:
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -2037,6 +2100,11 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
     if dof_frictionloss[dof_frictionloss_id, dofid] <= 0.0:
       dof_frictionadr_out[worldid, dofid] = -1
       return
+
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, dof_bodyid[dofid]] == SleepState.ASLEEP:
+        dof_frictionadr_out[worldid, dofid] = -1
+        return
 
     rowadr = int(0)
     if wp.static(is_sparse):
@@ -2100,13 +2168,21 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    body_treeid: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    site_bodyid: wp.array[int],
+    tendon_adr: wp.array[int],
+    tendon_num: wp.array[int],
+    wrap_type: wp.array[int],
+    wrap_objid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
@@ -2116,6 +2192,7 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     tendon_invweight0: wp.array2d[float],
     # Data in:
     qvel_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     ten_J_in: wp.array2d[float],
     njmax_in: int,
     njmax_nnz_in: int,
@@ -2147,6 +2224,22 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     frictionloss = tendon_frictionloss[tendon_frictionloss_id, tenid]
     if frictionloss <= 0.0:
       return
+
+    if wp.static(enable_sleep):
+      if not _tendon_is_awake(
+        body_treeid,
+        jnt_bodyid,
+        geom_bodyid,
+        site_bodyid,
+        tendon_adr,
+        tendon_num,
+        wrap_type,
+        wrap_objid,
+        tree_awake_in,
+        worldid,
+        tenid,
+      ):
+        return
 
     # skip tendons with an empty Jacobian, as MuJoCo does in mj_addConstraint
     rownnz_tenJ = ten_J_rownnz[tenid]
@@ -2233,7 +2326,7 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2242,6 +2335,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
     opt_disableflags: int,
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     jnt_solref: wp.array2d[wp.vec2],
     jnt_solimp: wp.array2d[vec5],
     jnt_range: wp.array2d[wp.vec2],
@@ -2251,6 +2345,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -2276,6 +2371,9 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
   ):
     worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_slide_hinge_adr[jntlimitedid]
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, jnt_bodyid[jntid]] == SleepState.ASLEEP:
+        return
     jnt_range_id = worldid % jnt_range.shape[0]
     jntrange = jnt_range[jnt_range_id, jntid]
 
@@ -2367,7 +2465,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
 
 
 @cache_kernel
-def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2376,6 +2474,7 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
     opt_disableflags: int,
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     jnt_solref: wp.array2d[wp.vec2],
     jnt_solimp: wp.array2d[vec5],
     jnt_range: wp.array2d[wp.vec2],
@@ -2385,6 +2484,7 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -2410,6 +2510,9 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
   ):
     worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_ball_adr[jntlimitedid]
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, jnt_bodyid[jntid]] == SleepState.ASLEEP:
+        return
     qposadr = jnt_qposadr[jntid]
 
     qpos = qpos_in[worldid]
@@ -2508,13 +2611,21 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    body_treeid: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    site_bodyid: wp.array[int],
+    tendon_adr: wp.array[int],
+    tendon_num: wp.array[int],
+    wrap_type: wp.array[int],
+    wrap_objid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
@@ -2526,6 +2637,7 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     tendon_limited_adr: wp.array[int],
     # Data in:
     qvel_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
     njmax_in: int,
@@ -2553,6 +2665,22 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
   ):
     worldid, tenlimitedid = wp.tid()
     tenid = tendon_limited_adr[tenlimitedid]
+
+    if wp.static(enable_sleep):
+      if not _tendon_is_awake(
+        body_treeid,
+        jnt_bodyid,
+        geom_bodyid,
+        site_bodyid,
+        tendon_adr,
+        tendon_num,
+        wrap_type,
+        wrap_objid,
+        tree_awake_in,
+        worldid,
+        tenid,
+      ):
+        return
 
     tendon_range_id = worldid % tendon_range.shape[0]
     tenrange = tendon_range[tendon_range_id, tenid]
@@ -5487,6 +5615,7 @@ def make_constraint(m: types.Model, d: types.Data):
   """Creates constraint jacobians and other supporting data."""
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   efc_nnz = wp.empty((d.nworld,), dtype=int)
 
   wp.launch(
@@ -5496,563 +5625,13 @@ def make_constraint(m: types.Model, d: types.Data):
   )
 
   if not (m.opt.disableflags & types.DisableBit.CONSTRAINT):
-    if not (m.opt.disableflags & types.DisableBit.EQUALITY):
-      wp.launch(
-        _equality_connect(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.eq_connect_adr.size),
-        inputs=[
-          m.nv,
-          m.nsite,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.body_parentid,
-          m.body_rootid,
-          m.body_weldid,
-          m.body_dofnum,
-          m.body_dofadr,
-          m.body_invweight0,
-          m.jnt_type,
-          m.jnt_dofadr,
-          m.dof_bodyid,
-          m.dof_jntid,
-          m.dof_parentid,
-          m.site_bodyid,
-          m.eq_obj1id,
-          m.eq_obj2id,
-          m.eq_objtype,
-          m.eq_solref,
-          m.eq_solimp,
-          m.eq_data,
-          m.body_isdofancestor,
-          m.eq_connect_adr,
-          d.qvel,
-          d.eq_active,
-          d.xpos,
-          d.xquat,
-          d.site_xpos,
-          d.subtree_com,
-          d.cdof,
-          d.cvel,
-          d.cdof_dot,
-          d.subtree_linvel,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.ne,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.jtdaj_adr,
-          d.efc.jtdaj_nrow,
-          d.efc.jtdaj_nblock,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          efc_nnz,
-        ],
-      )
-      wp.launch(
-        _equality_weld(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.eq_wld_adr.size),
-        inputs=[
-          m.nv,
-          m.nsite,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.body_parentid,
-          m.body_rootid,
-          m.body_weldid,
-          m.body_dofnum,
-          m.body_dofadr,
-          m.body_invweight0,
-          m.jnt_type,
-          m.jnt_dofadr,
-          m.dof_bodyid,
-          m.dof_jntid,
-          m.dof_parentid,
-          m.site_bodyid,
-          m.eq_obj1id,
-          m.eq_obj2id,
-          m.eq_objtype,
-          m.eq_solref,
-          m.eq_solimp,
-          m.eq_data,
-          m.body_isdofancestor,
-          m.eq_wld_adr,
-          d.qvel,
-          d.eq_active,
-          d.xpos,
-          d.xquat,
-          d.site_xpos,
-          d.site_xquat,
-          d.subtree_com,
-          d.cdof,
-          d.cvel,
-          d.cdof_dot,
-          d.subtree_linvel,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.ne,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.jtdaj_adr,
-          d.efc.jtdaj_nrow,
-          d.efc.jtdaj_nblock,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          efc_nnz,
-        ],
-      )
-      wp.launch(
-        _equality_joint(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.eq_jnt_adr.size),
-        inputs=[
-          m.nv,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.qpos0,
-          m.jnt_qposadr,
-          m.jnt_dofadr,
-          m.dof_invweight0,
-          m.eq_obj1id,
-          m.eq_obj2id,
-          m.eq_solref,
-          m.eq_solimp,
-          m.eq_data,
-          m.eq_jnt_adr,
-          d.qpos,
-          d.qvel,
-          d.eq_active,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.ne,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.jtdaj_adr,
-          d.efc.jtdaj_nrow,
-          d.efc.jtdaj_nblock,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          efc_nnz,
-        ],
-      )
-      wp.launch(
-        _equality_tendon(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.eq_ten_adr.size),
-        inputs=[
-          m.nv,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.eq_obj1id,
-          m.eq_obj2id,
-          m.eq_solref,
-          m.eq_solimp,
-          m.eq_data,
-          m.ten_J_rownnz,
-          m.ten_J_rowadr,
-          m.ten_J_colind,
-          m.tendon_length0,
-          m.tendon_invweight0,
-          m.eq_ten_adr,
-          d.qvel,
-          d.eq_active,
-          d.ten_J,
-          d.ten_length,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.ne,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.jtdaj_adr,
-          d.efc.jtdaj_nrow,
-          d.efc.jtdaj_nblock,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          efc_nnz,
-        ],
-      )
-
-      if m.nflex > 0:
-        flex_block = wp.empty((d.nworld, m.eq_flex_adr.size), dtype=wp.vec3i)
-        wp.launch(
-          _equality_flex_alloc(m.is_sparse, newton),
-          dim=(d.nworld, m.eq_flex_adr.size),
-          inputs=[
-            m.flex_edgeadr,
-            m.flex_edgenum,
-            m.flexedge_J_rownnz,
-            m.eq_obj1id,
-            m.eq_flex_adr,
-            m.flex_efcnum,
-            m.flex_efcnnz,
-            m.flexedge_efcadr,
-            d.eq_active,
-            d.njmax,
-            d.njmax_nnz,
-          ],
-          outputs=[d.ne, d.nefc, d.efc.jtdaj_nblock, flex_block, efc_nnz],
-        )
-        wp.launch(
-          _equality_flex(m.is_sparse, newton, is_discrete),
-          dim=(d.nworld, m.eq_flex_adr.size, m.nflexedge),
-          inputs=[
-            m.nv,
-            m.opt.timestep,
-            m.opt.disableflags,
-            m.flex_edgeadr,
-            m.flex_edgenum,
-            m.flexedge_length0,
-            m.flexedge_invweight0,
-            m.flexedge_J_rownnz,
-            m.flexedge_J_rowadr,
-            m.flexedge_J_colind,
-            m.eq_obj1id,
-            m.eq_solref,
-            m.eq_solimp,
-            m.eq_flex_adr,
-            m.flexedge_efcadr,
-            m.flexedge_efcnnzadr,
-            d.qvel,
-            d.flexedge_J,
-            d.flexedge_length,
-            d.njmax,
-            flex_block,
-          ],
-          outputs=[
-            d.efc.type,
-            d.efc.id,
-            d.efc.jtdaj_adr,
-            d.efc.jtdaj_nrow,
-            d.efc.J_rownnz,
-            d.efc.J_rowadr,
-            d.efc.J_colind,
-            d.efc.J,
-            d.efc.pos,
-            d.efc.margin,
-            d.efc.D,
-            d.efc.vel,
-            d.efc.aref,
-            d.efc.frictionloss,
-          ],
-        )
-
-        if m.eq_flexstrain_adr.size:
-          wp.launch(
-            _equality_flexstrain(m.is_sparse, newton, is_discrete),
-            dim=(d.nworld, m.eq_flexstrain_adr.size),
-            inputs=[
-              m.nv,
-              m.opt.timestep,
-              m.opt.disableflags,
-              m.body_parentid,
-              m.body_rootid,
-              m.body_dofnum,
-              m.body_dofadr,
-              m.body_invweight0,
-              m.dof_bodyid,
-              m.flex_interp,
-              m.flex_cellnum,
-              m.flex_nodeadr,
-              m.flex_nodenum,
-              m.flex_stiffnessadr,
-              m.flex_nodebodyid,
-              m.flex_node,
-              m.flex_node0,
-              m.flex_stiffness,
-              m.flex_centered,
-              m.eq_obj1id,
-              m.eq_solref,
-              m.eq_solimp,
-              m.eq_data,
-              m.body_isdofancestor,
-              m.eq_flexstrain_adr,
-              m.flexstrain_J_rownnz,
-              m.flexstrain_J_rowadr,
-              m.flexstrain_J_colind,
-              d.qvel,
-              d.eq_active,
-              d.subtree_com,
-              d.cdof,
-              d.njmax,
-              d.njmax_nnz,
-              d.flexnode_xpos,
-              d.face_quat,
-            ],
-            outputs=[
-              d.ne,
-              d.nefc,
-              d.efc.type,
-              d.efc.id,
-              d.efc.jtdaj_adr,
-              d.efc.jtdaj_nrow,
-              d.efc.jtdaj_nblock,
-              d.efc.J_rownnz,
-              d.efc.J_rowadr,
-              d.efc.J_colind,
-              d.efc.J,
-              d.efc.pos,
-              d.efc.margin,
-              d.efc.D,
-              d.efc.vel,
-              d.efc.aref,
-              d.efc.frictionloss,
-              efc_nnz,
-            ],
-          )
-
-    if not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
-      wp.launch(
-        _friction_dof(m.is_sparse, is_discrete),
-        dim=(d.nworld, m.nv),
-        inputs=[
-          m.nv,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.dof_solref,
-          m.dof_solimp,
-          m.dof_frictionloss,
-          m.dof_invweight0,
-          d.qvel,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.nf,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          d.dof_frictionadr,
-          efc_nnz,
-        ],
-      )
-
-      wp.launch(
-        _friction_tendon(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.ntendon),
-        inputs=[
-          m.nv,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.ten_J_rownnz,
-          m.ten_J_rowadr,
-          m.ten_J_colind,
-          m.tendon_solref_fri,
-          m.tendon_solimp_fri,
-          m.tendon_frictionloss,
-          m.tendon_invweight0,
-          d.qvel,
-          d.ten_J,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.nf,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.jtdaj_adr,
-          d.efc.jtdaj_nrow,
-          d.efc.jtdaj_nblock,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          efc_nnz,
-        ],
-      )
-
-    # limit
-    if not (m.opt.disableflags & types.DisableBit.LIMIT):
-      wp.launch(
-        _limit_ball(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.jnt_limited_ball_adr.size),
-        inputs=[
-          m.nv,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.jnt_qposadr,
-          m.jnt_dofadr,
-          m.jnt_solref,
-          m.jnt_solimp,
-          m.jnt_range,
-          m.jnt_margin,
-          m.dof_invweight0,
-          m.jnt_limited_ball_adr,
-          d.qpos,
-          d.qvel,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.nl,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.jtdaj_adr,
-          d.efc.jtdaj_nrow,
-          d.efc.jtdaj_nblock,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          efc_nnz,
-        ],
-      )
-
-      wp.launch(
-        _limit_slide_hinge(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.jnt_limited_slide_hinge_adr.size),
-        inputs=[
-          m.nv,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.jnt_qposadr,
-          m.jnt_dofadr,
-          m.jnt_solref,
-          m.jnt_solimp,
-          m.jnt_range,
-          m.jnt_margin,
-          m.dof_invweight0,
-          m.jnt_limited_slide_hinge_adr,
-          d.qpos,
-          d.qvel,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.nl,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.jtdaj_adr,
-          d.efc.jtdaj_nrow,
-          d.efc.jtdaj_nblock,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          efc_nnz,
-        ],
-      )
-
-      wp.launch(
-        _limit_tendon(m.is_sparse, newton, is_discrete),
-        dim=(d.nworld, m.tendon_limited_adr.size),
-        inputs=[
-          m.nv,
-          m.opt.timestep,
-          m.opt.disableflags,
-          m.ten_J_rownnz,
-          m.ten_J_rowadr,
-          m.ten_J_colind,
-          m.tendon_solref_lim,
-          m.tendon_solimp_lim,
-          m.tendon_range,
-          m.tendon_margin,
-          m.tendon_invweight0,
-          m.tendon_limited_adr,
-          d.qvel,
-          d.ten_J,
-          d.ten_length,
-          d.njmax,
-          d.njmax_nnz,
-        ],
-        outputs=[
-          d.nl,
-          d.nefc,
-          d.efc.type,
-          d.efc.id,
-          d.efc.jtdaj_adr,
-          d.efc.jtdaj_nrow,
-          d.efc.jtdaj_nblock,
-          d.efc.J_rownnz,
-          d.efc.J_rowadr,
-          d.efc.J_colind,
-          d.efc.J,
-          d.efc.pos,
-          d.efc.margin,
-          d.efc.D,
-          d.efc.vel,
-          d.efc.aref,
-          d.efc.frictionloss,
-          efc_nnz,
-        ],
-      )
-
-    # contact
-    if not (m.opt.disableflags & types.DisableBit.CONTACT):
-      nmaxdim = int(m.nmaxpyramid) if m.opt.cone == types.ConeType.PYRAMIDAL else int(m.nmaxcondim)
-
-      # Reinterpret to avoid unnecessary loads
+    has_contact = not (m.opt.disableflags & types.DisableBit.CONTACT)
+    has_flex = m.nflex > 0
+    contact_frame_2d = None
+    contact_friction_2d = None
+    contact_update_kernel = None
+    efc_threads = 0
+    if has_contact:
       contact_frame_2d = wp.array(
         ptr=d.contact.frame.ptr,
         dtype=wp.vec3,
@@ -6067,431 +5646,1029 @@ def make_constraint(m: types.Model, d: types.Data):
         device=d.contact.friction.device,
         copy=False,
       )
+      if not has_flex:
+        contact_update_kernel = _efc_contact_update(m.opt.cone, m.flg_adhesion, is_discrete)
+        efc_threads = efc_threads_per_world(d.nworld, d.njmax, d.qvel.device, contact_update_kernel, num_waves=1)
 
-      has_flex = m.nflex > 0
-      flg_speculative = speculative_enabled(m)
-      if has_flex:
+    def _run_constraints():
+      if not (m.opt.disableflags & types.DisableBit.EQUALITY):
         wp.launch(
-          _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
-          dim=d.naconmax,
+          _equality_connect(m.is_sparse, newton, is_discrete, enable_sleep),
+          dim=(d.nworld, m.eq_connect_adr.size),
           inputs=[
-            m.body_parentid,
-            m.body_weldid,
-            m.body_dofnum,
-            m.body_dofadr,
-            m.jnt_bodyid,
-            m.dof_parentid,
-            m.geom_bodyid,
-            m.flex_dim,
-            m.flex_interp,
-            m.flex_cellnum,
-            m.flex_celladr,
-            m.flex_nodeadr,
-            m.flex_vertadr,
-            m.flex_elemadr,
-            m.flex_elemnum,
-            m.flex_elemdataadr,
-            m.flex_nodebodyid,
-            m.flex_vertbodyid,
-            m.flex_cellempty,
-            m.flex_elem,
-            m.flex_vert0,
-            m.flex_rod_has_twist,
-            m.flex_rod_edgeadr,
-            m.flex_rod_edgenum,
-            m.flex_rodedge_jnt,
-            m.flex_elem_rodedge,
-            m.flex_vert_rodelem,
-            d.flexvert_xpos,
-            d.njmax,
-            d.njmax_nnz,
-            d.nacon,
-            d.contact.dist,
-            d.contact.dim,
-            d.contact.includemargin,
-            d.contact.adhesion,
-            d.contact.worldid,
-            d.contact.geom,
-            d.contact.flex,
-            d.contact.elem,
-            d.contact.vert,
-            d.contact.pos,
-            d.contact.type,
-          ],
-          outputs=[
-            d.nefc,
-            d.contact.efc_address,
-            d.efc.type,
-            d.efc.id,
-            d.efc.jtdaj_adr,
-            d.efc.jtdaj_nrow,
-            d.efc.jtdaj_nblock,
-            d.efc.J_rownnz,
-            d.efc.J_rowadr,
-            d.efc.D,
-            d.efc.aref,
-            efc_nnz,
-          ],
-        )
-      else:
-        wp.launch(
-          _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
-          dim=d.naconmax,
-          inputs=[
-            m.body_weldid,
-            m.body_dofnum,
-            m.body_dofadr,
-            m.dof_parentid,
-            m.geom_bodyid,
-            d.njmax,
-            d.njmax_nnz,
-            d.nacon,
-            d.contact.dist,
-            d.contact.dim,
-            d.contact.includemargin,
-            d.contact.adhesion,
-            d.contact.worldid,
-            d.contact.geom,
-            d.contact.type,
-          ],
-          outputs=[
-            d.nefc,
-            d.contact.efc_address,
-            d.efc.type,
-            d.efc.id,
-            d.efc.jtdaj_adr,
-            d.efc.jtdaj_nrow,
-            d.efc.jtdaj_nblock,
-            d.efc.J_rownnz,
-            d.efc.J_rowadr,
-            d.efc.D,
-            d.efc.aref,
-            d.efc.Jqvel,
-            efc_nnz,
-          ],
-        )
-
-      det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-      if m.is_sparse:
-        if has_flex:
-          wp.launch(
-            _efc_contact_jac_sparse_flex(m.opt.cone),
-            dim=(d.naconmax, nmaxdim),
-            inputs=[
-              m.body_parentid,
-              m.body_rootid,
-              m.body_weldid,
-              m.body_dofnum,
-              m.body_dofadr,
-              m.jnt_dofadr,
-              m.jnt_bodyid,
-              m.dof_bodyid,
-              m.dof_parentid,
-              m.geom_type,
-              m.geom_bodyid,
-              m.flex_dim,
-              m.flex_interp,
-              m.flex_cellnum,
-              m.flex_celladr,
-              m.flex_nodeadr,
-              m.flex_vertadr,
-              m.flex_elemadr,
-              m.flex_elemnum,
-              m.flex_elemdataadr,
-              m.flex_plasticadr,
-              m.flex_nodebodyid,
-              m.flex_vertbodyid,
-              m.flex_cellempty,
-              m.flex_elem,
-              m.flex_vert0,
-              m.body_isdofancestor,
-              m.flex_rod_has_twist,
-              m.flex_rod_edgeadr,
-              m.flex_rod_edgenum,
-              m.flex_rodedge_jnt,
-              m.flex_elem_rodedge,
-              m.flex_vert_rodelem,
-              d.qvel,
-              d.plastic,
-              d.subtree_com,
-              d.cdof,
-              d.flexvert_xpos,
-              d.contact.efc_address,
-              d.efc.J_rownnz,
-              d.efc.J_rowadr,
-              d.nacon,
-              d.contact.dist,
-              d.contact.dim,
-              d.contact.geom,
-              d.contact.flex,
-              d.contact.elem,
-              d.contact.vert,
-              d.contact.pos,
-              contact_frame_2d,
-              contact_friction_2d,
-              d.contact.worldid,
-            ],
-            outputs=[
-              d.efc.J_colind,
-              d.efc.J,
-              d.efc.Jqvel,
-            ],
-          )
-        else:
-          # Loop over the active contacts with a GPU-sized grid rather than launching naconmax
-          # threads; several waves, since longer per-thread loops over contacts are slower.
-          ncontact_per_pass = d.naconmax
-          if wp.get_device().is_cuda:
-            ncontact_per_pass = min(ncontact_per_pass, 1024 * wp.get_device().sm_count)
-          ncontact_stride = max(ncontact_per_pass, 1)
-          max_records = ((d.naconmax + ncontact_stride - 1) // ncontact_stride) * nmaxdim if det_atomics else 0
-          wp.launch(
-            _efc_contact_jac_sparse(m.opt.cone, nmaxdim, max_records, det_atomics),
-            dim=ncontact_stride * _CONTACT_JAC_LANES,
-            block_dim=m.block_dim.contact_jac_sparse,
-            inputs=[
-              m.body_rootid,
-              m.body_weldid,
-              m.body_dofnum,
-              m.body_dofadr,
-              m.dof_parentid,
-              m.geom_bodyid,
-              d.qvel,
-              d.subtree_com,
-              d.cdof,
-              d.contact.efc_address,
-              d.efc.J_rownnz,
-              d.efc.J_rowadr,
-              d.naconmax,
-              d.nacon,
-              d.contact.dim,
-              d.contact.geom,
-              d.contact.pos,
-              contact_frame_2d,
-              contact_friction_2d,
-              d.contact.worldid,
-              ncontact_per_pass,
-            ],
-            outputs=[
-              d.efc.J_colind,
-              d.efc.J,
-              d.efc.Jqvel,
-            ],
-          )
-      else:
-        if has_flex:
-          wp.launch_tiled(
-            _efc_contact_jac_dense_flex(m.nv_pad, m.opt.cone, int(m.nmaxcondim)),
-            dim=d.nworld,
-            inputs=[
-              m.body_rootid,
-              m.jnt_dofadr,
-              m.jnt_bodyid,
-              m.geom_type,
-              m.geom_bodyid,
-              m.flex_dim,
-              m.flex_interp,
-              m.flex_cellnum,
-              m.flex_celladr,
-              m.flex_nodeadr,
-              m.flex_vertadr,
-              m.flex_elemadr,
-              m.flex_elemnum,
-              m.flex_elemdataadr,
-              m.flex_plasticadr,
-              m.flex_nodebodyid,
-              m.flex_vertbodyid,
-              m.flex_cellempty,
-              m.flex_elem,
-              m.flex_vert0,
-              m.body_isdofancestor,
-              m.flex_rod_has_twist,
-              m.flex_rod_edgeadr,
-              m.flex_rod_edgenum,
-              m.flex_rodedge_jnt,
-              m.flex_elem_rodedge,
-              m.flex_vert_rodelem,
-              d.ne,
-              d.nf,
-              d.nl,
-              d.nefc,
-              d.qvel,
-              d.plastic,
-              d.subtree_com,
-              d.cdof,
-              d.flexvert_xpos,
-              d.contact.efc_address,
-              d.efc.id,
-              d.njmax,
-              d.contact.dist,
-              d.contact.dim,
-              d.contact.geom,
-              d.contact.flex,
-              d.contact.elem,
-              d.contact.vert,
-              d.contact.pos,
-              contact_frame_2d,
-              contact_friction_2d,
-            ],
-            outputs=[
-              d.efc.J,
-              d.efc.Jqvel,
-            ],
-            block_dim=m.block_dim.contact_jac_tiled,
-          )
-        else:
-          wp.launch_tiled(
-            _efc_contact_jac_dense(m.nv_pad, m.opt.cone, int(m.nmaxcondim)),
-            dim=d.nworld,
-            inputs=[
-              m.body_rootid,
-              m.geom_bodyid,
-              m.body_isdofancestor,
-              d.ne,
-              d.nf,
-              d.nl,
-              d.nefc,
-              d.qvel,
-              d.subtree_com,
-              d.cdof,
-              d.contact.efc_address,
-              d.efc.id,
-              d.njmax,
-              d.contact.dim,
-              d.contact.geom,
-              d.contact.pos,
-              contact_frame_2d,
-              contact_friction_2d,
-            ],
-            outputs=[
-              d.efc.J,
-              d.efc.Jqvel,
-            ],
-            block_dim=m.block_dim.contact_jac_tiled,
-          )
-
-      if m.flg_surfacevel:
-        wp.launch(
-          _add_surface_vel(m.opt.cone == types.ConeType.PYRAMIDAL),
-          dim=d.naconmax,
-          inputs=[
-            d.contact.friction,
-            d.contact.dim,
-            d.contact.efc_address,
-            d.contact.worldid,
-            d.contact.type,
-            d.contact.surfacevel,
-            d.naconmax,
-            d.nacon,
-          ],
-          outputs=[
-            d.efc.Jqvel,
-          ],
-        )
-
-      if has_flex:
-        wp.launch(
-          _efc_contact_update_flex(m.opt.cone, m.flg_adhesion, is_discrete),
-          dim=(d.naconmax, nmaxdim),
-          inputs=[
+            m.nv,
+            m.nsite,
             m.opt.timestep,
             m.opt.disableflags,
-            m.opt.impratio_invsqrt,
+            m.body_parentid,
+            m.body_rootid,
+            m.body_weldid,
+            m.body_dofnum,
+            m.body_dofadr,
             m.body_invweight0,
-            m.jnt_bodyid,
-            m.geom_bodyid,
-            m.flex_dim,
-            m.flex_interp,
-            m.flex_cellnum,
-            m.flex_celladr,
-            m.flex_nodeadr,
-            m.flex_vertadr,
-            m.flex_elemadr,
-            m.flex_elemnum,
-            m.flex_elemdataadr,
-            m.flex_nodebodyid,
-            m.flex_vertbodyid,
-            m.flex_cellempty,
-            m.flex_elem,
-            m.flex_vert0,
-            m.flex_rod_has_twist,
-            m.flex_rod_edgeadr,
-            m.flex_rod_edgenum,
-            m.flex_rodedge_jnt,
-            m.flex_elem_rodedge,
-            m.flex_vert_rodelem,
-            d.flexvert_xpos,
-            d.contact.efc_address,
-            d.efc.Jqvel,
-            d.nacon,
-            d.contact.dist,
-            d.contact.pos,
-            d.contact.dim,
-            d.contact.includemargin,
-            d.contact.worldid,
-            d.contact.geom,
-            d.contact.flex,
-            d.contact.elem,
-            d.contact.vert,
-            d.contact.friction,
-            d.contact.solref,
-            d.contact.solreffriction,
-            d.contact.solimp,
-            d.contact.adhesion,
-            d.contact.type,
+            m.jnt_type,
+            m.jnt_dofadr,
+            m.dof_bodyid,
+            m.dof_jntid,
+            m.dof_parentid,
+            m.site_bodyid,
+            m.eq_obj1id,
+            m.eq_obj2id,
+            m.eq_objtype,
+            m.eq_solref,
+            m.eq_solimp,
+            m.eq_data,
+            m.body_isdofancestor,
+            m.eq_connect_adr,
+            d.qvel,
+            d.eq_active,
+            d.body_awake,
+            d.xpos64,
+            d.xquat,
+            d.site_xpos64,
+            d.subtree_com64,
+            d.cdof,
+            d.cvel,
+            d.cdof_dot,
+            d.subtree_linvel,
+            d.njmax,
+            d.njmax_nnz,
           ],
           outputs=[
+            d.ne,
+            d.nefc,
             d.efc.type,
             d.efc.id,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
             d.efc.pos,
             d.efc.margin,
             d.efc.D,
             d.efc.vel,
             d.efc.aref,
             d.efc.frictionloss,
+            efc_nnz,
           ],
         )
-      else:
-        kernel = _efc_contact_update(m.opt.cone, m.flg_adhesion, is_discrete)
-        efc_threads = efc_threads_per_world(d.nworld, d.njmax, d.qvel.device, kernel, num_waves=1)
         wp.launch(
-          kernel,
-          dim=(d.nworld, efc_threads),
+          _equality_weld(m.is_sparse, newton, is_discrete, enable_sleep),
+          dim=(d.nworld, m.eq_wld_adr.size),
           inputs=[
+            m.nv,
+            m.nsite,
             m.opt.timestep,
             m.opt.disableflags,
-            m.opt.impratio_invsqrt,
+            m.body_parentid,
+            m.body_rootid,
+            m.body_weldid,
+            m.body_dofnum,
+            m.body_dofadr,
             m.body_invweight0,
-            m.geom_bodyid,
+            m.jnt_type,
+            m.jnt_dofadr,
+            m.dof_bodyid,
+            m.dof_jntid,
+            m.dof_parentid,
+            m.site_bodyid,
+            m.eq_obj1id,
+            m.eq_obj2id,
+            m.eq_objtype,
+            m.eq_solref,
+            m.eq_solimp,
+            m.eq_data,
+            m.body_isdofancestor,
+            m.eq_wld_adr,
+            d.qvel,
+            d.eq_active,
+            d.body_awake,
+            d.xpos64,
+            d.xquat,
+            d.site_xpos64,
+            d.site_xquat,
+            d.subtree_com64,
+            d.cdof,
+            d.cvel,
+            d.cdof_dot,
+            d.subtree_linvel,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
             d.ne,
+            d.nefc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.frictionloss,
+            efc_nnz,
+          ],
+        )
+        wp.launch(
+          _equality_joint(m.is_sparse, newton, is_discrete, enable_sleep),
+          dim=(d.nworld, m.eq_jnt_adr.size),
+          inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.qpos0,
+            m.jnt_qposadr,
+            m.jnt_dofadr,
+            m.jnt_bodyid,
+            m.dof_invweight0,
+            m.eq_obj1id,
+            m.eq_obj2id,
+            m.eq_solref,
+            m.eq_solimp,
+            m.eq_data,
+            m.eq_jnt_adr,
+            d.qpos,
+            d.qvel,
+            d.eq_active,
+            d.body_awake,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
+            d.ne,
+            d.nefc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.frictionloss,
+            efc_nnz,
+          ],
+        )
+        wp.launch(
+          _equality_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
+          dim=(d.nworld, m.eq_ten_adr.size),
+          inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.body_treeid,
+            m.jnt_bodyid,
+            m.geom_bodyid,
+            m.site_bodyid,
+            m.eq_obj1id,
+            m.eq_obj2id,
+            m.eq_solref,
+            m.eq_solimp,
+            m.eq_data,
+            m.tendon_adr,
+            m.tendon_num,
+            m.wrap_type,
+            m.wrap_objid,
+            m.ten_J_rownnz,
+            m.ten_J_rowadr,
+            m.ten_J_colind,
+            m.tendon_length0,
+            m.tendon_invweight0,
+            m.eq_ten_adr,
+            d.qvel,
+            d.eq_active,
+            d.tree_awake,
+            d.ten_J,
+            d.ten_length,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
+            d.ne,
+            d.nefc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.frictionloss,
+            efc_nnz,
+          ],
+        )
+
+        if m.nflex > 0:
+          flex_block = wp.empty((d.nworld, m.eq_flex_adr.size), dtype=wp.vec3i)
+          wp.launch(
+            _equality_flex_alloc(m.is_sparse, newton),
+            dim=(d.nworld, m.eq_flex_adr.size),
+            inputs=[
+              m.flex_edgeadr,
+              m.flex_edgenum,
+              m.flexedge_J_rownnz,
+              m.eq_obj1id,
+              m.eq_flex_adr,
+              m.flex_efcnum,
+              m.flex_efcnnz,
+              m.flexedge_efcadr,
+              d.eq_active,
+              d.njmax,
+              d.njmax_nnz,
+            ],
+            outputs=[d.ne, d.nefc, d.efc.jtdaj_nblock, flex_block, efc_nnz],
+          )
+          wp.launch(
+            _equality_flex(m.is_sparse, newton, is_discrete),
+            dim=(d.nworld, m.eq_flex_adr.size, m.nflexedge),
+            inputs=[
+              m.nv,
+              m.opt.timestep,
+              m.opt.disableflags,
+              m.flex_edgeadr,
+              m.flex_edgenum,
+              m.flexedge_length0,
+              m.flexedge_invweight0,
+              m.flexedge_J_rownnz,
+              m.flexedge_J_rowadr,
+              m.flexedge_J_colind,
+              m.eq_obj1id,
+              m.eq_solref,
+              m.eq_solimp,
+              m.eq_flex_adr,
+              m.flexedge_efcadr,
+              m.flexedge_efcnnzadr,
+              d.qvel,
+              d.flexedge_J,
+              d.flexedge_length,
+              d.njmax,
+              flex_block,
+            ],
+            outputs=[
+              d.efc.type,
+              d.efc.id,
+              d.efc.jtdaj_adr,
+              d.efc.jtdaj_nrow,
+              d.efc.J_rownnz,
+              d.efc.J_rowadr,
+              d.efc.J_colind,
+              d.efc.J,
+              d.efc.pos,
+              d.efc.margin,
+              d.efc.D,
+              d.efc.vel,
+              d.efc.aref,
+              d.efc.frictionloss,
+            ],
+          )
+
+          if m.eq_flexstrain_adr.size:
+            wp.launch(
+              _equality_flexstrain(m.is_sparse, newton, is_discrete),
+              dim=(d.nworld, m.eq_flexstrain_adr.size),
+              inputs=[
+                m.nv,
+                m.opt.timestep,
+                m.opt.disableflags,
+                m.body_parentid,
+                m.body_rootid,
+                m.body_dofnum,
+                m.body_dofadr,
+                m.body_invweight0,
+                m.dof_bodyid,
+                m.flex_interp,
+                m.flex_cellnum,
+                m.flex_nodeadr,
+                m.flex_nodenum,
+                m.flex_stiffnessadr,
+                m.flex_nodebodyid,
+                m.flex_node,
+                m.flex_node0,
+                m.flex_stiffness,
+                m.flex_centered,
+                m.eq_obj1id,
+                m.eq_solref,
+                m.eq_solimp,
+                m.eq_data,
+                m.body_isdofancestor,
+                m.eq_flexstrain_adr,
+                m.flexstrain_J_rownnz,
+                m.flexstrain_J_rowadr,
+                m.flexstrain_J_colind,
+                d.qvel,
+                d.eq_active,
+                d.subtree_com,
+                d.cdof,
+                d.njmax,
+                d.njmax_nnz,
+                d.flexnode_xpos,
+                d.face_quat,
+              ],
+              outputs=[
+                d.ne,
+                d.nefc,
+                d.efc.type,
+                d.efc.id,
+                d.efc.jtdaj_adr,
+                d.efc.jtdaj_nrow,
+                d.efc.jtdaj_nblock,
+                d.efc.J_rownnz,
+                d.efc.J_rowadr,
+                d.efc.J_colind,
+                d.efc.J,
+                d.efc.pos,
+                d.efc.margin,
+                d.efc.D,
+                d.efc.vel,
+                d.efc.aref,
+                d.efc.frictionloss,
+                efc_nnz,
+              ],
+            )
+
+      if not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
+        wp.launch(
+          _friction_dof(m.is_sparse, is_discrete, enable_sleep),
+          dim=(d.nworld, m.nv),
+          inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.dof_bodyid,
+            m.dof_solref,
+            m.dof_solimp,
+            m.dof_frictionloss,
+            m.dof_invweight0,
+            d.qvel,
+            d.body_awake,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
             d.nf,
+            d.nefc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.frictionloss,
+            d.dof_frictionadr,
+            efc_nnz,
+          ],
+        )
+
+        wp.launch(
+          _friction_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
+          dim=(d.nworld, m.ntendon),
+          inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.body_treeid,
+            m.jnt_bodyid,
+            m.geom_bodyid,
+            m.site_bodyid,
+            m.tendon_adr,
+            m.tendon_num,
+            m.wrap_type,
+            m.wrap_objid,
+            m.ten_J_rownnz,
+            m.ten_J_rowadr,
+            m.ten_J_colind,
+            m.tendon_solref_fri,
+            m.tendon_solimp_fri,
+            m.tendon_frictionloss,
+            m.tendon_invweight0,
+            d.qvel,
+            d.tree_awake,
+            d.ten_J,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
+            d.nf,
+            d.nefc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.frictionloss,
+            efc_nnz,
+          ],
+        )
+
+      # limit
+      if not (m.opt.disableflags & types.DisableBit.LIMIT):
+        wp.launch(
+          _limit_ball(m.is_sparse, newton, is_discrete, enable_sleep),
+          dim=(d.nworld, m.jnt_limited_ball_adr.size),
+          inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.jnt_qposadr,
+            m.jnt_dofadr,
+            m.jnt_bodyid,
+            m.jnt_solref,
+            m.jnt_solimp,
+            m.jnt_range,
+            m.jnt_margin,
+            m.dof_invweight0,
+            m.jnt_limited_ball_adr,
+            d.qpos,
+            d.qvel,
+            d.body_awake,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
             d.nl,
             d.nefc,
-            d.contact.efc_address,
-            d.efc.Jqvel,
-            d.njmax,
-            d.contact.dist,
-            d.contact.dim,
-            d.contact.includemargin,
-            d.contact.geom,
-            d.contact.friction,
-            d.contact.solref,
-            d.contact.solreffriction,
-            d.contact.solimp,
-            d.contact.adhesion,
-            efc_threads,
-          ],
-          outputs=[
             d.efc.type,
             d.efc.id,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
             d.efc.pos,
             d.efc.margin,
             d.efc.D,
             d.efc.vel,
             d.efc.aref,
             d.efc.frictionloss,
+            efc_nnz,
           ],
         )
+
+        wp.launch(
+          _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep),
+          dim=(d.nworld, m.jnt_limited_slide_hinge_adr.size),
+          inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.jnt_qposadr,
+            m.jnt_dofadr,
+            m.jnt_bodyid,
+            m.jnt_solref,
+            m.jnt_solimp,
+            m.jnt_range,
+            m.jnt_margin,
+            m.dof_invweight0,
+            m.jnt_limited_slide_hinge_adr,
+            d.qpos,
+            d.qvel,
+            d.body_awake,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
+            d.nl,
+            d.nefc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.frictionloss,
+            efc_nnz,
+          ],
+        )
+
+        wp.launch(
+          _limit_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
+          dim=(d.nworld, m.tendon_limited_adr.size),
+          inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.body_treeid,
+            m.jnt_bodyid,
+            m.geom_bodyid,
+            m.site_bodyid,
+            m.tendon_adr,
+            m.tendon_num,
+            m.wrap_type,
+            m.wrap_objid,
+            m.ten_J_rownnz,
+            m.ten_J_rowadr,
+            m.ten_J_colind,
+            m.tendon_solref_lim,
+            m.tendon_solimp_lim,
+            m.tendon_range,
+            m.tendon_margin,
+            m.tendon_invweight0,
+            m.tendon_limited_adr,
+            d.qvel,
+            d.tree_awake,
+            d.ten_J,
+            d.ten_length,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
+            d.nl,
+            d.nefc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.jtdaj_adr,
+            d.efc.jtdaj_nrow,
+            d.efc.jtdaj_nblock,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.frictionloss,
+            efc_nnz,
+          ],
+        )
+
+      # contact
+      if has_contact:
+        flg_speculative = speculative_enabled(m)
+        nmaxdim = int(m.nmaxpyramid) if m.opt.cone == types.ConeType.PYRAMIDAL else int(m.nmaxcondim)
+        if has_flex:
+          wp.launch(
+            _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
+            dim=d.naconmax,
+            inputs=[
+              m.body_parentid,
+              m.body_weldid,
+              m.body_dofnum,
+              m.body_dofadr,
+              m.jnt_bodyid,
+              m.dof_parentid,
+              m.geom_bodyid,
+              m.flex_dim,
+              m.flex_interp,
+              m.flex_cellnum,
+              m.flex_celladr,
+              m.flex_nodeadr,
+              m.flex_vertadr,
+              m.flex_elemadr,
+              m.flex_elemnum,
+              m.flex_elemdataadr,
+              m.flex_nodebodyid,
+              m.flex_vertbodyid,
+              m.flex_cellempty,
+              m.flex_elem,
+              m.flex_vert0,
+              m.flex_rod_has_twist,
+              m.flex_rod_edgeadr,
+              m.flex_rod_edgenum,
+              m.flex_rodedge_jnt,
+              m.flex_elem_rodedge,
+              m.flex_vert_rodelem,
+              d.flexvert_xpos,
+              d.njmax,
+              d.njmax_nnz,
+              d.nacon,
+              d.contact.dist,
+              d.contact.dim,
+              d.contact.includemargin,
+              d.contact.adhesion,
+              d.contact.worldid,
+              d.contact.geom,
+              d.contact.flex,
+              d.contact.elem,
+              d.contact.vert,
+              d.contact.pos,
+              d.contact.type,
+            ],
+            outputs=[
+              d.nefc,
+              d.contact.efc_address,
+              d.efc.type,
+              d.efc.id,
+              d.efc.jtdaj_adr,
+              d.efc.jtdaj_nrow,
+              d.efc.jtdaj_nblock,
+              d.efc.J_rownnz,
+              d.efc.J_rowadr,
+              d.efc.D,
+              d.efc.aref,
+              efc_nnz,
+            ],
+          )
+        else:
+          wp.launch(
+            _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
+            dim=d.naconmax,
+            inputs=[
+              m.body_weldid,
+              m.body_dofnum,
+              m.body_dofadr,
+              m.dof_parentid,
+              m.geom_bodyid,
+              d.njmax,
+              d.njmax_nnz,
+              d.nacon,
+              d.contact.dist,
+              d.contact.dim,
+              d.contact.includemargin,
+              d.contact.adhesion,
+              d.contact.worldid,
+              d.contact.geom,
+              d.contact.type,
+            ],
+            outputs=[
+              d.nefc,
+              d.contact.efc_address,
+              d.efc.type,
+              d.efc.id,
+              d.efc.jtdaj_adr,
+              d.efc.jtdaj_nrow,
+              d.efc.jtdaj_nblock,
+              d.efc.J_rownnz,
+              d.efc.J_rowadr,
+              d.efc.D,
+              d.efc.aref,
+              d.efc.Jqvel,
+              efc_nnz,
+            ],
+          )
+
+        det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+        if m.is_sparse:
+          if has_flex:
+            wp.launch(
+              _efc_contact_jac_sparse_flex(m.opt.cone),
+              dim=(d.naconmax, nmaxdim),
+              inputs=[
+                m.body_parentid,
+                m.body_rootid,
+                m.body_weldid,
+                m.body_dofnum,
+                m.body_dofadr,
+                m.jnt_dofadr,
+                m.jnt_bodyid,
+                m.dof_bodyid,
+                m.dof_parentid,
+                m.geom_type,
+                m.geom_bodyid,
+                m.flex_dim,
+                m.flex_interp,
+                m.flex_cellnum,
+                m.flex_celladr,
+                m.flex_nodeadr,
+                m.flex_vertadr,
+                m.flex_elemadr,
+                m.flex_elemnum,
+                m.flex_elemdataadr,
+                m.flex_plasticadr,
+                m.flex_nodebodyid,
+                m.flex_vertbodyid,
+                m.flex_cellempty,
+                m.flex_elem,
+                m.flex_vert0,
+                m.body_isdofancestor,
+                m.flex_rod_has_twist,
+                m.flex_rod_edgeadr,
+                m.flex_rod_edgenum,
+                m.flex_rodedge_jnt,
+                m.flex_elem_rodedge,
+                m.flex_vert_rodelem,
+                d.qvel,
+                d.plastic,
+                d.subtree_com,
+                d.cdof,
+                d.flexvert_xpos,
+                d.contact.efc_address,
+                d.efc.J_rownnz,
+                d.efc.J_rowadr,
+                d.nacon,
+                d.contact.dist,
+                d.contact.dim,
+                d.contact.geom,
+                d.contact.flex,
+                d.contact.elem,
+                d.contact.vert,
+                d.contact.pos,
+                contact_frame_2d,
+                contact_friction_2d,
+                d.contact.worldid,
+              ],
+              outputs=[
+                d.efc.J_colind,
+                d.efc.J,
+                d.efc.Jqvel,
+              ],
+            )
+          else:
+            # Loop over the active contacts with a GPU-sized grid rather than launching naconmax
+            # threads; several waves, since longer per-thread loops over contacts are slower.
+            ncontact_per_pass = d.naconmax
+            if wp.get_device().is_cuda:
+              ncontact_per_pass = min(ncontact_per_pass, 1024 * wp.get_device().sm_count)
+            ncontact_stride = max(ncontact_per_pass, 1)
+            max_records = ((d.naconmax + ncontact_stride - 1) // ncontact_stride) * nmaxdim if det_atomics else 0
+            wp.launch(
+              _efc_contact_jac_sparse(m.opt.cone, nmaxdim, max_records, det_atomics),
+              dim=ncontact_stride * _CONTACT_JAC_LANES,
+              block_dim=m.block_dim.contact_jac_sparse,
+              inputs=[
+                m.body_rootid,
+                m.body_weldid,
+                m.body_dofnum,
+                m.body_dofadr,
+                m.dof_parentid,
+                m.geom_bodyid,
+                d.qvel,
+                d.subtree_com,
+                d.cdof,
+                d.contact.efc_address,
+                d.efc.J_rownnz,
+                d.efc.J_rowadr,
+                d.naconmax,
+                d.nacon,
+                d.contact.dim,
+                d.contact.geom,
+                d.contact.pos,
+                contact_frame_2d,
+                contact_friction_2d,
+                d.contact.worldid,
+                ncontact_per_pass,
+              ],
+              outputs=[
+                d.efc.J_colind,
+                d.efc.J,
+                d.efc.Jqvel,
+              ],
+            )
+        else:
+          if has_flex:
+            wp.launch_tiled(
+              _efc_contact_jac_dense_flex(m.nv_pad, m.opt.cone, int(m.nmaxcondim)),
+              dim=d.nworld,
+              inputs=[
+                m.body_rootid,
+                m.jnt_dofadr,
+                m.jnt_bodyid,
+                m.geom_type,
+                m.geom_bodyid,
+                m.flex_dim,
+                m.flex_interp,
+                m.flex_cellnum,
+                m.flex_celladr,
+                m.flex_nodeadr,
+                m.flex_vertadr,
+                m.flex_elemadr,
+                m.flex_elemnum,
+                m.flex_elemdataadr,
+                m.flex_plasticadr,
+                m.flex_nodebodyid,
+                m.flex_vertbodyid,
+                m.flex_cellempty,
+                m.flex_elem,
+                m.flex_vert0,
+                m.body_isdofancestor,
+                m.flex_rod_has_twist,
+                m.flex_rod_edgeadr,
+                m.flex_rod_edgenum,
+                m.flex_rodedge_jnt,
+                m.flex_elem_rodedge,
+                m.flex_vert_rodelem,
+                d.ne,
+                d.nf,
+                d.nl,
+                d.nefc,
+                d.qvel,
+                d.plastic,
+                d.subtree_com,
+                d.cdof,
+                d.flexvert_xpos,
+                d.contact.efc_address,
+                d.efc.id,
+                d.njmax,
+                d.contact.dist,
+                d.contact.dim,
+                d.contact.geom,
+                d.contact.flex,
+                d.contact.elem,
+                d.contact.vert,
+                d.contact.pos,
+                contact_frame_2d,
+                contact_friction_2d,
+              ],
+              outputs=[
+                d.efc.J,
+                d.efc.Jqvel,
+              ],
+              block_dim=m.block_dim.contact_jac_tiled,
+            )
+          else:
+            wp.launch_tiled(
+              _efc_contact_jac_dense(m.nv_pad, m.opt.cone, int(m.nmaxcondim)),
+              dim=d.nworld,
+              inputs=[
+                m.body_rootid,
+                m.geom_bodyid,
+                m.body_isdofancestor,
+                d.ne,
+                d.nf,
+                d.nl,
+                d.nefc,
+                d.qvel,
+                d.subtree_com,
+                d.cdof,
+                d.contact.efc_address,
+                d.efc.id,
+                d.njmax,
+                d.contact.dim,
+                d.contact.geom,
+                d.contact.pos,
+                contact_frame_2d,
+                contact_friction_2d,
+              ],
+              outputs=[
+                d.efc.J,
+                d.efc.Jqvel,
+              ],
+              block_dim=m.block_dim.contact_jac_tiled,
+            )
+
+        if m.flg_surfacevel:
+          wp.launch(
+            _add_surface_vel(m.opt.cone == types.ConeType.PYRAMIDAL),
+            dim=d.naconmax,
+            inputs=[
+              d.contact.friction,
+              d.contact.dim,
+              d.contact.efc_address,
+              d.contact.worldid,
+              d.contact.type,
+              d.contact.surfacevel,
+              d.naconmax,
+              d.nacon,
+            ],
+            outputs=[
+              d.efc.Jqvel,
+            ],
+          )
+
+        if has_flex:
+          wp.launch(
+            _efc_contact_update_flex(m.opt.cone, m.flg_adhesion, is_discrete),
+            dim=(d.naconmax, nmaxdim),
+            inputs=[
+              m.opt.timestep,
+              m.opt.disableflags,
+              m.opt.impratio_invsqrt,
+              m.body_invweight0,
+              m.jnt_bodyid,
+              m.geom_bodyid,
+              m.flex_dim,
+              m.flex_interp,
+              m.flex_cellnum,
+              m.flex_celladr,
+              m.flex_nodeadr,
+              m.flex_vertadr,
+              m.flex_elemadr,
+              m.flex_elemnum,
+              m.flex_elemdataadr,
+              m.flex_nodebodyid,
+              m.flex_vertbodyid,
+              m.flex_cellempty,
+              m.flex_elem,
+              m.flex_vert0,
+              m.flex_rod_has_twist,
+              m.flex_rod_edgeadr,
+              m.flex_rod_edgenum,
+              m.flex_rodedge_jnt,
+              m.flex_elem_rodedge,
+              m.flex_vert_rodelem,
+              d.flexvert_xpos,
+              d.contact.efc_address,
+              d.efc.Jqvel,
+              d.nacon,
+              d.contact.dist,
+              d.contact.pos,
+              d.contact.dim,
+              d.contact.includemargin,
+              d.contact.worldid,
+              d.contact.geom,
+              d.contact.flex,
+              d.contact.elem,
+              d.contact.vert,
+              d.contact.friction,
+              d.contact.solref,
+              d.contact.solreffriction,
+              d.contact.solimp,
+              d.contact.adhesion,
+              d.contact.type,
+            ],
+            outputs=[
+              d.efc.type,
+              d.efc.id,
+              d.efc.pos,
+              d.efc.margin,
+              d.efc.D,
+              d.efc.vel,
+              d.efc.aref,
+              d.efc.frictionloss,
+            ],
+          )
+        else:
+          wp.launch(
+            contact_update_kernel,
+            dim=(d.nworld, efc_threads),
+            inputs=[
+              m.opt.timestep,
+              m.opt.disableflags,
+              m.opt.impratio_invsqrt,
+              m.body_invweight0,
+              m.geom_bodyid,
+              d.ne,
+              d.nf,
+              d.nl,
+              d.nefc,
+              d.contact.efc_address,
+              d.efc.Jqvel,
+              d.njmax,
+              d.contact.dist,
+              d.contact.dim,
+              d.contact.includemargin,
+              d.contact.geom,
+              d.contact.friction,
+              d.contact.solref,
+              d.contact.solreffriction,
+              d.contact.solimp,
+              d.contact.adhesion,
+              efc_threads,
+            ],
+            outputs=[
+              d.efc.type,
+              d.efc.id,
+              d.efc.pos,
+              d.efc.margin,
+              d.efc.D,
+              d.efc.vel,
+              d.efc.aref,
+              d.efc.frictionloss,
+            ],
+          )
+
+    if enable_sleep and m.nmocap == 0 and m.ntree > 0 and not has_flex and d.nworld == 1 and m.opt.graph_conditional:
+      wp.capture_if(d.ntree_awake, on_true=_run_constraints)
+    else:
+      _run_constraints()
 
   if m.is_sparse:
     wp.launch(

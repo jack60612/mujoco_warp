@@ -18,6 +18,8 @@ from typing import Optional, Tuple
 
 import warp as wp
 
+from mujoco_warp._src import mass64
+from mujoco_warp._src import mass_f64
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
@@ -37,6 +39,7 @@ from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import EqType
+from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import ObjType
@@ -61,6 +64,16 @@ WORLD_SUM_BLOCK = 128
 
 
 @wp.func
+def _to_vec3d(v: wp.vec3) -> wp.vec3d:
+  return wp.vec3d(wp.float64(v[0]), wp.float64(v[1]), wp.float64(v[2]))
+
+
+@wp.func
+def _to_vec3(v: wp.vec3d) -> wp.vec3:
+  return wp.vec3(float(v[0]), float(v[1]), float(v[2]))
+
+
+@wp.func
 def _tree_asleep(
   # Data in:
   tree_awake_in: wp.array2d[int],
@@ -71,6 +84,30 @@ def _tree_asleep(
   return treeid >= 0 and tree_awake_in[worldid, treeid] == 0
 
 
+@wp.func
+def _same_vec3_bits(a: wp.vec3, b: wp.vec3) -> bool:
+  for i in range(3):
+    if wp.cast(a[i], wp.int32) != wp.cast(b[i], wp.int32):
+      return False
+  return True
+
+
+@wp.func
+def _same_vec3d_bits(a: wp.vec3d, b: wp.vec3d) -> bool:
+  for i in range(3):
+    if wp.cast(a[i], wp.int64) != wp.cast(b[i], wp.int64):
+      return False
+  return True
+
+
+@wp.func
+def _same_quat_bits(a: wp.quat, b: wp.quat) -> bool:
+  for i in range(4):
+    if wp.cast(a[i], wp.int32) != wp.cast(b[i], wp.int32):
+      return False
+  return True
+
+
 @wp.kernel
 def _kinematics_branch(
   # Model:
@@ -79,6 +116,7 @@ def _kinematics_branch(
   body_mocapid: wp.array[int],
   body_jntnum: wp.array[int],
   body_jntadr: wp.array[int],
+  body_treeid: wp.array[int],
   body_pos: wp.array2d[wp.vec3],
   body_quat: wp.array2d[wp.quat],
   jnt_type: wp.array[int],
@@ -91,18 +129,41 @@ def _kinematics_branch(
   qpos_in: wp.array2d[float],
   mocap_pos_in: wp.array2d[wp.vec3],
   mocap_quat_in: wp.array2d[wp.quat],
+  tree_awake_in: wp.array2d[int],
+  use_cache: bool,
+  cache_valid: wp.array[int],
+  cache_dirty: wp.array2d[int],
   # Data out:
   xpos_out: wp.array2d[wp.vec3],
   xquat_out: wp.array2d[wp.quat],
   xanchor_out: wp.array2d[wp.vec3],
   xaxis_out: wp.array2d[wp.vec3],
+  xpos64_out: wp.array2d[wp.vec3d],
+  xanchor64_out: wp.array2d[wp.vec3d],
 ):
   worldid, branchid = wp.tid()
 
   start = body_branch_start[branchid]
   end = body_branch_start[branchid + 1]
 
+  # MuJoCo checks sleeping poses for external edits (engine_core_smooth.c:54-181).
+  # The preceding snapshot marks every tree affected by input or output edits.
+  if use_cache:
+    if branchid == 0:
+      cache_valid[worldid] = 1
+    treeid = body_treeid[body_branches[end - 1]]
+    if (
+      treeid >= 0
+      and tree_awake_in[worldid, treeid] == 0
+      and cache_dirty[worldid, treeid] == 0
+      and cache_dirty[worldid, cache_dirty.shape[1] - 1] == 0
+    ):
+      return
+
   qpos = qpos_in[worldid]
+  prev_bodyid = int(-1)
+  prev_xpos64 = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+  prev_xquat = wp.quat(1.0, 0.0, 0.0, 0.0)
 
   for i in range(start, end):
     bodyid = body_branches[i]
@@ -114,14 +175,20 @@ def _kinematics_branch(
       jnt_type_ = jnt_type[jntadr]
       if jnt_type_ == JointType.FREE:
         qadr = jnt_qposadr[jntadr]
-        xpos = wp.vec3(qpos[qadr], qpos[qadr + 1], qpos[qadr + 2])
+        xpos64 = wp.vec3d(wp.float64(qpos[qadr]), wp.float64(qpos[qadr + 1]), wp.float64(qpos[qadr + 2]))
+        xpos = _to_vec3(xpos64)
         xquat = wp.quat(qpos[qadr + 3], qpos[qadr + 4], qpos[qadr + 5], qpos[qadr + 6])
         xquat = wp.normalize(xquat)
 
+        xpos64_out[worldid, bodyid] = xpos64
+        xanchor64_out[worldid, jntadr] = xpos64
         xpos_out[worldid, bodyid] = xpos
         xquat_out[worldid, bodyid] = xquat
         xanchor_out[worldid, jntadr] = xpos
         xaxis_out[worldid, jntadr] = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
+        prev_bodyid = bodyid
+        prev_xpos64 = xpos64
+        prev_xquat = xquat
         continue
 
     # regular or no joints
@@ -132,21 +199,30 @@ def _kinematics_branch(
     # mocap bodies have world body as parent
     mocapid = body_mocapid[bodyid]
     if mocapid >= 0:
-      xpos = mocap_pos_in[worldid, mocapid]
+      loc_pos = mocap_pos_in[worldid, mocapid]
       xquat = mocap_quat_in[worldid, mocapid]
     else:
-      xpos = body_pos[worldid % body_pos.shape[0], bodyid]
+      loc_pos = body_pos[worldid % body_pos.shape[0], bodyid]
       xquat = body_quat[worldid % body_quat.shape[0], bodyid]
 
     if pid >= 0:
-      xpos = math.rot_vec_quat(xpos, xquat_out[worldid, pid]) + xpos_out[worldid, pid]
-      xquat = math.mul_quat(xquat_out[worldid, pid], xquat)
+      if pid == prev_bodyid:
+        pxpos64 = prev_xpos64
+        pxquat = prev_xquat
+      else:
+        pxpos64 = xpos64_out[worldid, pid]
+        pxquat = xquat_out[worldid, pid]
+      xpos64 = pxpos64 + _to_vec3d(math.rot_vec_quat(loc_pos, pxquat))
+      xquat = math.mul_quat(pxquat, xquat)
+    else:
+      xpos64 = _to_vec3d(loc_pos)
 
     for _ in range(jntnum):
       qadr = jnt_qposadr[jntadr]
       jnt_type_ = jnt_type[jntadr]
       jnt_axis_ = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
-      xanchor = math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat) + xpos
+      jnt_pos_val = jnt_pos[jnt_pos_id, jntadr]
+      xanchor64 = xpos64 + _to_vec3d(math.rot_vec_quat(jnt_pos_val, xquat))
       xaxis = math.rot_vec_quat(jnt_axis_, xquat)
 
       if jnt_type_ == JointType.BALL:
@@ -154,23 +230,172 @@ def _kinematics_branch(
         qloc = wp.normalize(qloc)
         xquat = math.mul_quat(xquat, qloc)
         # correct for off-center rotation
-        xpos = xanchor - math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat)
+        xpos64 = xanchor64 - _to_vec3d(math.rot_vec_quat(jnt_pos_val, xquat))
       elif jnt_type_ == JointType.SLIDE:
-        xpos += xaxis * (qpos[qadr] - qpos0[worldid % qpos0.shape[0], qadr])
+        xpos64 += _to_vec3d(xaxis * (qpos[qadr] - qpos0[worldid % qpos0.shape[0], qadr]))
       elif jnt_type_ == JointType.HINGE:
         qpos0_ = qpos0[worldid % qpos0.shape[0], qadr]
         qloc_ = math.axis_angle_to_quat(jnt_axis_, qpos[qadr] - qpos0_)
         xquat = math.mul_quat(xquat, qloc_)
         # correct for off-center rotation
-        xpos = xanchor - math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat)
+        xpos64 = xanchor64 - _to_vec3d(math.rot_vec_quat(jnt_pos_val, xquat))
 
-      xanchor_out[worldid, jntadr] = xanchor
+      xanchor64_out[worldid, jntadr] = xanchor64
+      xanchor_out[worldid, jntadr] = _to_vec3(xanchor64)
       xaxis_out[worldid, jntadr] = xaxis
       jntadr += 1
 
     xquat = wp.normalize(xquat)
-    xpos_out[worldid, bodyid] = xpos
+    xpos64_out[worldid, bodyid] = xpos64
+    xpos_out[worldid, bodyid] = _to_vec3(xpos64)
     xquat_out[worldid, bodyid] = xquat
+    prev_bodyid = bodyid
+    prev_xpos64 = xpos64
+    prev_xquat = xquat
+
+
+class _KinematicsWorkspace:
+  """Snapshots used to identify sleeping paths whose kinematics remain valid."""
+
+  def __init__(self, mjm, d):
+    device = d.qpos.device
+    body_shape = (d.nworld, mjm.nbody)
+    joint_shape = (d.nworld, mjm.njnt)
+    self.valid = wp.zeros(d.nworld, dtype=int, device=device)
+    self.dirty = wp.empty((d.nworld, mjm.ntree + 1), dtype=int, device=device)
+    self.mocap_pos = wp.empty_like(d.mocap_pos)
+    self.mocap_quat = wp.empty_like(d.mocap_quat)
+    self.qpos = wp.empty_like(d.qpos)
+    self.qpos0 = wp.empty_like(d.qpos)
+    self.body_pos = wp.empty(body_shape, dtype=wp.vec3, device=device)
+    self.body_quat = wp.empty(body_shape, dtype=wp.quat, device=device)
+    self.jnt_pos = wp.empty(joint_shape, dtype=wp.vec3, device=device)
+    self.jnt_axis = wp.empty(joint_shape, dtype=wp.vec3, device=device)
+    self.xpos = wp.empty_like(d.xpos)
+    self.xquat = wp.empty_like(d.xquat)
+    self.xpos64 = wp.empty_like(d.xpos64)
+    self.xanchor = wp.empty_like(d.xanchor)
+    self.xaxis = wp.empty_like(d.xaxis)
+    self.xanchor64 = wp.empty_like(d.xanchor64)
+
+
+@wp.kernel
+def _clear_kinematics_dirty(valid: wp.array[int], dirty: wp.array2d[int]):
+  world, tree = wp.tid()
+  dirty[world, tree] = int(tree == dirty.shape[1] - 1 and valid[world] == 0)
+
+
+@wp.kernel
+def _snapshot_kinematics(
+  body_treeid: wp.array[int],
+  body_mocapid: wp.array[int],
+  body_jntadr: wp.array[int],
+  body_jntnum: wp.array[int],
+  jnt_type: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  tree_awake: wp.array2d[int],
+  valid: wp.array[int],
+  mocap_pos: wp.array2d[wp.vec3],
+  mocap_quat: wp.array2d[wp.quat],
+  qpos: wp.array2d[float],
+  qpos0: wp.array2d[float],
+  body_pos: wp.array2d[wp.vec3],
+  body_quat: wp.array2d[wp.quat],
+  jnt_pos: wp.array2d[wp.vec3],
+  jnt_axis: wp.array2d[wp.vec3],
+  xpos: wp.array2d[wp.vec3],
+  xquat: wp.array2d[wp.quat],
+  xpos64: wp.array2d[wp.vec3d],
+  xanchor: wp.array2d[wp.vec3],
+  xaxis: wp.array2d[wp.vec3],
+  xanchor64: wp.array2d[wp.vec3d],
+  dirty_out: wp.array2d[int],
+  mocap_pos_out: wp.array2d[wp.vec3],
+  mocap_quat_out: wp.array2d[wp.quat],
+  qpos_out: wp.array2d[float],
+  qpos0_out: wp.array2d[float],
+  body_pos_out: wp.array2d[wp.vec3],
+  body_quat_out: wp.array2d[wp.quat],
+  jnt_pos_out: wp.array2d[wp.vec3],
+  jnt_axis_out: wp.array2d[wp.vec3],
+  xpos_out: wp.array2d[wp.vec3],
+  xquat_out: wp.array2d[wp.quat],
+  xpos64_out: wp.array2d[wp.vec3d],
+  xanchor_out: wp.array2d[wp.vec3],
+  xaxis_out: wp.array2d[wp.vec3],
+  xanchor64_out: wp.array2d[wp.vec3d],
+):
+  world, body = wp.tid()
+  tree = body_treeid[body]
+  compare = valid[world] != 0
+  if tree >= 0 and tree_awake[world, tree] != 0:
+    compare = False
+  bp = body_pos[world % body_pos.shape[0], body]
+  bq = body_quat[world % body_quat.shape[0], body]
+  xp, xq, xp64 = xpos[world, body], xquat[world, body], xpos64[world, body]
+  changed = bool(False)
+  if compare:
+    changed = (
+      not _same_vec3_bits(bp, body_pos_out[world, body])
+      or not _same_quat_bits(bq, body_quat_out[world, body])
+      or not _same_vec3_bits(xp, xpos_out[world, body])
+      or not _same_quat_bits(xq, xquat_out[world, body])
+      or not _same_vec3d_bits(xp64, xpos64_out[world, body])
+    )
+  body_pos_out[world, body] = bp
+  body_quat_out[world, body] = bq
+  xpos_out[world, body] = xp
+  xquat_out[world, body] = xq
+  xpos64_out[world, body] = xp64
+  mocap = body_mocapid[body]
+  if mocap >= 0:
+    mp = mocap_pos[world, mocap]
+    mq = mocap_quat[world, mocap]
+    if compare and not changed:
+      changed = (
+        not _same_vec3_bits(mp, mocap_pos_out[world, mocap])
+        or not _same_quat_bits(mq, mocap_quat_out[world, mocap])
+      )
+    mocap_pos_out[world, mocap] = mp
+    mocap_quat_out[world, mocap] = mq
+  first = body_jntadr[body]
+  for jnt in range(first, first + body_jntnum[body]):
+    jp = jnt_pos[world % jnt_pos.shape[0], jnt]
+    ja = jnt_axis[world % jnt_axis.shape[0], jnt]
+    xa, xx, xa64 = xanchor[world, jnt], xaxis[world, jnt], xanchor64[world, jnt]
+    if compare and not changed:
+      changed = (
+        not _same_vec3_bits(jp, jnt_pos_out[world, jnt])
+        or not _same_vec3_bits(ja, jnt_axis_out[world, jnt])
+        or not _same_vec3_bits(xa, xanchor_out[world, jnt])
+        or not _same_vec3_bits(xx, xaxis_out[world, jnt])
+        or not _same_vec3d_bits(xa64, xanchor64_out[world, jnt])
+      )
+    jnt_pos_out[world, jnt] = jp
+    jnt_axis_out[world, jnt] = ja
+    xanchor_out[world, jnt] = xa
+    xaxis_out[world, jnt] = xx
+    xanchor64_out[world, jnt] = xa64
+    qadr = jnt_qposadr[jnt]
+    qnum = int(1)
+    if jnt_type[jnt] == JointType.FREE:
+      qnum = 7
+    elif jnt_type[jnt] == JointType.BALL:
+      qnum = 4
+    for q in range(qadr, qadr + qnum):
+      v = qpos[world, q]
+      v0 = qpos0[world % qpos0.shape[0], q]
+      if compare and not changed:
+        if (
+          wp.cast(v, wp.int32) != wp.cast(qpos_out[world, q], wp.int32)
+          or wp.cast(v0, wp.int32) != wp.cast(qpos0_out[world, q], wp.int32)
+        ):
+          changed = True
+      qpos_out[world, q] = v
+      qpos0_out[world, q] = v0
+  if changed:
+    target = tree if tree >= 0 else dirty_out.shape[1] - 1
+    wp.atomic_or(dirty_out, world, target, 1)
 
 
 @wp.kernel
@@ -179,16 +404,19 @@ def _compute_body_inertial_frames(
   body_ipos: wp.array2d[wp.vec3],
   body_iquat: wp.array2d[wp.quat],
   # Data in:
-  xpos_in: wp.array2d[wp.vec3],
+  xpos64_in: wp.array2d[wp.vec3d],
   xquat_in: wp.array2d[wp.quat],
   # Data out:
   xipos_out: wp.array2d[wp.vec3],
   xiquat_out: wp.array2d[wp.quat],
+  xipos64_out: wp.array2d[wp.vec3d],
 ):
   worldid, bodyid = wp.tid()
-  xpos = xpos_in[worldid, bodyid]
+  xpos64 = xpos64_in[worldid, bodyid]
   xquat = xquat_in[worldid, bodyid]
-  xipos_out[worldid, bodyid] = xpos + math.rot_vec_quat(body_ipos[worldid % body_ipos.shape[0], bodyid], xquat)
+  xipos64 = xpos64 + _to_vec3d(math.rot_vec_quat(body_ipos[worldid % body_ipos.shape[0], bodyid], xquat))
+  xipos64_out[worldid, bodyid] = xipos64
+  xipos_out[worldid, bodyid] = _to_vec3(xipos64)
   xiquat_out[worldid, bodyid] = math.mul_quat(xquat, body_iquat[worldid % body_iquat.shape[0], bodyid])
 
 
@@ -202,7 +430,7 @@ def _geom_local_to_global(
   geom_pos: wp.array2d[wp.vec3],
   geom_quat: wp.array2d[wp.quat],
   # Data in:
-  xpos_in: wp.array2d[wp.vec3],
+  xpos64_in: wp.array2d[wp.vec3d],
   xquat_in: wp.array2d[wp.quat],
   # Data out:
   geom_xpos_out: wp.array2d[wp.vec3],
@@ -216,9 +444,11 @@ def _geom_local_to_global(
     # for such static geoms, geom_xpos and geom_xquat are computed only once during make_data
     return
 
-  xpos = xpos_in[worldid, bodyid]
+  xpos64 = xpos64_in[worldid, bodyid]
   xquat = xquat_in[worldid, bodyid]
-  geom_xpos_out[worldid, geomid] = xpos + math.rot_vec_quat(geom_pos[worldid % geom_pos.shape[0], geomid], xquat)
+  geom_xpos_out[worldid, geomid] = _to_vec3(
+    xpos64 + _to_vec3d(math.rot_vec_quat(geom_pos[worldid % geom_pos.shape[0], geomid], xquat))
+  )
   geom_xquat_out[worldid, geomid] = math.mul_quat(xquat, geom_quat[worldid % geom_quat.shape[0], geomid])
 
 
@@ -229,17 +459,20 @@ def _site_local_to_global(
   site_pos: wp.array2d[wp.vec3],
   site_quat: wp.array2d[wp.quat],
   # Data in:
-  xpos_in: wp.array2d[wp.vec3],
+  xpos64_in: wp.array2d[wp.vec3d],
   xquat_in: wp.array2d[wp.quat],
   # Data out:
   site_xpos_out: wp.array2d[wp.vec3],
   site_xquat_out: wp.array2d[wp.quat],
+  site_xpos64_out: wp.array2d[wp.vec3d],
 ):
   worldid, siteid = wp.tid()
   bodyid = site_bodyid[siteid]
-  xpos = xpos_in[worldid, bodyid]
+  xpos64 = xpos64_in[worldid, bodyid]
   xquat = xquat_in[worldid, bodyid]
-  site_xpos_out[worldid, siteid] = xpos + math.rot_vec_quat(site_pos[worldid % site_pos.shape[0], siteid], xquat)
+  site_xpos64 = xpos64 + _to_vec3d(math.rot_vec_quat(site_pos[worldid % site_pos.shape[0], siteid], xquat))
+  site_xpos64_out[worldid, siteid] = site_xpos64
+  site_xpos_out[worldid, siteid] = _to_vec3(site_xpos64)
   site_xquat_out[worldid, siteid] = math.mul_quat(xquat, site_quat[worldid % site_quat.shape[0], siteid])
 
 
@@ -465,54 +698,102 @@ def _flex_edges(
 @event_scope
 def kinematics1(m: Model, d: Data):
   """Computes body poses and joint anchors and axes."""
-  wp.launch(
-    _kinematics_branch,
-    dim=(d.nworld, m.nbranch),
-    inputs=[
-      m.qpos0,
-      m.body_parentid,
-      m.body_mocapid,
-      m.body_jntnum,
-      m.body_jntadr,
-      m.body_pos,
-      m.body_quat,
-      m.jnt_type,
-      m.jnt_qposadr,
-      m.jnt_pos,
-      m.jnt_axis,
-      m.body_branches,
-      m.body_branch_start,
-      d.qpos,
-      d.mocap_pos,
-      d.mocap_quat,
-    ],
-    outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],
-  )
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  cache = getattr(d, "_kinematics_workspace", None) if enable_sleep else None
+
+  def _run():
+    if cache is not None:
+      wp.launch(_clear_kinematics_dirty, dim=(d.nworld, m.ntree + 1), inputs=[cache.valid], outputs=[cache.dirty])
+      wp.launch(
+        _snapshot_kinematics,
+        dim=(d.nworld, m.nbody),
+        inputs=[
+          m.body_treeid, m.body_mocapid, m.body_jntadr, m.body_jntnum, m.jnt_type, m.jnt_qposadr,
+          d.tree_awake, cache.valid, d.mocap_pos, d.mocap_quat, d.qpos, m.qpos0,
+          m.body_pos, m.body_quat, m.jnt_pos, m.jnt_axis,
+          d.xpos, d.xquat, d.xpos64, d.xanchor, d.xaxis, d.xanchor64,
+        ],
+        outputs=[
+          cache.dirty, cache.mocap_pos, cache.mocap_quat, cache.qpos, cache.qpos0,
+          cache.body_pos, cache.body_quat, cache.jnt_pos, cache.jnt_axis,
+          cache.xpos, cache.xquat, cache.xpos64, cache.xanchor, cache.xaxis, cache.xanchor64,
+        ],
+      )
+    wp.launch(
+      _kinematics_branch,
+      dim=(d.nworld, m.nbranch),
+      inputs=[
+        m.qpos0,
+        m.body_parentid,
+        m.body_mocapid,
+        m.body_jntnum,
+        m.body_jntadr,
+        m.body_treeid,
+        m.body_pos,
+        m.body_quat,
+        m.jnt_type,
+        m.jnt_qposadr,
+        m.jnt_pos,
+        m.jnt_axis,
+        m.body_branches,
+        m.body_branch_start,
+        d.qpos,
+        d.mocap_pos,
+        d.mocap_quat,
+        d.tree_awake,
+        cache is not None,
+        cache.valid if cache is not None else d.ntree_awake,
+        cache.dirty if cache is not None else d.tree_awake,
+      ],
+      outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis, d.xpos64, d.xanchor64],
+    )
+
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @event_scope
 def kinematics2(m: Model, d: Data):
   """Computes global body inertial frames, geoms, and sites from body poses."""
-  wp.launch(
-    _compute_body_inertial_frames,
-    dim=(d.nworld, m.nbody),
-    inputs=[m.body_ipos, m.body_iquat, d.xpos, d.xquat],
-    outputs=[d.xipos, d.xiquat],
-  )
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
 
-  wp.launch(
-    _geom_local_to_global,
-    dim=(d.nworld, m.ngeom),
-    inputs=[m.body_rootid, m.body_weldid, m.body_mocapid, m.geom_bodyid, m.geom_pos, m.geom_quat, d.xpos, d.xquat],
-    outputs=[d.geom_xpos, d.geom_xquat],
-  )
+  def _run():
+    wp.launch(
+      _compute_body_inertial_frames,
+      dim=(d.nworld, m.nbody),
+      inputs=[m.body_ipos, m.body_iquat, d.xpos64, d.xquat],
+      outputs=[d.xipos, d.xiquat, d.xipos64],
+    )
 
-  wp.launch(
-    _site_local_to_global,
-    dim=(d.nworld, m.nsite),
-    inputs=[m.site_bodyid, m.site_pos, m.site_quat, d.xpos, d.xquat],
-    outputs=[d.site_xpos, d.site_xquat],
-  )
+    wp.launch(
+      _geom_local_to_global,
+      dim=(d.nworld, m.ngeom),
+      inputs=[
+        m.body_rootid,
+        m.body_weldid,
+        m.body_mocapid,
+        m.geom_bodyid,
+        m.geom_pos,
+        m.geom_quat,
+        d.xpos64,
+        d.xquat,
+      ],
+      outputs=[d.geom_xpos, d.geom_xquat],
+    )
+
+    wp.launch(
+      _site_local_to_global,
+      dim=(d.nworld, m.nsite),
+      inputs=[m.site_bodyid, m.site_pos, m.site_quat, d.xpos64, d.xquat],
+      outputs=[d.site_xpos, d.site_xquat, d.site_xpos64],
+    )
+
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @event_scope
@@ -920,27 +1201,162 @@ def _subtree_com(
   body_subtreemass: wp.array2d[float],
   body_subtreenum: wp.array[int],
   # Data in:
-  xipos_in: wp.array2d[wp.vec3],
+  xipos64_in: wp.array2d[wp.vec3d],
   # Data out:
   subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
 ):
   """Mass-weighted com of the subtree, the contiguous body range [b, b + body_subtreenum[b])."""
   worldid, bodyid = wp.tid()
   if bodyid == 0:  # summed from the tree roots in _subtree_com_world
     return
   mass_id = worldid % body_mass.shape[0]
-
-  com = wp.vec3(0.0)
+  ref64 = xipos64_in[worldid, bodyid]
+  com_rel64 = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+  mass64 = wp.float64(0.0)
   for j in range(bodyid, bodyid + body_subtreenum[bodyid]):
-    com += xipos_in[worldid, j] * body_mass[mass_id, j]
+    mj = wp.float64(body_mass[mass_id, j])
+    com_rel64 += (xipos64_in[worldid, j] - ref64) * mj
+    mass64 += mj
 
   mass = body_subtreemass[worldid % body_subtreemass.shape[0], bodyid]
   # massless subtree: use the body inertial frame, as in mj_comPos
-  if mass < MJ_MINVAL:
-    com = xipos_in[worldid, bodyid]
+  if mass < MJ_MINVAL or mass64 < wp.float64(MJ_MINVAL):
+    com64 = ref64
   else:
-    com /= mass
-  subtree_com_out[worldid, bodyid] = com
+    com64 = ref64 + com_rel64 / mass64
+  subtree_com64_out[worldid, bodyid] = com64
+  subtree_com_out[worldid, bodyid] = _to_vec3(com64)
+
+
+@wp.func
+def _subtree_com_group(
+  worldid: int,
+  g: int,
+  # Model:
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  body_child_ptr: wp.array[int],
+  body_child: wp.array[int],
+  body_com_group_ptr: wp.array[int],
+  body_com_group_body: wp.array[int],
+  # Data in:
+  xipos64_in: wp.array2d[wp.vec3d],
+  # Scratch & Data out:
+  subtree_mass64_out: wp.array2d[wp.float64],
+  subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
+):
+  """Bottom-up subtree CoM reduction along one collapsed unary body chain."""
+  start = body_com_group_ptr[g]
+  end = body_com_group_ptr[g + 1]
+  mass_id = worldid % body_mass.shape[0]
+  submass_id = worldid % body_subtreemass.shape[0]
+
+  prev_com64 = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+  prev_mass64 = wp.float64(0.0)
+
+  for x in range(start, end):
+    bodyid = body_com_group_body[x]
+    ref64 = xipos64_in[worldid, bodyid]
+    mass64 = wp.float64(body_mass[mass_id, bodyid])
+    com_rel64 = wp.vec3d(wp.float64(0.0), wp.float64(0.0), wp.float64(0.0))
+    if x == start:
+      for t in range(body_child_ptr[bodyid], body_child_ptr[bodyid + 1]):
+        c = body_child[t]
+        mc = subtree_mass64_out[worldid, c]
+        if mc > wp.float64(0.0):
+          com_rel64 += (subtree_com64_out[worldid, c] - ref64) * mc
+          mass64 += mc
+    else:
+      if prev_mass64 > wp.float64(0.0):
+        com_rel64 += (prev_com64 - ref64) * prev_mass64
+        mass64 += prev_mass64
+
+    mass = body_subtreemass[submass_id, bodyid]
+    if mass < MJ_MINVAL or mass64 < wp.float64(MJ_MINVAL):
+      com64 = ref64
+    else:
+      com64 = ref64 + com_rel64 / mass64
+    subtree_com64_out[worldid, bodyid] = com64
+    subtree_com_out[worldid, bodyid] = _to_vec3(com64)
+    prev_com64 = com64
+    prev_mass64 = mass64
+    if x == end - 1:
+      subtree_mass64_out[worldid, bodyid] = mass64
+
+
+@wp.kernel
+def _subtree_com_level(
+  offset: int,
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  body_child_ptr: wp.array[int],
+  body_child: wp.array[int],
+  body_com_group_ptr: wp.array[int],
+  body_com_group_body: wp.array[int],
+  xipos64_in: wp.array2d[wp.vec3d],
+  subtree_mass64_out: wp.array2d[wp.float64],
+  subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
+):
+  worldid, group = wp.tid()
+  _subtree_com_group(
+    worldid,
+    offset + group,
+    body_mass,
+    body_subtreemass,
+    body_child_ptr,
+    body_child,
+    body_com_group_ptr,
+    body_com_group_body,
+    xipos64_in,
+    subtree_mass64_out,
+    subtree_com_out,
+    subtree_com64_out,
+  )
+
+
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _com_level_sync():
+  pass
+
+
+@wp.kernel
+def _subtree_com_fused(
+  level_offsets: wp.array[int],
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  body_child_ptr: wp.array[int],
+  body_child: wp.array[int],
+  body_com_group_ptr: wp.array[int],
+  body_com_group_body: wp.array[int],
+  xipos64_in: wp.array2d[wp.vec3d],
+  subtree_mass64_out: wp.array2d[wp.float64],
+  subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
+):
+  """Run the same bottom-up groups in one block, synchronizing between levels."""
+  worldid, lane = wp.tid()
+  for level in range(level_offsets.shape[0] - 1):
+    start = level_offsets[level]
+    end = level_offsets[level + 1]
+    for group in range(start + lane, end, wp.block_dim()):
+      _subtree_com_group(
+        worldid,
+        group,
+        body_mass,
+        body_subtreemass,
+        body_child_ptr,
+        body_child,
+        body_com_group_ptr,
+        body_com_group_body,
+        xipos64_in,
+        subtree_mass64_out,
+        subtree_com_out,
+        subtree_com64_out,
+      )
+    _com_level_sync()
 
 
 @wp.kernel
@@ -951,26 +1367,32 @@ def _subtree_com_world(
   body_subtreemass: wp.array2d[float],
   body_subtreenum: wp.array[int],
   # Data in:
-  xipos_in: wp.array2d[wp.vec3],
-  subtree_com_in: wp.array2d[wp.vec3],
+  xipos64_in: wp.array2d[wp.vec3d],
+  subtree_com64_in: wp.array2d[wp.vec3d],
   # Data out:
   subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
 ):
   worldid = wp.tid()
   subtreemass_id = worldid % body_subtreemass.shape[0]
 
-  com = xipos_in[worldid, 0] * body_mass[worldid % body_mass.shape[0], 0]
+  m0 = wp.float64(body_mass[worldid % body_mass.shape[0], 0])
+  com64 = xipos64_in[worldid, 0] * m0
+  mass64 = m0
   rootid = int(1)
   while rootid < nbody:
-    com += subtree_com_in[worldid, rootid] * body_subtreemass[subtreemass_id, rootid]
+    mr = wp.float64(body_subtreemass[subtreemass_id, rootid])
+    com64 += subtree_com64_in[worldid, rootid] * mr
+    mass64 += mr
     rootid += body_subtreenum[rootid]
 
   mass = body_subtreemass[subtreemass_id, 0]
-  if mass < MJ_MINVAL:
-    com = xipos_in[worldid, 0]
+  if mass < MJ_MINVAL or mass64 < wp.float64(MJ_MINVAL):
+    com64 = xipos64_in[worldid, 0]
   else:
-    com /= mass
-  subtree_com_out[worldid, 0] = com
+    com64 /= mass64
+  subtree_com64_out[worldid, 0] = com64
+  subtree_com_out[worldid, 0] = _to_vec3(com64)
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -985,6 +1407,7 @@ def _subtree_com_world_tiled(
   rootid_in: wp.array[int],
   # Data out:
   subtree_com_out: wp.array2d[wp.vec3],
+  subtree_com64_out: wp.array2d[wp.vec3d],
 ):
   worldid, lane = wp.tid()
   subtreemass_id = worldid % body_subtreemass.shape[0]
@@ -992,7 +1415,9 @@ def _subtree_com_world_tiled(
   mass = body_subtreemass[subtreemass_id, 0]
   if mass < MJ_MINVAL:
     if lane == 0:
-      subtree_com_out[worldid, 0] = xipos_in[worldid, 0]
+      pos0 = xipos_in[worldid, 0]
+      subtree_com_out[worldid, 0] = pos0
+      subtree_com64_out[worldid, 0] = _to_vec3d(pos0)
     return
 
   com = wp.vec3()
@@ -1008,7 +1433,9 @@ def _subtree_com_world_tiled(
         com += root_com[i] * root_mass[i]
 
   if lane == 0:
-    subtree_com_out[worldid, 0] = com / mass
+    com0 = com / mass
+    subtree_com_out[worldid, 0] = com0
+    subtree_com64_out[worldid, 0] = _to_vec3d(com0)
 
 
 @wp.func
@@ -1045,9 +1472,9 @@ def _cinert(
   body_mass: wp.array2d[float],
   body_inertia: wp.array2d[wp.vec3],
   # Data in:
-  xipos_in: wp.array2d[wp.vec3],
+  xipos64_in: wp.array2d[wp.vec3d],
   xiquat_in: wp.array2d[wp.quat],
-  subtree_com_in: wp.array2d[wp.vec3],
+  subtree_com64_in: wp.array2d[wp.vec3d],
   # Data out:
   cinert_out: wp.array2d[vec10],
 ):
@@ -1055,7 +1482,7 @@ def _cinert(
   mat = math.quat_to_mat(xiquat_in[worldid, bodyid])
   inert = body_inertia[worldid % body_inertia.shape[0], bodyid]
   mass = body_mass[worldid % body_mass.shape[0], bodyid]
-  dif = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
+  dif = _to_vec3(xipos64_in[worldid, bodyid] - subtree_com64_in[worldid, body_rootid[bodyid]])
   cinert_out[worldid, bodyid] = inert_com(mass, inert, mat, dif)
 
 
@@ -1068,9 +1495,9 @@ def _cdof(
   jnt_bodyid: wp.array[int],
   # Data in:
   xquat_in: wp.array2d[wp.quat],
-  xanchor_in: wp.array2d[wp.vec3],
+  xanchor64_in: wp.array2d[wp.vec3d],
   xaxis_in: wp.array2d[wp.vec3],
-  subtree_com_in: wp.array2d[wp.vec3],
+  subtree_com64_in: wp.array2d[wp.vec3d],
   # Data out:
   cdof_out: wp.array2d[wp.spatial_vector],
 ):
@@ -1082,7 +1509,7 @@ def _cdof(
   xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
 
   # compute com-anchor vector
-  offset = subtree_com_in[worldid, body_rootid[bodyid]] - xanchor_in[worldid, jntid]
+  offset = _to_vec3(subtree_com64_in[worldid, body_rootid[bodyid]] - xanchor64_in[worldid, jntid])
 
   res = cdof_out[worldid]
   if jnt_type_ == JointType.FREE:
@@ -1112,39 +1539,93 @@ def com_pos(m: Model, d: Data):
   positions over each subtree, divides by total mass, and computes composite inertias and motion
   degrees of freedom in the subtree CoM frame.
   """
-  wp.launch(
-    _subtree_com,
-    dim=(d.nworld, m.nbody),
-    inputs=[m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos],
-    outputs=[d.subtree_com],
-  )
-  if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
-    wp.launch_tiled(
-      _subtree_com_world_tiled,
-      dim=d.nworld,
-      inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1]],
-      outputs=[d.subtree_com],
-      block_dim=WORLD_SUM_BLOCK,
-    )
-  else:
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+
+  def _run():
+    if m.body_com_levels and d.nworld == 1 and d.qpos.device.is_cuda and max(n for _, n in m.body_com_levels) <= 512:
+      # At most two groups per lane in the widest level. Barriers preserve
+      # the bottom-up order without one CUDA graph node per level.
+      wp.launch_tiled(
+        _subtree_com_fused,
+        dim=d.nworld,
+        inputs=[
+          m.body_com_level_offsets,
+          m.body_mass,
+          m.body_subtreemass,
+          m.body_child_ptr,
+          m.body_child,
+          m.body_com_group_ptr,
+          m.body_com_group_body,
+          d.xipos64,
+        ],
+        outputs=[d.subtree_mass64, d.subtree_com, d.subtree_com64],
+        block_dim=256,
+      )
+    elif m.body_com_levels:
+      for start, count in m.body_com_levels:
+        wp.launch(
+          _subtree_com_level,
+          dim=(d.nworld, count),
+          inputs=[
+            start,
+            m.body_mass,
+            m.body_subtreemass,
+            m.body_child_ptr,
+            m.body_child,
+            m.body_com_group_ptr,
+            m.body_com_group_body,
+            d.xipos64,
+          ],
+          outputs=[d.subtree_mass64, d.subtree_com, d.subtree_com64],
+        )
+    else:
+      wp.launch(
+        _subtree_com,
+        dim=(d.nworld, m.nbody),
+        inputs=[m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos64],
+        outputs=[d.subtree_com, d.subtree_com64],
+      )
+    if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
+      wp.launch_tiled(
+        _subtree_com_world_tiled,
+        dim=d.nworld,
+        inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1]],
+        outputs=[d.subtree_com, d.subtree_com64],
+        block_dim=WORLD_SUM_BLOCK,
+      )
+    else:
+      wp.launch(
+        _subtree_com_world,
+        dim=d.nworld,
+        inputs=[m.nbody, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos64, d.subtree_com64],
+        outputs=[d.subtree_com, d.subtree_com64],
+      )
     wp.launch(
-      _subtree_com_world,
-      dim=d.nworld,
-      inputs=[m.nbody, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.subtree_com],
-      outputs=[d.subtree_com],
+      _cinert,
+      dim=(d.nworld, m.nbody),
+      inputs=[m.body_rootid, m.body_mass, m.body_inertia, d.xipos64, d.xiquat, d.subtree_com64],
+      outputs=[d.cinert],
     )
-  wp.launch(
-    _cinert,
-    dim=(d.nworld, m.nbody),
-    inputs=[m.body_rootid, m.body_mass, m.body_inertia, d.xipos, d.xiquat, d.subtree_com],
-    outputs=[d.cinert],
-  )
-  wp.launch(
-    _cdof,
-    dim=(d.nworld, m.njnt),
-    inputs=[m.body_rootid, m.jnt_type, m.jnt_dofadr, m.jnt_bodyid, d.xquat, d.xanchor, d.xaxis, d.subtree_com],
-    outputs=[d.cdof],
-  )
+    wp.launch(
+      _cdof,
+      dim=(d.nworld, m.njnt),
+      inputs=[
+        m.body_rootid,
+        m.jnt_type,
+        m.jnt_dofadr,
+        m.jnt_bodyid,
+        d.xquat,
+        d.xanchor64,
+        d.xaxis,
+        d.subtree_com64,
+      ],
+      outputs=[d.cdof],
+    )
+
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @wp.func
@@ -1418,11 +1899,10 @@ def _M(enable_sleep: bool = False):
 
 @event_scope
 def crb(m: Model, d: Data):
-  """Computes composite rigid body inertias for each body and the joint-space inertia matrix.
-
-  Sums each body's com-based inertia over its subtree and computes the joint-space inertia matrix
-  in either sparse or dense format, depending on model options.
-  """
+  """Computes composite rigid body inertias for each body and the joint-space inertia matrix."""
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    mass_f64.assemble(m, d)
+    return
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   wp.launch(
     _crb_subtree(enable_sleep),
@@ -1539,6 +2019,9 @@ def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = 
 @event_scope
 def tendon_armature(m: Model, d: Data):
   """Add tendon armature to M."""
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    mass_f64.tendon_armature(m, d)
+    return
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
@@ -1714,6 +2197,8 @@ def _factor_i_sparse(m: Model, d: Data, M: wp.array2d[float], L: wp.array2d[floa
   )
 
 
+
+
 @cache_kernel
 def _small_cholesky_factorize_block(block_size: int, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
@@ -1832,11 +2317,10 @@ def _factor_blocks(
 
 @event_scope
 def factor_m(m: Model, d: Data):
-  """Factorization of inertia-like matrix M, assumed spd.
-
-  Compact blocks use reciprocal diagonals, full small blocks use scalar Cholesky, larger dense
-  blocks use tile Cholesky, and oversized blocks use sparse LDL.
-  """
+  """Factorization of inertia-like matrix M, assumed spd."""
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    mass64.factor_m(m, d)
+    return
   if m.M_tiles:
     _factor_blocks(m, d, d.M, d.qLD, d.qLDiagInv)
   if d.qLD.shape[1] > m.qLD_block_total:
@@ -1861,49 +2345,60 @@ def _rne_cacc_world(m: Model, d: Data):
     wp.launch(_cacc_world, dim=[d.nworld], inputs=[m.opt.gravity], outputs=[d.cacc])
 
 
-@wp.kernel
-def _cacc_branch(
-  # Model:
-  body_parentid: wp.array[int],
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  body_branches: wp.array[int],
-  body_branch_start: wp.array[int],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  cdof_dot_in: wp.array2d[wp.spatial_vector],
-  # In:
-  flg_acc: bool,
-  # Data out:
-  cacc_out: wp.array2d[wp.spatial_vector],
-):
-  worldid, branchid = wp.tid()
+@cache_kernel
+def _cacc_branch(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_parentid: wp.array[int],
+    body_treeid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_branches: wp.array[int],
+    body_branch_start: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    qacc_in: wp.array2d[float],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cdof_dot_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    flg_acc: bool,
+    # Data out:
+    cacc_out: wp.array2d[wp.spatial_vector],
+  ):
+    worldid, branchid = wp.tid()
 
-  start = body_branch_start[branchid]
-  end = body_branch_start[branchid + 1]
+    start = body_branch_start[branchid]
+    end = body_branch_start[branchid + 1]
 
-  bodyid = body_branches[start]
-  pid = body_parentid[bodyid]
-  local_cacc = cacc_out[worldid, pid]
-  for i in range(start, end):
-    bodyid = body_branches[i]
-    dofnum = body_dofnum[bodyid]
-    dofadr = body_dofadr[bodyid]
-    for j in range(dofnum):
-      local_cacc += cdof_dot_in[worldid, dofadr + j] * qvel_in[worldid, dofadr + j]
-      if flg_acc:
-        local_cacc += cdof_in[worldid, dofadr + j] * qacc_in[worldid, dofadr + j]
-    cacc_out[worldid, bodyid] = local_cacc
+    bodyid = body_branches[start]
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+        return
+    pid = body_parentid[bodyid]
+    local_cacc = cacc_out[worldid, pid]
+    for i in range(start, end):
+      bodyid = body_branches[i]
+      dofnum = body_dofnum[bodyid]
+      dofadr = body_dofadr[bodyid]
+      for j in range(dofnum):
+        local_cacc += cdof_dot_in[worldid, dofadr + j] * qvel_in[worldid, dofadr + j]
+        if flg_acc:
+          local_cacc += cdof_in[worldid, dofadr + j] * qacc_in[worldid, dofadr + j]
+      cacc_out[worldid, bodyid] = local_cacc
+
+  return kernel
 
 
 def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) and not flg_acc
   wp.launch(
-    _cacc_branch,
+    _cacc_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
     inputs=[
       m.body_parentid,
+      m.body_treeid,
       m.body_dofnum,
       m.body_dofadr,
       m.body_branches,
@@ -1912,57 +2407,77 @@ def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
       d.qacc,
       d.cdof,
       d.cdof_dot,
+      d.tree_awake,
       flg_acc,
     ],
     outputs=[d.cacc],
   )
 
 
-@wp.kernel
-def _cfrc(
-  # Data in:
-  cinert_in: wp.array2d[vec10],
-  cvel_in: wp.array2d[wp.spatial_vector],
-  cacc_in: wp.array2d[wp.spatial_vector],
-  cfrc_ext_in: wp.array2d[wp.spatial_vector],
-  # In:
-  flg_cfrc_ext: bool,
-  # Out:
-  cfrc_body_out: wp.array2d[wp.spatial_vector],
-):
-  worldid, bodyid = wp.tid()
-  if bodyid == 0:
-    cfrc_body_out[worldid, 0] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    return
-  cacc = cacc_in[worldid, bodyid]
-  cinert = cinert_in[worldid, bodyid]
-  cvel = cvel_in[worldid, bodyid]
-  frc = math.inert_vec(cinert, cacc)
-  frc += math.motion_cross_force(cvel, math.inert_vec(cinert, cvel))
-  if flg_cfrc_ext:
-    frc -= cfrc_ext_in[worldid, bodyid]
+@cache_kernel
+def _cfrc(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_treeid: wp.array[int],
+    # Data in:
+    cinert_in: wp.array2d[vec10],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    cacc_in: wp.array2d[wp.spatial_vector],
+    cfrc_ext_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    flg_cfrc_ext: bool,
+    # Out:
+    cfrc_body_out: wp.array2d[wp.spatial_vector],
+  ):
+    worldid, bodyid = wp.tid()
+    if bodyid == 0:
+      cfrc_body_out[worldid, 0] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+      return
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+        return
+    cacc = cacc_in[worldid, bodyid]
+    cinert = cinert_in[worldid, bodyid]
+    cvel = cvel_in[worldid, bodyid]
+    frc = math.inert_vec(cinert, cacc)
+    frc += math.motion_cross_force(cvel, math.inert_vec(cinert, cvel))
+    if flg_cfrc_ext:
+      frc -= cfrc_ext_in[worldid, bodyid]
 
-  cfrc_body_out[worldid, bodyid] = frc
+    cfrc_body_out[worldid, bodyid] = frc
+
+  return kernel
 
 
-@wp.kernel
-def _cfrc_subtree(
-  # Model:
-  body_subtreenum: wp.array[int],
-  # In:
-  cfrc_body_in: wp.array2d[wp.spatial_vector],
-  # Data out:
-  cfrc_int_out: wp.array2d[wp.spatial_vector],
-):
-  """Sums cfrc_body over the subtree, the contiguous body range [b, b + body_subtreenum[b])."""
-  worldid, bodyid = wp.tid()
-  if bodyid == 0:  # summed from the tree roots in _cfrc_world
-    return
+@cache_kernel
+def _cfrc_subtree(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_treeid: wp.array[int],
+    body_subtreenum: wp.array[int],
+    # In:
+    cfrc_body_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # Data out:
+    cfrc_int_out: wp.array2d[wp.spatial_vector],
+  ):
+    """Sums cfrc_body over the subtree, the contiguous body range [b, b + body_subtreenum[b])."""
+    worldid, bodyid = wp.tid()
+    if bodyid == 0:  # summed from the tree roots in _cfrc_world
+      return
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+        return
 
-  frc = cfrc_body_in[worldid, bodyid]
-  for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
-    frc += cfrc_body_in[worldid, j]
-  cfrc_int_out[worldid, bodyid] = frc
+    frc = cfrc_body_in[worldid, bodyid]
+    for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+      frc += cfrc_body_in[worldid, j]
+    cfrc_int_out[worldid, bodyid] = frc
+
+  return kernel
 
 
 @wp.kernel
@@ -2006,11 +2521,11 @@ def _cfrc_world_tiled(
     cfrc_int_out[worldid, 0] = frc
 
 
-def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array2d[wp.spatial_vector]] = None):
+def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array2d[wp.spatial_vector]] = None, enable_sleep: bool = False):
   """Computes cfrc_int: each body's force plus the forces of its subtree."""
   cfrc_body = cfrc_body if cfrc_body is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
-  wp.launch(_cfrc, dim=[d.nworld, m.nbody], inputs=[d.cinert, d.cvel, d.cacc, d.cfrc_ext, flg_cfrc_ext], outputs=[cfrc_body])
-  wp.launch(_cfrc_subtree, dim=(d.nworld, m.nbody), inputs=[m.body_subtreenum, cfrc_body], outputs=[d.cfrc_int])
+  wp.launch(_cfrc(enable_sleep), dim=[d.nworld, m.nbody], inputs=[m.body_treeid, d.cinert, d.cvel, d.cacc, d.cfrc_ext, d.tree_awake, flg_cfrc_ext], outputs=[cfrc_body])
+  wp.launch(_cfrc_subtree(enable_sleep), dim=(d.nworld, m.nbody), inputs=[m.body_treeid, m.body_subtreenum, cfrc_body, d.tree_awake], outputs=[d.cfrc_int])
   if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
     wp.launch_tiled(
       _cfrc_world_tiled, dim=d.nworld, inputs=[d.cfrc_int, m.body_tree[1]], outputs=[d.cfrc_int], block_dim=WORLD_SUM_BLOCK
@@ -2019,19 +2534,28 @@ def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional
     wp.launch(_cfrc_world, dim=d.nworld, inputs=[m.nbody, m.body_subtreenum, d.cfrc_int], outputs=[d.cfrc_int])
 
 
-@wp.kernel
-def _qfrc_bias(
-  # Model:
-  dof_bodyid: wp.array[int],
-  # Data in:
-  cdof_in: wp.array2d[wp.spatial_vector],
-  cfrc_int_in: wp.array2d[wp.spatial_vector],
-  # Data out:
-  qfrc_bias_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  bodyid = dof_bodyid[dofid]
-  qfrc_bias_out[worldid, dofid] = wp.dot(cdof_in[worldid, dofid], cfrc_int_in[worldid, bodyid])
+@cache_kernel
+def _qfrc_bias(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    dof_bodyid: wp.array[int],
+    dof_treeid: wp.array[int],
+    # Data in:
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cfrc_int_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    # Data out:
+    qfrc_bias_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
+        return
+    bodyid = dof_bodyid[dofid]
+    qfrc_bias_out[worldid, dofid] = wp.dot(cdof_in[worldid, dofid], cfrc_int_in[worldid, bodyid])
+
+  return kernel
 
 
 @event_scope
@@ -2047,10 +2571,19 @@ def rne(m: Model, d: Data, flg_acc: bool = False, cfrc_int_in: Optional[wp.array
     flg_acc: If True, includes joint accelerations in the computation.
     cfrc_int_in: Optional pre-allocated scratch buffer for body forces.
   """
-  _rne_cacc_world(m, d)
-  _rne_cacc_forward(m, d, flg_acc=flg_acc)
-  _rne_cfrc(m, d, cfrc_body=cfrc_int_in)
-  wp.launch(_qfrc_bias, dim=[d.nworld, m.nv], inputs=[m.dof_bodyid, d.cdof, d.cfrc_int], outputs=[d.qfrc_bias])
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) and not flg_acc
+  cfrc_body = cfrc_int_in if cfrc_int_in is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+
+  def _run():
+    _rne_cacc_world(m, d)
+    _rne_cacc_forward(m, d, flg_acc=flg_acc)
+    _rne_cfrc(m, d, cfrc_body=cfrc_body, enable_sleep=enable_sleep)
+    wp.launch(_qfrc_bias(enable_sleep), dim=[d.nworld, m.nv], inputs=[m.dof_bodyid, m.dof_treeid, d.cdof, d.cfrc_int, d.tree_awake], outputs=[d.qfrc_bias])
+
+  if enable_sleep and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @wp.kernel
@@ -2059,8 +2592,8 @@ def _cfrc_ext(
   body_rootid: wp.array[int],
   # Data in:
   xfrc_applied_in: wp.array2d[wp.spatial_vector],
-  xipos_in: wp.array2d[wp.vec3],
-  subtree_com_in: wp.array2d[wp.vec3],
+  xipos64_in: wp.array2d[wp.vec3d],
+  subtree_com64_in: wp.array2d[wp.vec3d],
   # Data out:
   cfrc_ext_out: wp.array2d[wp.spatial_vector],
 ):
@@ -2069,9 +2602,9 @@ def _cfrc_ext(
     cfrc_ext_out[worldid, 0] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
   else:
     xfrc_applied = xfrc_applied_in[worldid, bodyid]
-    subtree_com = subtree_com_in[worldid, body_rootid[bodyid]]
-    xipos = xipos_in[worldid, bodyid]
-    cfrc_ext_out[worldid, bodyid] = support.transform_force(xfrc_applied, subtree_com - xipos)
+    subtree_com64 = subtree_com64_in[worldid, body_rootid[bodyid]]
+    xipos64 = xipos64_in[worldid, bodyid]
+    cfrc_ext_out[worldid, bodyid] = support.transform_force(xfrc_applied, _to_vec3(subtree_com64 - xipos64))
 
 
 @wp.kernel
@@ -2120,11 +2653,11 @@ def _cfrc_ext_equality(deterministic: bool = False):
     eq_objtype: wp.array[int],
     eq_data: wp.array2d[vec12],
     # Data in:
-    xpos_in: wp.array2d[wp.vec3],
+    xpos64_in: wp.array2d[wp.vec3d],
     xquat_in: wp.array2d[wp.quat],
-    site_xpos_in: wp.array2d[wp.vec3],
+    site_xpos64_in: wp.array2d[wp.vec3d],
     site_xquat_in: wp.array2d[wp.quat],
-    subtree_com_in: wp.array2d[wp.vec3],
+    subtree_com64_in: wp.array2d[wp.vec3d],
     efc_id_in: wp.array2d[int],
     efc_force_in: wp.array2d[float],
     # In:
@@ -2196,14 +2729,14 @@ def _cfrc_ext_equality(deterministic: bool = False):
           offset = wp.vec3(eq_data_[3], eq_data_[4], eq_data_[5])
 
         # transform point on body1: local -> global
-        pos = math.quat_to_mat(xquat_in[worldid, bodyid1]) @ offset + xpos_in[worldid, bodyid1]
+        pos64 = xpos64_in[worldid, bodyid1] + _to_vec3d(math.quat_to_mat(xquat_in[worldid, bodyid1]) @ offset)
       else:
-        pos = site_xpos_in[worldid, obj1]
+        pos64 = site_xpos64_in[worldid, obj1]
 
       # subtree CoM-based torque_force vector
-      newpos = subtree_com_in[worldid, body_rootid[bodyid1]]
+      newpos64 = subtree_com64_in[worldid, body_rootid[bodyid1]]
 
-      dif = newpos - pos
+      dif = _to_vec3(newpos64 - pos64)
       cfrc_com = wp.spatial_vector(cfrc_torque - wp.cross(dif, cfrc_force), cfrc_force)
 
       # apply (opposite for body 1)
@@ -2218,14 +2751,14 @@ def _cfrc_ext_equality(deterministic: bool = False):
           offset = wp.vec3(eq_data_[0], eq_data_[1], eq_data_[2])
 
         # transform point on body2: local -> global
-        pos = math.quat_to_mat(xquat_in[worldid, bodyid2]) @ offset + xpos_in[worldid, bodyid2]
+        pos64 = xpos64_in[worldid, bodyid2] + _to_vec3d(math.quat_to_mat(xquat_in[worldid, bodyid2]) @ offset)
       else:
-        pos = site_xpos_in[worldid, obj2]
+        pos64 = site_xpos64_in[worldid, obj2]
 
       # subtree CoM-based torque_force vector
-      newpos = subtree_com_in[worldid, body_rootid[bodyid2]]
+      newpos64 = subtree_com64_in[worldid, body_rootid[bodyid2]]
 
-      dif = newpos - pos
+      dif = _to_vec3(newpos64 - pos64)
       cfrc_com = wp.spatial_vector(cfrc_torque - wp.cross(dif, cfrc_force), cfrc_force)
 
       # apply
@@ -2632,7 +3165,7 @@ def rne_postconstraint(m: Model, d: Data):
   wp.launch(
     _cfrc_ext,
     dim=(d.nworld, m.nbody),
-    inputs=[m.body_rootid, d.xfrc_applied, d.xipos, d.subtree_com],
+    inputs=[m.body_rootid, d.xfrc_applied, d.xipos64, d.subtree_com64],
     outputs=[d.cfrc_ext],
   )
 
@@ -2659,11 +3192,11 @@ def rne_postconstraint(m: Model, d: Data):
         m.eq_obj2id,
         m.eq_objtype,
         m.eq_data,
-        d.xpos,
+        d.xpos64,
         d.xquat,
-        d.site_xpos,
+        d.site_xpos64,
         d.site_xquat,
-        d.subtree_com,
+        d.subtree_com64,
         d.efc.id,
         d.efc.force,
         ne_connect,
@@ -3251,25 +3784,32 @@ def com_vel(m: Model, d: Data):
   derivative for each body.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
-  wp.launch(_comvel_root, dim=(d.nworld, 6), inputs=[], outputs=[d.cvel])
 
-  wp.launch(
-    _comvel_branch(enable_sleep),
-    dim=(d.nworld, m.nbranch),
-    inputs=[
-      m.body_jntnum,
-      m.body_jntadr,
-      m.body_dofadr,
-      m.body_treeid,
-      m.jnt_type,
-      m.body_branches,
-      m.body_branch_start,
-      d.qvel,
-      d.cdof,
-      d.tree_awake,
-    ],
-    outputs=[d.cvel, d.cdof_dot],
-  )
+  def _run():
+    wp.launch(_comvel_root, dim=(d.nworld, 6), inputs=[], outputs=[d.cvel])
+
+    wp.launch(
+      _comvel_branch(enable_sleep),
+      dim=(d.nworld, m.nbranch),
+      inputs=[
+        m.body_jntnum,
+        m.body_jntadr,
+        m.body_dofadr,
+        m.body_treeid,
+        m.jnt_type,
+        m.body_branches,
+        m.body_branch_start,
+        d.qvel,
+        d.cdof,
+        d.tree_awake,
+      ],
+      outputs=[d.cvel, d.cdof_dot],
+    )
+
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run)
+  else:
+    _run()
 
 
 @cache_kernel
@@ -3904,14 +4444,19 @@ def _transmission_body_moment_scale(
 
 
 @event_scope
-def transmission(m: Model, d: Data):
+def transmission(
+  m: Model, d: Data, moment_nnz: Optional[wp.array] = None, ncon: Optional[wp.array] = None
+):
   """Computes actuator/transmission lengths and moments.
 
   Updates the actuator length and moments for all actuators in the model, including joint
   and tendon transmissions.
   """
   # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
-  moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  if moment_nnz is None:
+    moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  else:
+    moment_nnz.zero_()
 
   wp.launch(
     _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
@@ -3951,7 +4496,10 @@ def transmission(m: Model, d: Data):
 
   if m.nacttrnbody:
     # compute moments
-    ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
+    if ncon is None:
+      ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
+    else:
+      ncon.zero_()
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     flg_speculative = speculative_enabled(m)
@@ -4221,15 +4769,17 @@ def _solve_LD_sparse(
   x: wp.array2d[float],
   y: wp.array2d[float],
   x_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
 ):
   """Computes sparse backsubstitution: x = inv(L'*D*L)*y."""
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) or tree_active is not None
+  tree_awake = d.tree_awake if tree_active is None else tree_active
   if m.opt.deterministic & DeterminismType.ATOMICS:
     x_in = x_scratch if x_scratch is not None else wp.empty_like(x)
     wp.launch(
       _solve_LD_sparse_copy(enable_sleep),
       dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, y],
+      inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, y],
       outputs=[x],
     )
     for qLD_updates in reversed(m.qLD_updates):
@@ -4237,13 +4787,13 @@ def _solve_LD_sparse(
       wp.launch(
         _solve_LD_sparse_level(True, enable_sleep, True),
         dim=(d.nworld, qLD_updates.size),
-        inputs=[m.dof_treeid, d.tree_awake, L, qLD_updates, x_in],
+        inputs=[m.dof_treeid, tree_awake, L, qLD_updates, x_in],
         outputs=[x],
       )
     wp.launch(
       _solve_LD_sparse_diag(enable_sleep),
       dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, D, x],
+      inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, D, x],
       outputs=[x],
     )
     for qLD_updates in m.qLD_updates:
@@ -4251,7 +4801,7 @@ def _solve_LD_sparse(
       wp.launch(
         _solve_LD_sparse_level(False, enable_sleep, True),
         dim=(d.nworld, qLD_updates.size),
-        inputs=[m.dof_treeid, d.tree_awake, L, qLD_updates, x_in],
+        inputs=[m.dof_treeid, tree_awake, L, qLD_updates, x_in],
         outputs=[x],
       )
     return
@@ -4266,7 +4816,7 @@ def _solve_LD_sparse(
   wp.launch(
     _solve_LD_sparse_fused(m.nv, nlevels, enable_sleep),
     dim=(d.nworld, dim_block),
-    inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, L, D, m.qLD_all_updates, m.qLD_level_offsets, y],
+    inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, L, D, m.qLD_all_updates, m.qLD_level_offsets, y],
     outputs=[x],
     block_dim=dim_block,
   )
@@ -4377,14 +4927,16 @@ def _solve_blocks(
   D: wp.array2d[float],
   x: wp.array2d[float],
   y: wp.array2d[float],
+  tree_active: Optional[wp.array] = None,
 ):
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP) or tree_active is not None
+  tree_awake = d.tree_awake if tree_active is None else tree_active
   for tile in m.M_tiles:
     if tile.elemid.size == 0:
       wp.launch(
         _small_cholesky_solve_block(tile.size, enable_sleep),
         dim=(d.nworld, tile.adr.size),
-        inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, tile.adr, D, L, y],
+        inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, tile.adr, D, L, y],
         outputs=[x],
         block_dim=m.block_dim.small_cholesky,
       )
@@ -4395,7 +4947,7 @@ def _solve_blocks(
       wp.launch_tiled(
         _tile_cholesky_solve_block(tile, enable_sleep),
         dim=(d.nworld, tile.adr.size),
-        inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, tile.adr, L, y],
+        inputs=[m.dof_treeid, m.qLD_block_adr, tree_awake, tile.adr, L, y],
         outputs=[x],
         block_dim=block_dim,
       )
@@ -4409,6 +4961,7 @@ def solve_LD(
   x: wp.array2d[float],
   y: wp.array2d[float],
   x_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
 ):
   """Computes backsubstitution for the inertia factorization.
 
@@ -4423,11 +4976,12 @@ def solve_LD(
     x: Output array for the solution.
     y: Input right-hand side array.
     x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
+    tree_active: Optional per-world tree mask; zero entries produce zero output.
   """
   if m.M_tiles:
-    _solve_blocks(m, d, L, D, x, y)
+    _solve_blocks(m, d, L, D, x, y, tree_active=tree_active)
   if L.shape[1] > m.qLD_block_total:
-    _solve_LD_sparse(m, d, L[:, m.qLD_block_total :], D, x, y, x_scratch=x_scratch)
+    _solve_LD_sparse(m, d, L[:, m.qLD_block_total :], D, x, y, x_scratch=x_scratch, tree_active=tree_active)
 
 
 def skip_qacc_smooth(m: Model, d: Data) -> bool:
@@ -4443,7 +4997,14 @@ def skip_qacc_smooth(m: Model, d: Data) -> bool:
 
 
 @event_scope
-def solve_m(m: Model, d: Data, x: wp.array2d[float], y: wp.array2d[float], x_scratch: Optional[wp.array] = None):
+def solve_m(
+  m: Model,
+  d: Data,
+  x: wp.array2d[float],
+  y: wp.array2d[float],
+  x_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
+):
   """Computes backsubstitution: x = qLD * y.
 
   Args:
@@ -4452,8 +5013,12 @@ def solve_m(m: Model, d: Data, x: wp.array2d[float], y: wp.array2d[float], x_scr
     x: Output array for the solution.
     y: Input right-hand side array.
     x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
+    tree_active: Optional per-world tree mask; zero entries produce zero output.
   """
-  solve_LD(m, d, d.qLD, d.qLDiagInv, x, y, x_scratch=x_scratch)
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    mass64.solve_m(m, d, x, y, tree_active=tree_active)
+    return
+  solve_LD(m, d, d.qLD, d.qLDiagInv, x, y, x_scratch=x_scratch, tree_active=tree_active)
 
 
 @wp.kernel
@@ -4481,7 +5046,15 @@ def _store_inv_m_column(
 
 
 @event_scope
-def inv_m(m: Model, d: Data, Minv: wp.array2d[float]):
+def inv_m(
+  m: Model,
+  d: Data,
+  Minv: wp.array2d[float],
+  unit: Optional[wp.array] = None,
+  col: Optional[wp.array] = None,
+  solve_scratch: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
+):
   """Computes the inverse of the factorized inertia matrix.
 
   inv(M) is block diagonal per kinematic tree, so a single solve gives the same column of every
@@ -4491,13 +5064,17 @@ def inv_m(m: Model, d: Data, Minv: wp.array2d[float]):
     m: The model containing inertia and factorization information.
     d: The data object containing factorization results.
     Minv: Output inverse blocks, (nworld, Minv_block_total).
+    unit: Optional unit-vector scratch, (nworld, nv).
+    col: Optional solution-column scratch, (nworld, nv).
+    solve_scratch: Optional deterministic sparse-solve scratch.
+    tree_active: Optional tree mask for inverse solves.
   """
-  unit = wp.empty((d.nworld, m.nv), dtype=float)
-  col = wp.empty((d.nworld, m.nv), dtype=float)
+  unit = unit if unit is not None else wp.empty((d.nworld, m.nv), dtype=float)
+  col = col if col is not None else wp.empty((d.nworld, m.nv), dtype=float)
   # colid -1 only sets the unit vector of the first column
   for colid in range(-1, m.Minv_block_dofmax):
     if colid >= 0:
-      solve_m(m, d, col, unit)
+      solve_m(m, d, col, unit, x_scratch=solve_scratch, tree_active=tree_active)
     wp.launch(
       _store_inv_m_column,
       dim=(d.nworld, m.nv),
@@ -5555,7 +6132,7 @@ def _spatial_tendon_wrap(
 
 
 @event_scope
-def tendon(m: Model, d: Data):
+def tendon(m: Model, d: Data, wrap_geom_xpos: Optional[wp.array] = None):
   """Computes tendon lengths and moments.
 
   Updates the tendon length and moment arrays for all tendons in the model, including joint,
@@ -5564,114 +6141,122 @@ def tendon(m: Model, d: Data):
   if not m.ntendon:
     return
 
-  d.ten_length.zero_()
-  d.ten_J.zero_()
-
   # Cartesian 3D points for geom wrap points
-  wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
+  if wrap_geom_xpos is None:
+    wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
 
-  # process joint tendons
-  wp.launch(
-    _joint_tendon(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-    dim=(d.nworld, m.wrap_jnt_adr.size),
-    inputs=[
-      m.jnt_qposadr,
-      m.jnt_dofadr,
-      m.ten_J_rownnz,
-      m.ten_J_rowadr,
-      m.ten_J_colind,
-      m.wrap_objid,
-      m.wrap_prm,
-      m.tendon_jnt_adr,
-      m.wrap_jnt_adr,
-      d.qpos,
-    ],
-    outputs=[d.ten_J, d.ten_length],
-  )
+  def _run_tendon():
+    d.ten_length.zero_()
+    d.ten_J.zero_()
 
-  spatial_site = m.wrap_site_pair_adr.size > 0
-  spatial_geom = m.wrap_geom_adr.size > 0
-
-  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  # process spatial site tendons
-  wp.launch(
-    _spatial_site_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
-    dim=(d.nworld, m.wrap_site_pair_adr.size),
-    inputs=[
-      m.body_parentid,
-      m.body_rootid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.site_bodyid,
-      m.ten_J_rownnz,
-      m.ten_J_rowadr,
-      m.ten_J_colind,
-      m.wrap_objid,
-      m.tendon_site_pair_adr,
-      m.wrap_site_pair_adr,
-      m.wrap_site_pair_lca,
-      m.wrap_pulley_scale,
-      d.site_xpos,
-      d.subtree_com,
-      d.cdof,
-    ],
-    outputs=[d.ten_J, d.ten_length],
-  )
-
-  # process spatial geom tendons
-  wp.launch(
-    _spatial_geom_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
-    dim=(d.nworld, m.wrap_geom_adr.size),
-    inputs=[
-      m.body_parentid,
-      m.body_rootid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.geom_bodyid,
-      m.geom_size,
-      m.site_bodyid,
-      m.ten_J_rownnz,
-      m.ten_J_rowadr,
-      m.ten_J_colind,
-      m.wrap_type,
-      m.wrap_objid,
-      m.wrap_prm,
-      m.tendon_geom_adr,
-      m.wrap_geom_adr,
-      m.wrap_geom_lca,
-      m.wrap_pulley_scale,
-      d.geom_xpos,
-      d.geom_xquat,
-      d.site_xpos,
-      d.subtree_com,
-      d.cdof,
-    ],
-    outputs=[d.ten_J, d.ten_length, wrap_geom_xpos],
-  )
-
-  if spatial_site or spatial_geom:
-    # wrap path: count points per (world, tendon), scan per world, then write per (world, tendon)
+    # process joint tendons
     wp.launch(
-      _spatial_tendon_wrapnum,
-      dim=(d.nworld, m.ntendon),
-      inputs=[m.tendon_type, m.tendon_adr, m.tendon_num, m.wrap_type, m.tendon_geom_wrapadr, wrap_geom_xpos],
-      outputs=[d.ten_wrapnum],
-    )
-    wp.launch(_spatial_tendon_wrapadr, dim=d.nworld, inputs=[m.ntendon, d.ten_wrapnum], outputs=[d.ten_wrapadr])
-    wp.launch(
-      _spatial_tendon_wrap,
-      dim=(d.nworld, m.ntendon),
+      _joint_tendon(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+      dim=(d.nworld, m.wrap_jnt_adr.size),
       inputs=[
-        m.tendon_type,
-        m.tendon_adr,
-        m.tendon_num,
+        m.jnt_qposadr,
+        m.jnt_dofadr,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
+        m.wrap_objid,
+        m.wrap_prm,
+        m.tendon_jnt_adr,
+        m.wrap_jnt_adr,
+        d.qpos,
+      ],
+      outputs=[d.ten_J, d.ten_length],
+    )
+
+    spatial_site = m.wrap_site_pair_adr.size > 0
+    spatial_geom = m.wrap_geom_adr.size > 0
+
+    det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+    # process spatial site tendons
+    wp.launch(
+      _spatial_site_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+      dim=(d.nworld, m.wrap_site_pair_adr.size),
+      inputs=[
+        m.body_parentid,
+        m.body_rootid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.site_bodyid,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
+        m.wrap_objid,
+        m.tendon_site_pair_adr,
+        m.wrap_site_pair_adr,
+        m.wrap_site_pair_lca,
+        m.wrap_pulley_scale,
+        d.site_xpos,
+        d.subtree_com,
+        d.cdof,
+      ],
+      outputs=[d.ten_J, d.ten_length],
+    )
+
+    # process spatial geom tendons
+    wp.launch(
+      _spatial_geom_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+      dim=(d.nworld, m.wrap_geom_adr.size),
+      inputs=[
+        m.body_parentid,
+        m.body_rootid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.geom_bodyid,
+        m.geom_size,
+        m.site_bodyid,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
         m.wrap_type,
         m.wrap_objid,
-        m.tendon_geom_wrapadr,
+        m.wrap_prm,
+        m.tendon_geom_adr,
+        m.wrap_geom_adr,
+        m.wrap_geom_lca,
+        m.wrap_pulley_scale,
+        d.geom_xpos,
+        d.geom_xquat,
         d.site_xpos,
-        d.ten_wrapadr,
-        d.ten_wrapnum,
-        wrap_geom_xpos,
+        d.subtree_com,
+        d.cdof,
       ],
-      outputs=[d.wrap_obj, d.wrap_xpos],
+      outputs=[d.ten_J, d.ten_length, wrap_geom_xpos],
     )
+
+    if spatial_site or spatial_geom:
+      # wrap path: count points per (world, tendon), scan per world, then write per (world, tendon)
+      wp.launch(
+        _spatial_tendon_wrapnum,
+        dim=(d.nworld, m.ntendon),
+        inputs=[m.tendon_type, m.tendon_adr, m.tendon_num, m.wrap_type, m.tendon_geom_wrapadr, wrap_geom_xpos],
+        outputs=[d.ten_wrapnum],
+      )
+      wp.launch(_spatial_tendon_wrapadr, dim=d.nworld, inputs=[m.ntendon, d.ten_wrapnum], outputs=[d.ten_wrapadr])
+      wp.launch(
+        _spatial_tendon_wrap,
+        dim=(d.nworld, m.ntendon),
+        inputs=[
+          m.tendon_type,
+          m.tendon_adr,
+          m.tendon_num,
+          m.wrap_type,
+          m.wrap_objid,
+          m.tendon_geom_wrapadr,
+          d.site_xpos,
+          d.ten_wrapadr,
+          d.ten_wrapnum,
+          wrap_geom_xpos,
+        ],
+        outputs=[d.wrap_obj, d.wrap_xpos],
+      )
+
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
+    wp.capture_if(d.ntree_awake, on_true=_run_tendon)
+  else:
+    _run_tendon()

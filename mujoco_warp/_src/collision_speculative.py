@@ -22,6 +22,7 @@ import warp as wp
 from mujoco_warp._src.collision_convex import ccd_grid_size
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import _sap_filter_pair_contact
 from mujoco_warp._src.collision_core import allocate_multiccd_scratch
 from mujoco_warp._src.collision_core import contact_margin
 from mujoco_warp._src.collision_core import contact_material_params
@@ -389,15 +390,27 @@ def _is_geom_pair_within_margin(
 
 
 @cache_kernel
-def _is_ray_occluded(has_mesh: bool, has_plane: bool):
+def _is_ray_occluded(
+  has_mesh: bool,
+  has_plane: bool,
+  use_nxn_table: bool,
+  filterparent: bool,
+  has_pairs: bool,
+  has_body_excludes: bool,
+  has_geom_excludes: bool,
+):
   @wp.func
   def func(
     # Model:
     ngeom: int,
     nmeshface: int,
+    body_parentid: wp.array[int],
     body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
     geom_type: wp.array[int],
     geom_bodyid: wp.array[int],
+    geom_contype: wp.array[int],
+    geom_conaffinity: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_size: wp.array2d[wp.vec3],
     geom_rbound: wp.array2d[float],
@@ -411,6 +424,10 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
     mesh_graph: wp.array[int],
     pair_margin: wp.array2d[float],
     nxn_pairid: wp.array[wp.vec2i],
+    exclude_signature: wp.array[int],
+    geom_exclude_signature: wp.array[wp.int64],
+    pair_signature: wp.array[wp.int64],
+    pair_signature_id: wp.array[int],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -455,11 +472,18 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
       if weld3 == weld1 or (weld3 == weld2 and weld2 != 0):
         continue
 
-      # Filter out non-colliding pairs via L1-cached Model lookup before per-world pose loads
-      if g1 < g3:
-        pid = nxn_pairid[upper_tri_index(ngeom, g1, g3)][0]
+      # Apply the same compiled contact filter as broadphase, including sparse exceptions.
+      if wp.static(use_nxn_table):
+        if g1 < g3:
+          pid = nxn_pairid[upper_tri_index(ngeom, g1, g3)][0]
+        else:
+          pid = nxn_pairid[upper_tri_index(ngeom, g3, g1)][0]
       else:
-        pid = nxn_pairid[upper_tri_index(ngeom, g3, g1)][0]
+        pid = _sap_filter_pair_contact(
+          g1, g3, wp.static(filterparent), wp.static(has_pairs), wp.static(has_body_excludes),
+          wp.static(has_geom_excludes), body_parentid, body_weldid, body_dofnum, geom_bodyid,
+          geom_contype, geom_conaffinity, exclude_signature, geom_exclude_signature, pair_signature, pair_signature_id,
+        )
       if pid < -1:
         continue
 
@@ -755,8 +779,15 @@ def _speculative_narrowphase(
   is_discrete_integrator: bool,
   disable_refsafe: bool,
   warn_overflow: int,
+  use_nxn_table: bool,
+  filterparent: bool,
+  has_pairs: bool,
+  has_body_excludes: bool,
+  has_geom_excludes: bool,
 ):
-  is_ray_occluded = _is_ray_occluded(has_mesh, has_plane)
+  is_ray_occluded = _is_ray_occluded(
+    has_mesh, has_plane, use_nxn_table, filterparent, has_pairs, has_body_excludes, has_geom_excludes
+  )
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -766,10 +797,14 @@ def _speculative_narrowphase(
     opt_timestep: wp.array[float],
     opt_ccd_tolerance: wp.array[float],
     opt_ccd_iterations: int,
+    body_parentid: wp.array[int],
     body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
     geom_type: wp.array[int],
     geom_condim: wp.array[int],
     geom_bodyid: wp.array[int],
+    geom_contype: wp.array[int],
+    geom_conaffinity: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
     geom_solref: wp.array2d[wp.vec2],
@@ -803,6 +838,10 @@ def _speculative_narrowphase(
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
     nxn_pairid: wp.array[wp.vec2i],
+    exclude_signature: wp.array[int],
+    geom_exclude_signature: wp.array[wp.int64],
+    pair_signature: wp.array[wp.int64],
+    pair_signature_id: wp.array[int],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1171,9 +1210,13 @@ def _speculative_narrowphase(
           if is_ray_occluded(
             ngeom,
             nmeshface,
+            body_parentid,
             body_weldid,
+            body_dofnum,
             geom_type,
             geom_bodyid,
+            geom_contype,
+            geom_conaffinity,
             geom_dataid,
             geom_size,
             geom_rbound,
@@ -1187,6 +1230,10 @@ def _speculative_narrowphase(
             mesh_graph,
             pair_margin,
             nxn_pairid,
+            exclude_signature,
+            geom_exclude_signature,
+            pair_signature,
+            pair_signature_id,
             geom_xpos_in,
             geom_xquat_in,
             ga,
@@ -1389,6 +1436,11 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
     is_discrete_integrator,
     disable_refsafe,
     int(m.opt.warn_overflow),
+    m.nxn_pairid.shape[0] > 0,
+    not bool(m.opt.disableflags & DisableBit.FILTERPARENT),
+    m.pair_signature.shape[0] > 0,
+    m.exclude_signature.shape[0] > 0,
+    m.geom_exclude_signature.shape[0] > 0,
   )
   spec_grid = ccd_grid_size(spec_k, d.naconmax, d.ncollision.device)
   if (use_multiccd or has_plane) and d.naccdmax > 0:
@@ -1402,10 +1454,14 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.opt.timestep,
       m.opt.ccd_tolerance,
       m.opt.ccd_iterations,
+      m.body_parentid,
       m.body_weldid,
+      m.body_dofnum,
       m.geom_type,
       m.geom_condim,
       m.geom_bodyid,
+      m.geom_contype,
+      m.geom_conaffinity,
       m.geom_dataid,
       m.geom_priority,
       m.geom_solref,
@@ -1439,6 +1495,10 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.pair_adhesion,
       m.pair_friction,
       m.nxn_pairid,
+      m.exclude_signature,
+      m.geom_exclude_signature,
+      m.pair_signature,
+      m.pair_signature_id,
       d.geom_xpos,
       d.geom_xquat,
       d.naconmax,

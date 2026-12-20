@@ -48,7 +48,6 @@ from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
-from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import SolverType
@@ -1394,6 +1393,16 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
   return kernel
 
 
+@wp.kernel
+def _discrete_qacc_constraint(
+  qacc_in: wp.array2d[float],
+  qacc_smooth_in: wp.array2d[float],
+  qacc_constraint_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  qacc_constraint_out[worldid, dofid] = qacc_in[worldid, dofid] - qacc_smooth_in[worldid, dofid]
+
+
 def _advance(
   m: Model,
   d: Data,
@@ -1704,6 +1713,12 @@ def _advance(
       _on_slept()
 
   wp.copy(d.qacc_warmstart, d.qacc)
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    if smooth.skip_qacc_smooth(m, d):
+      # No valid smooth acceleration exists for this step; a later solve must cold-start.
+      d.qacc_constraint.zero_()
+    else:
+      wp.launch(_discrete_qacc_constraint, dim=(d.nworld, m.nv), inputs=[d.qacc, d.qacc_smooth], outputs=[d.qacc_constraint])
 
 
 @cache_kernel
@@ -2292,7 +2307,6 @@ def _implicit_free_body(
   opt_density: wp.array[float],
   opt_viscosity: wp.array[float],
   opt_integrator: int,
-  opt_disableflags: int,
   opt_enableflags: int,
   body_rootid: wp.array[int],
   body_dofadr: wp.array[int],
@@ -2300,22 +2314,10 @@ def _implicit_free_body(
   body_geomadr: wp.array[int],
   body_mass: wp.array2d[float],
   body_inertia: wp.array2d[wp.vec3],
-  jnt_actuatorid: wp.array[int],
-  dof_jntid: wp.array[int],
   dof_treeid: wp.array[int],
-  dof_damping: wp.array2d[float],
-  dof_dampingpoly: wp.array2d[wp.vec2],
   geom_type: wp.array[int],
   geom_size: wp.array2d[wp.vec3],
   geom_fluid: wp.array2d[float],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_damping: wp.array2d[float],
-  actuator_dampingpoly: wp.array2d[wp.vec2],
-  actuator_gear: wp.array2d[wp.spatial_vector],
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
-  M_colind: wp.array[int],
   body_fluid_ellipsoid: wp.array[bool],
   body_freeadr: wp.array[int],
   # Data in:
@@ -2329,10 +2331,10 @@ def _implicit_free_body(
   subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
   crb_in: wp.array2d[vec10],
-  M_in: wp.array2d[float],
   tree_awake_in: wp.array2d[int],
   cvel_in: wp.array2d[wp.spatial_vector],
   # In:
+  block_in: wp.array2d[mat66],
   solve: bool,
   vec_in: wp.array2d[float],
   # Out:
@@ -2350,40 +2352,11 @@ def _implicit_free_body(
 
   timestep = opt_timestep[worldid % opt_timestep.shape[0]]
 
-  # 1. A = M block (gather from sparse lower triangle)
-  A = mat66(0.0)
-  for r in range(6):
-    row = dof_adr + r
-    start = M_rowadr[row]
-    nnz = M_rownnz[row]
-    for k in range(nnz):
-      c = M_colind[start + k] - dof_adr
-      val = M_in[worldid, start + k]
-      A[r, c] = val
-      A[c, r] = val
+  # 1. A = block of M - h * (joint, actuator and tendon damping derivatives) from deriv_smooth_vel,
+  # i.e. the qDeriv block of MuJoCo's mjd_freeMhat without the fluid terms added below
+  A = block_in[worldid, freeid]
 
-  # 2. Add joint damping (with damper disable check and polynomial damping)
-  if not (opt_disableflags & DisableBit.DAMPER):
-    jntid = dof_jntid[dof_adr]
-    act_damp, act_dpoly = util_misc.actuator_target_damping(
-      actuator_trntype,
-      actuator_trnid,
-      actuator_damping,
-      actuator_dampingpoly,
-      actuator_gear,
-      worldid,
-      ObjType.JOINT,
-      jntid,
-      jnt_actuatorid[jntid],
-    )
-    for r in range(6):
-      dof = dof_adr + r
-      damp = dof_damping[worldid % dof_damping.shape[0], dof] + act_damp
-      dpoly = dof_dampingpoly[worldid % dof_dampingpoly.shape[0], dof] + act_dpoly
-      v = qvel_in[worldid, dof]
-      A[r, r] += timestep * util_misc._poly_force_deriv(damp, dpoly, v, 1)
-
-  # 3. Add gyroscopic bias velocity derivative
+  # 2. Add gyroscopic bias velocity derivative
   crb = crb_in[worldid, bodyid]
   subtree_mass = crb[9]
   R = math.quat_to_mat(xquat_in[worldid, bodyid])
@@ -2411,7 +2384,7 @@ def _implicit_free_body(
       A[r, 3 + c] += h_mass * lin[r, c]
       A[3 + r, 3 + c] += timestep * rot[r, c]
 
-  # 4. Fluid force derivatives
+  # 3. Fluid force derivatives (unsymmetrized; deriv_smooth_vel's block excludes them)
   density = opt_density[worldid % opt_density.shape[0]]
   viscosity = opt_viscosity[worldid % opt_viscosity.shape[0]]
   wind = opt_wind[worldid % opt_wind.shape[0]]
@@ -2552,11 +2525,20 @@ def _implicit_free_body(
     vec_out[worldid, dof_adr + r] = Ax
 
 
-def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp.array2d[float], solve: bool):
+def implicit_free_body(
+  m: Model,
+  d: Data,
+  block: wp.array2d[mat66],
+  vec_in: wp.array2d[float],
+  vec_out: wp.array2d[float],
+  solve: bool,
+):
   """Solves or multiplies by the implicit mass matrix of standalone free bodies.
 
   Overwrites the free-body rows of vec_out with A^-1 * vec_in (solve) or A * vec_in, where A is
-  the free-body block of M - h * D including the gyroscopic bias derivative.
+  the free-body block of M - h * D (MuJoCo's mjd_freeMhat): block is deriv_smooth_vel's free_block
+  (joint, actuator and tendon damping derivatives); the gyroscopic and unsymmetrized fluid
+  derivatives are added here.
   """
   wp.launch(
     _implicit_free_body,
@@ -2568,7 +2550,6 @@ def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp
       m.opt.density,
       m.opt.viscosity,
       m.opt.integrator,
-      m.opt.disableflags,
       m.opt.enableflags,
       m.body_rootid,
       m.body_dofadr,
@@ -2576,22 +2557,10 @@ def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp
       m.body_geomadr,
       m.body_mass,
       m.body_inertia,
-      m.jnt_actuatorid,
-      m.dof_jntid,
       m.dof_treeid,
-      m.dof_damping,
-      m.dof_dampingpoly,
       m.geom_type,
       m.geom_size,
       m.geom_fluid,
-      m.actuator_trntype,
-      m.actuator_trnid,
-      m.actuator_damping,
-      m.actuator_dampingpoly,
-      m.actuator_gear,
-      m.M_rownnz,
-      m.M_rowadr,
-      m.M_colind,
       m.body_fluid_ellipsoid,
       m.body_freeadr,
       d.qvel,
@@ -2604,9 +2573,9 @@ def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp
       d.subtree_com,
       d.cdof,
       d.crb,
-      d.M,
       d.tree_awake,
       d.cvel,
+      block,
       solve,
       vec_in,
     ],
@@ -2898,13 +2867,16 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
   )
 
 
-def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None):
-  """Sets qLU (d.qLU if None) = M - dt * qDeriv in D-structure, including RNE derivatives."""
+def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None, free_block: Optional[wp.array2d[mat66]] = None):
+  """Sets qLU (d.qLU if None) = M - dt * qDeriv in D-structure, including RNE derivatives.
+
+  free_block: optional (nworld, nfree) output of deriv_smooth_vel's standalone free-body blocks.
+  """
   qLU = d.qLU if qLU is None else qLU
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   # Smooth velocity derivatives into M-structure
   qH_M = wp.empty((d.nworld, m.nC), dtype=float)
-  derivative.deriv_smooth_vel(m, d, qH_M)
+  derivative.deriv_smooth_vel(m, d, qH_M, free_block)
 
   # Map qH_M (M-structure) to qLU (D-structure) via mapM2D.
   wp.launch(
@@ -2924,12 +2896,13 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None):
 def implicit(m: Model, d: Data):
   """Integrates fully implicit in velocity."""
   if m.opt.integrator == IntegratorType.IMPLICIT:
-    implicit_qlu(m, d)
+    free_block = wp.empty((d.nworld, m.body_freeadr.size), dtype=mat66)
+    implicit_qlu(m, d, free_block=free_block)
 
     # Factorize and solve: qacc = qLU \ Ma
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
     smooth.factor_solve_lu(m, d, d.qLU, qacc, d.efc.Ma)
-    implicit_free_body(m, d, d.efc.Ma, qacc, solve=True)
+    implicit_free_body(m, d, free_block, d.efc.Ma, qacc, solve=True)
     _advance(m, d, qacc)
   elif (m.opt.disableflags & (DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER)) != (
     DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
@@ -2939,7 +2912,9 @@ def implicit(m: Model, d: Data):
     qDeriv = wp.empty((d.nworld, m.nC), dtype=float)
     qLD = wp.empty_like(d.qLD)
     qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
-    derivative.deriv_smooth_vel(m, d, qDeriv)
+    # free-body blocks keep their damping derivatives; their rows of qDeriv are reset to M below
+    free_block = wp.empty((d.nworld, m.body_freeadr.size), dtype=mat66)
+    derivative.deriv_smooth_vel(m, d, qDeriv, free_block)
     wp.launch(
       _implicit_free_body_reset_m(enable_sleep),
       dim=(d.nworld, m.body_freeadr.size),
@@ -2956,7 +2931,7 @@ def implicit(m: Model, d: Data):
     )
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
     smooth.factor_solve_i(m, d, qDeriv, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
-    implicit_free_body(m, d, d.efc.Ma, qacc, solve=True)
+    implicit_free_body(m, d, free_block, d.efc.Ma, qacc, solve=True)
     _advance(m, d, qacc)
   else:
     _advance(m, d, d.qacc)
@@ -3022,7 +2997,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
       ctx.woke.zero_()
       sleep.wake_collision(m, d, woke=ctx.woke)
 
-      if m.opt.graph_conditional and m.opt.broadphase == BroadphaseType.NXN:
+      if m.opt.graph_conditional:
 
         def finish_wake():
           wp.copy(ctx.awake_prev, d.body_awake)
@@ -3046,6 +3021,14 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     else:
       collision_driver.collision(m, d)
 
+  if sleep_enabled and m.neq > 0:
+    woke_eq = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
+    sleep.wake_equality(m, d, woke=woke_eq)
+    if woke_eq is not None:
+      wp.capture_if(woke_eq, on_true=sleep.update_sleep, m=m, d=d)
+    else:
+      sleep.update_sleep(m, d)
+
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
@@ -3059,15 +3042,6 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     outputs=[d.overflow],
   )
 
-  if sleep_enabled:
-    if m.neq > 0:
-      woke_eq = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
-      sleep.wake_equality(m, d, woke=woke_eq)
-      if woke_eq is not None:
-        wp.capture_if(woke_eq, on_true=sleep.update_sleep, m=m, d=d)
-      else:
-        sleep.update_sleep(m, d)
-
   smooth.crb(m, d)
   smooth.tendon_armature(m, d)
   if factorize:
@@ -3077,7 +3051,10 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     island.island(m, d)
   smooth.transmission(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_build(m, d)
+    if sleep_enabled and m.nmocap == 0 and m.nflex == 0 and d.nworld == 1 and m.opt.graph_conditional:
+      wp.capture_if(d.ntree_awake, on_true=derivative.eff_build, m=m, d=d)
+    else:
+      derivative.eff_build(m, d)
 
 
 @wp.kernel
@@ -3139,27 +3116,69 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
   ``fwd_position``. Keep it false when equality waking may have changed the active trees.
   """
-  wp.launch(
-    _actuator_velocity,
-    dim=(d.nworld, m.nactuator),
-    inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
-    outputs=[d.actuator_velocity],
-  )
+  def _run_velocity():
+    wp.launch(
+      _actuator_velocity,
+      dim=(d.nworld, m.nactuator),
+      inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
+      outputs=[d.actuator_velocity],
+    )
 
-  wp.launch(
-    _tendon_velocity,
-    dim=(d.nworld, m.ntendon),
-    inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d.ten_J],
-    outputs=[d.ten_velocity],
-  )
+    wp.launch(
+      _tendon_velocity,
+      dim=(d.nworld, m.ntendon),
+      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d.ten_J],
+      outputs=[d.ten_velocity],
+    )
 
-  if not skip_com_vel:
-    smooth.com_vel(m, d)
-  passive.passive(m, d)
-  smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
-  smooth.tendon_bias(m, d, d.qfrc_bias)
-  if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_shift(m, d)
+    if not skip_com_vel:
+      smooth.com_vel(m, d)
+    passive.passive(m, d)
+    smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
+    smooth.tendon_bias(m, d, d.qfrc_bias)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      derivative.eff_shift(m, d)
+
+  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  can_guard_vel = (
+    sleep_enabled
+    and m.nmocap == 0
+    and d.nworld == 1
+    and m.opt.graph_conditional
+    and m.nflex == 0
+    and not m.has_fluid
+    and not m.flg_adhesion
+    and m.callback.passive is None
+    and cfrc_int_in is None
+  )
+  if can_guard_vel:
+    # Preallocate rne scratch outside wp.capture_if so zero allocations occur inside the conditional body.
+    cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+
+    def _run_velocity_guarded():
+      wp.launch(
+        _actuator_velocity,
+        dim=(d.nworld, m.nactuator),
+        inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
+        outputs=[d.actuator_velocity],
+      )
+      wp.launch(
+        _tendon_velocity,
+        dim=(d.nworld, m.ntendon),
+        inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d.ten_J],
+        outputs=[d.ten_velocity],
+      )
+      if not skip_com_vel:
+        smooth.com_vel(m, d)
+      passive.passive(m, d)
+      smooth.rne(m, d, cfrc_int_in=cfrc_body)
+      smooth.tendon_bias(m, d, d.qfrc_bias)
+      if m.opt.integrator == IntegratorType.DISCRETE:
+        derivative.eff_shift(m, d)
+
+    wp.capture_if(d.ntree_awake, on_true=_run_velocity_guarded)
+  else:
+    _run_velocity()
 
 
 @wp.kernel
@@ -3651,11 +3670,11 @@ def _tendon_actuator_force_clamp(
 
 
 @cache_kernel
-def _qfrc_actuator(nv: int, deterministic: bool = False):
+def _qfrc_actuator(max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = nv
+    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
@@ -3815,7 +3834,7 @@ def fwd_actuation(m: Model, d: Data):
     # TODO(team): optimize performance
     d.qfrc_actuator.zero_()
     wp.launch(
-      _qfrc_actuator(m.nv if det_atomics else 0, det_atomics),
+      _qfrc_actuator(derivative.actuator_moment_records(m, d) if det_atomics else 0, det_atomics),
       dim=(d.nworld, m.nactuator),
       inputs=[
         d.moment_rownnz,

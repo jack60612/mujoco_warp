@@ -741,8 +741,38 @@ _DSU_MIN_CHUNK = 256
 _DSU_TARGET_BLOCKS = 2048
 
 
+@wp.kernel
+def _mark_row_components(
+  parent: wp.array2d[int],
+  row_active: wp.array2d[int],
+  component_active: wp.array2d[int],
+):
+  worldid, treeid = wp.tid()
+  if row_active[worldid, treeid] < 0:
+    return
+  root = treeid
+  while parent[worldid, root] != root:
+    root = parent[worldid, root]
+  wp.atomic_max(component_active, worldid, root, 1)
+
+
+@wp.kernel
+def _expand_row_components(
+  parent: wp.array2d[int],
+  component_active: wp.array2d[int],
+  row_active: wp.array2d[int],
+):
+  worldid, treeid = wp.tid()
+  root = treeid
+  while parent[worldid, root] != root:
+    root = parent[worldid, root]
+  row_active[worldid, treeid] = component_active[worldid, root]
+
+
 @event_scope
-def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int]):
+def direct_dsu(
+  m: types.Model, d: types.Data, island_parent: wp.array2d[int], row_active: wp.array2d[int] | None = None
+):
   """Discover islands with EFC-parallel atomic minimum-root hooks.
 
   `island_parent` is the (nworld, ntree) disjoint-set workspace, owned by the caller.
@@ -758,6 +788,67 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int]):
     dim=(d.nworld, m.ntree),
     inputs=[d.nisland, d.tree_island, island_parent],
   )
+
+  wp.launch_tiled(
+    _island_dsu,
+    dim=(d.nworld, nchunk),
+    inputs=[
+      m.nv,
+      m.opt.enableflags,
+      m.body_treeid,
+      m.jnt_dofadr,
+      m.jnt_bodyid,
+      m.dof_treeid,
+      m.geom_bodyid,
+      m.site_bodyid,
+      m.flex_dim,
+      m.flex_interp,
+      m.flex_cellnum,
+      m.flex_celladr,
+      m.flex_nodeadr,
+      m.flex_vertadr,
+      m.flex_elemadr,
+      m.flex_elemnum,
+      m.flex_elemdataadr,
+      m.flex_nodebodyid,
+      m.flex_vertbodyid,
+      m.flex_cellempty,
+      m.flex_elem,
+      m.flex_vert0,
+      m.eq_type,
+      m.eq_obj1id,
+      m.eq_obj2id,
+      m.eq_objtype,
+      m.is_sparse,
+      m.flex_rod_has_twist,
+      m.flex_rod_edgeadr,
+      m.flex_rod_edgenum,
+      m.flex_rodedge_jnt,
+      m.flex_elem_rodedge,
+      m.flex_vert_rodelem,
+      d.nefc,
+      d.flexvert_xpos,
+      d.tree_awake,
+      d.contact.pos,
+      d.contact.geom,
+      d.contact.flex,
+      d.contact.elem,
+      d.contact.vert,
+      d.efc.type,
+      d.efc.id,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.njmax,
+      chunk_size,
+      d.tree_island,
+      island_parent,
+    ],
+    block_dim=types.BlockDim.island_dsu,
+  )
+  if row_active is not None:
+    wp.copy(row_active, d.tree_island)
   if m.nflex > 0:
     has_passive = not ((m.opt.disableflags & types.DisableBit.SPRING) and (m.opt.disableflags & types.DisableBit.DAMPER))
     sleep_metric_flex = (
@@ -832,65 +923,6 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int]):
         ],
         outputs=[d.tree_island, island_parent],
       )
-
-  wp.launch_tiled(
-    _island_dsu,
-    dim=(d.nworld, nchunk),
-    inputs=[
-      m.nv,
-      m.opt.enableflags,
-      m.body_treeid,
-      m.jnt_dofadr,
-      m.jnt_bodyid,
-      m.dof_treeid,
-      m.geom_bodyid,
-      m.site_bodyid,
-      m.flex_dim,
-      m.flex_interp,
-      m.flex_cellnum,
-      m.flex_celladr,
-      m.flex_nodeadr,
-      m.flex_vertadr,
-      m.flex_elemadr,
-      m.flex_elemnum,
-      m.flex_elemdataadr,
-      m.flex_nodebodyid,
-      m.flex_vertbodyid,
-      m.flex_cellempty,
-      m.flex_elem,
-      m.flex_vert0,
-      m.eq_type,
-      m.eq_obj1id,
-      m.eq_obj2id,
-      m.eq_objtype,
-      m.is_sparse,
-      m.flex_rod_has_twist,
-      m.flex_rod_edgeadr,
-      m.flex_rod_edgenum,
-      m.flex_rodedge_jnt,
-      m.flex_elem_rodedge,
-      m.flex_vert_rodelem,
-      d.nefc,
-      d.flexvert_xpos,
-      d.tree_awake,
-      d.contact.pos,
-      d.contact.geom,
-      d.contact.flex,
-      d.contact.elem,
-      d.contact.vert,
-      d.efc.type,
-      d.efc.id,
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.njmax,
-      chunk_size,
-      d.tree_island,
-      island_parent,
-    ],
-    block_dim=types.BlockDim.island_dsu,
-  )
   if m.opt.integrator == IntegratorType.DISCRETE and (m.has_tendon_stiffness or m.has_tendon_damping or m.has_efm_actuator):
     wp.launch(
       _island_dsu_metric_couplings,
@@ -919,6 +951,20 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int]):
         d.tree_awake,
       ],
       outputs=[d.tree_island, island_parent],
+    )
+  if row_active is not None:
+    component_active = wp.zeros((d.nworld, m.ntree), dtype=int, device=d.qacc.device)
+    wp.launch(
+      _mark_row_components,
+      dim=(d.nworld, m.ntree),
+      inputs=[island_parent, row_active],
+      outputs=[component_active],
+    )
+    wp.launch(
+      _expand_row_components,
+      dim=(d.nworld, m.ntree),
+      inputs=[island_parent, component_active],
+      outputs=[row_active],
     )
   wp.launch(
     _finalize_dsu,
