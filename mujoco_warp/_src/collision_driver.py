@@ -152,6 +152,37 @@ def _sphere_filter(
   return wp.dot(dif, dif) <= bound * bound
 
 
+@wp.func
+def _swept_aabb_filter(
+  center1: wp.vec3,
+  center2: wp.vec3,
+  size1: wp.vec3,
+  size2: wp.vec3,
+  margin: float,
+  xpos1: wp.vec3,
+  xpos2: wp.vec3,
+  xmat1: wp.mat33,
+  xmat2: wp.mat33,
+  dx1: wp.vec3,
+  dx2: wp.vec3,
+  angular_sweep: float,
+) -> bool:
+  """Conservatively reject separated swept world AABBs, including rotational motion."""
+  c1 = xpos1 + xmat1 @ center1
+  c2 = xpos2 + xmat2 @ center2
+  extent = wp.vec3(0.0)
+  for i in range(3):
+    for j in range(3):
+      extent[i] += wp.abs(xmat1[i, j]) * size1[j] + wp.abs(xmat2[i, j]) * size2[j]
+    extent[i] += margin + angular_sweep
+  rel = c2 - c1
+  delta = dx2 - dx1
+  for i in range(3):
+    if rel[i] + wp.min(0.0, delta[i]) > extent[i] or rel[i] + wp.max(0.0, delta[i]) < -extent[i]:
+      return False
+  return True
+
+
 # TODO(team): improve performance by precomputing bounding box
 @wp.func
 def _aabb_filter(
@@ -411,7 +442,24 @@ def _broadphase_filter(
       if wp.static(enable_speculative):
         if is_fast:
           if wp.static(opt_broadphase_filter & BroadphaseFilter.SPHERE):
-            return _sphere_filter(rbound1, rbound2, effective_margin1, effective_margin2, xpos1, xpos2, dx1, dx2, True)
+            if not _sphere_filter(rbound1, rbound2, effective_margin1, effective_margin2, xpos1, xpos2, dx1, dx2, True):
+              return False
+          if wp.static(opt_broadphase_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB)):
+            swept_aabb_id = worldid % ngeom_aabb if wp.static(ngeom_aabb > 1) else 0
+            swept_center1 = geom_aabb[swept_aabb_id, geom1, 0]
+            swept_center2 = geom_aabb[swept_aabb_id, geom2, 0]
+            swept_mat1 = quat_to_mat(geom_xquat_in[worldid, geom1])
+            swept_mat2 = quat_to_mat(geom_xquat_in[worldid, geom2])
+            # Narrowphase advances both geoms, including any individually slow geom.
+            actual_dx1 = geom_dx_in[worldid, geom1]
+            actual_dx2 = geom_dx_in[worldid, geom2]
+            angular = wp.max(0.0, s1_raw - wp.norm_l2(actual_dx1))
+            angular += wp.max(0.0, s2_raw - wp.norm_l2(actual_dx2))
+            if not _swept_aabb_filter(
+              swept_center1, swept_center2, size1, size2, effective_margin1 + effective_margin2,
+              xpos1, xpos2, swept_mat1, swept_mat2, actual_dx1, actual_dx2, angular,
+            ):
+              return False
           return True
       if wp.static(opt_broadphase_filter & BroadphaseFilter.SPHERE):
         if not _sphere_filter(

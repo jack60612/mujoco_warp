@@ -52,6 +52,7 @@ from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
@@ -637,7 +638,9 @@ def _geom_step_motion_kernel(
   body_geomadr: wp.array[int],
   geom_type: wp.array[int],
   geom_rbound: wp.array2d[float],
+  enable_sleep: bool,
   # Data in:
+  body_awake_in: wp.array2d[int],
   qvel_in: wp.array2d[float],
   geom_xpos_in: wp.array2d[wp.vec3],
   subtree_com_in: wp.array2d[wp.vec3],
@@ -656,7 +659,7 @@ def _geom_step_motion_kernel(
   geom_start = body_geomadr[bodyid]
 
   weldid = body_weldid[bodyid]
-  if weldid == 0:
+  if weldid == 0 or (enable_sleep and body_awake_in[worldid, bodyid] == 0):
     for i in range(geom_num):
       geomid = geom_start + i
       geom_dx_out[worldid, geomid] = wp.vec3(0.0)
@@ -1423,6 +1426,8 @@ def geom_step_motion(m: Model, d: Data, ctx: CollisionContext):
       m.body_geomadr,
       m.geom_type,
       m.geom_rbound,
+      bool(m.opt.enableflags & EnableBit.SLEEP),
+      d.body_awake,
       d.qvel,
       d.geom_xpos,
       d.subtree_com,

@@ -21,6 +21,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp import BroadphaseFilter
 from mujoco_warp import BroadphaseType
 from mujoco_warp import ConeType
 from mujoco_warp import DeterminismType
@@ -1055,6 +1056,34 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     got = _extract_world_contacts(d)
     self.assertEqual(len(got), 1)
     self.assertEqual(got[0]["geom"], (2, 0))
+
+  def test_swept_aabb_rejects_separated_fast_pairs(self):
+    """Tight swept bounds remove candidates without changing speculative contacts."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".01" gravity="0 0 0"><flag speculative="enable"/></option>
+        <worldbody>
+          <geom name="target" type="box" size="1 .005 .005"/>
+          <body pos="0 .1 .02"><freejoint/><geom name="miss" type="box" size="1 .005 .005"/></body>
+          <body pos="0 0 .03"><freejoint/><geom name="hit" type="box" size=".01 .005 .005"/></body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mjd.qvel[0] = 2.0
+    mjd.qvel[8] = -3.0
+    _sync_state(mjm, mjd, m, d)
+    filtered = _extract_world_contacts(d)
+    filtered_pairs = int(d.ncollision.numpy()[0])
+    _assert_contact_parity(self, mjd, d)
+
+    m.opt.broadphase_filter &= ~(BroadphaseFilter.AABB | BroadphaseFilter.OBB)
+    mjw.collision(m, d)
+    unfiltered = _extract_world_contacts(d)
+    self.assertEqual([c["geom"] for c in filtered], [c["geom"] for c in unfiltered])
+    self.assertLess(filtered_pairs, int(d.ncollision.numpy()[0]))
+    self.assertGreater(len(filtered), 0)
 
   @parameterized.parameters(False, True)
   def test_captured_then_eager_collision(self, initially_enabled):
