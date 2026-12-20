@@ -917,6 +917,30 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
               factor_elem=elements, factor_elem_offsets=factor_offsets)
 
 
+def _efm_maxrow(mjm: mujoco.MjModel, efm: dict) -> int:
+  """Bound the elimination closure of any rigid contact Jacobian row."""
+  if not len(efm["colind"]):
+    return 0
+  parent = np.full(mjm.nv, -1, dtype=int)
+  depth = np.ones(mjm.nv, dtype=int)
+  for i in range(mjm.nv):
+    adr, nnz = efm["rowadr"][i], efm["rownnz"][i]
+    if nnz > 1:
+      parent[i] = efm["colind"][adr + nnz - 2]
+      depth[i] += depth[parent[i]]
+  max_support = 2 * int(depth.max(initial=0))
+  for t in range(mjm.ntendon):
+    adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
+    closure = set()
+    for dof in mjm.ten_J_colind[adr : adr + nnz]:
+      dof = int(dof)
+      while dof >= 0 and dof not in closure:
+        closure.add(dof)
+        dof = parent[dof]
+    max_support = max(max_support, 2 * len(closure))
+  return min(mjm.nv, max_support)
+
+
 def _efm_inverse_parents(efm: dict) -> Optional[np.ndarray]:
   """Return the elimination parents only when every factor row is a complete chain."""
   rownnz, rowadr, colind = efm["rownnz"], efm["rowadr"], efm["colind"]
@@ -1908,26 +1932,7 @@ def put_model(
     setattr(m, "efm_qH_" + name, efm[name])
   m.efm_qH_level_offsets_host = tuple(int(x) for x in efm["level_offsets"])
   m.efm_qH_factor_elem_offsets_host = tuple(int(x) for x in efm["factor_elem_offsets"])
-  m.efm_qH_maxrow = 0
-  if m.efm_qH_coupled:
-    parent = np.full(mjm.nv, -1, dtype=int)
-    depth = np.ones(mjm.nv, dtype=int)
-    for i in range(mjm.nv):
-      adr, nnz = efm["rowadr"][i], efm["rownnz"][i]
-      if nnz > 1:
-        parent[i] = efm["colind"][adr + nnz - 2]
-        depth[i] += depth[parent[i]]
-    max_support = 2 * int(depth.max(initial=0))
-    for t in range(mjm.ntendon):
-      adr, nnz = int(mjm.ten_J_rowadr[t]), int(mjm.ten_J_rownnz[t])
-      closure = set()
-      for dof in mjm.ten_J_colind[adr : adr + nnz]:
-        dof = int(dof)
-        while dof >= 0 and dof not in closure:
-          closure.add(dof)
-          dof = parent[dof]
-      max_support = max(max_support, 2 * len(closure))
-    m.efm_qH_maxrow = min(mjm.nv, max_support)
+  m.efm_qH_maxrow = _efm_maxrow(mjm, efm)
   m.efm_inverse_groups = np.zeros((0, 3), dtype=np.int32)
   m.efm_inverse_colptr = np.zeros(0, dtype=np.int32)
   m.efm_inverse_colrow = np.zeros(0, dtype=np.int32)
@@ -3166,6 +3171,14 @@ def _resolve_batch_size(na: int | None, n: int | None, nworld: int, default: int
   return default
 
 
+def _init_contact_metric_workspace(mjm: mujoco.MjModel, d: types.Data, efm: dict):
+  d._contact_metric_workspace = None
+  if d.naconmax and d.njmax and efm["size"]:
+    from mujoco_warp._src import contact_metric
+
+    contact_metric.init_workspace(d, _efm_maxrow(mjm, efm))
+
+
 def _init_kinematics_workspace(mjm: mujoco.MjModel, d: types.Data):
   d._kinematics_workspace = None
   if d.qpos.device.is_cuda and mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP:
@@ -3619,6 +3632,7 @@ def make_data(
   _init_sparse_newton_backend(mjm, d)
   _init_kinematics_workspace(mjm, d)
   _init_speculative_workspace(mjm, d)
+  _init_contact_metric_workspace(mjm, d, efm)
   warp_util.mark_batched(d)
   return d
 
@@ -4020,6 +4034,7 @@ def put_data(
   _init_sparse_newton_backend(mjm, d)
   _init_kinematics_workspace(mjm, d)
   _init_speculative_workspace(mjm, d)
+  _init_contact_metric_workspace(mjm, d, efm)
   warp_util.mark_batched(d)
   return d
 

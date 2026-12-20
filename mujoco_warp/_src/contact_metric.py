@@ -17,7 +17,6 @@
 
 import warp as wp
 
-from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
@@ -207,29 +206,29 @@ def _apply_metric(sparse: bool, adhesion_enabled: bool):
   return kernel
 
 
+def init_workspace(d: types.Data, maxrow: int):
+  """Allocate contact scratch before simulation or CUDA graph capture."""
+  shape = (d.nworld, d.njmax, maxrow)
+  device = d.qacc.device
+  inverse = bool(d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1])
+  d._contact_metric_workspace = (
+    wp.empty(shape, dtype=int, device=device),
+    wp.empty(shape, dtype=wp.float64, device=device),
+    wp.empty((d.nworld, d.njmax) if inverse else (0, 0), dtype=int, device=device),
+    wp.empty(shape if inverse else (0, 0, 0), dtype=wp.float64, device=device),
+    wp.empty((d.nworld, d.njmax), dtype=wp.float64, device=device),
+  )
+
+
 def regularize(m: types.Model, d: types.Data):
   """Replace rigid contact diagonals with J M_eff^-1 J^T, preserving friction ratios."""
-  if not m.efm_qH_coupled or not m.efm_qH_maxrow or not d.njmax:
+  if not m.efm_qH_coupled or not m.efm_qH_maxrow or not d.njmax or not d.naconmax:
     return
   inverse = bool(d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1])
   fast = inverse and m.is_sparse and m.opt.cone == types.ConeType.ELLIPTIC and m.efm_qH_maxrow <= 2048
-  # A smaller Newton workspace is only a bound on valid rows when that solver
-  # is in use. Other solvers may still use an allocated inverse factor.
-  capacity = min(d.njmax, d.newton_row_capacity) if fast and sparse_newton_cusolver.use_row_newton(m, d) else d.njmax
+  capacity = d.njmax
   sleeping = bool(m.opt.enableflags & types.EnableBit.SLEEP)
-  key = (d.nworld, capacity, m.efm_qH_maxrow, inverse, fast, str(d.qacc.device))
-  workspace = getattr(d, "_contact_metric_workspace", None)
-  if workspace is None or workspace[0] != key:
-    shape = (d.nworld, capacity, m.efm_qH_maxrow)
-    device = d.qacc.device
-    if fast:
-      aux = wp.empty((d.nworld, capacity), dtype=int, device=device)
-    else:
-      aux = wp.empty(shape if inverse else (0, 0, 0), dtype=wp.float64, device=device)
-    workspace = (key, wp.empty(shape, dtype=int, device=device), wp.empty(shape, dtype=wp.float64, device=device),
-                 aux, wp.empty((d.nworld, capacity), dtype=wp.float64, device=device))
-    d._contact_metric_workspace = workspace
-  _, columns, values, aux, metric = workspace
+  columns, values, counts, transformed, metric = d._contact_metric_workspace
 
   def _active():
     if fast:
@@ -247,11 +246,11 @@ def regularize(m: types.Model, d: types.Data):
         inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
                 d.efc.type, d.efc.id, d.contact.efc_address, m.dof_treeid, d.tree_awake,
                 m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, d.efm_inverse64, nwarps],
-        outputs=[columns, values, aux, d.overflow], block_dim=32,
+        outputs=[columns, values, counts, d.overflow], block_dim=32,
       )
       wp.launch(
         _transformed_metric, dim=(d.nworld, capacity),
-        inputs=[d.nefc, d.efc.type, d.efc.id, d.contact.efc_address, columns, values, aux, d.efm_qHDiagInv64],
+        inputs=[d.nefc, d.efc.type, d.efc.id, d.contact.efc_address, columns, values, counts, d.efm_qHDiagInv64],
         outputs=[metric],
       )
     else:
@@ -261,7 +260,7 @@ def regularize(m: types.Model, d: types.Data):
         inputs=[m.nv, d.nefc, d.efc.type, d.efc.id, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind,
                 d.efc.J, d.contact.efc_address, m.dof_treeid, d.tree_awake, m.efm_qH_rownnz,
                 m.efm_qH_rowadr, m.efm_qH_colind, factor, d.efm_qHDiagInv64],
-        outputs=[columns, values, aux, metric, d.overflow],
+        outputs=[columns, values, transformed, metric, d.overflow],
       )
     wp.launch(
       _apply_metric(m.is_sparse, m.flg_adhesion), dim=(d.nworld, d.njmax),

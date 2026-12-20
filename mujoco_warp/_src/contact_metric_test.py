@@ -21,6 +21,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import SolverType
 
@@ -118,6 +119,22 @@ class ContactMetricTest(parameterized.TestCase):
       np.testing.assert_allclose(actual, initial * invweight / normal_mass, rtol=2e-5)
       self.assertEqual(int(d.overflow.numpy()[0]), 0)
 
+  def test_make_data_matches_imported_contact_result(self):
+    """A freshly constructed Data object supports the same exact contact solve."""
+    mjm = _model(np.pi / 4, condim=3)
+    mjd = mujoco.MjData(mjm)
+    with wp.ScopedDevice("cpu"):
+      m = mjw.put_model(mjm)
+      created = mjw.make_data(mjm, nconmax=16, njmax=32)
+      imported = mjw.put_data(mjm, mjd, nconmax=16, njmax=32)
+      mjw.forward(m, created)
+      mjw.forward(m, imported)
+      row = int(created.contact.efc_address.numpy()[0, 0])
+      self.assertGreaterEqual(row, 0)
+      self.assertEqual(row, int(imported.contact.efc_address.numpy()[0, 0]))
+      np.testing.assert_allclose(created.efc.D.numpy()[0, row], imported.efc.D.numpy()[0, row], rtol=1e-6)
+      np.testing.assert_allclose(created.qacc.numpy(), imported.qacc.numpy(), rtol=1e-6, atol=1e-6)
+
   @parameterized.parameters(False, True)
   def test_cuda_sparse_inverse_contact_matches_coupled_metric(self, use_cg):
     """The accelerated sparse contact row transform preserves the exact metric."""
@@ -201,6 +218,50 @@ class ContactMetricTest(parameterized.TestCase):
       self.assertLess(float(np.ptp(window[:, 0])), 1e-6)
       self.assertLess(float(np.max(np.abs(window[:, 1]))), 1e-4)
       self.assertTrue(np.all(window[:, 2] == 1))
+      self.assertEqual(int(d.overflow.numpy()[0]), 0)
+
+  def test_captured_contact_replays_after_solver_and_cone_changes(self):
+    """Changing solver or cone must not invalidate an existing captured contact solve."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA is not available")
+    mjm = _model(np.pi / 4, condim=3, extra_bodies=254)
+    mjm.opt.jacobian = mujoco.mjtJacobian.mjJAC_SPARSE
+    mjd = mujoco.MjData(mjm)
+    with wp.ScopedDevice("cuda:0"):
+      m = mjw.put_model(mjm)
+      m.opt.deterministic = DeterminismType.ALL
+      d = mjw.put_data(mjm, mjd, nconmax=16, njmax=32, newton_row_capacity=32)
+      with wp.ScopedCapture() as capture:
+        mjw.forward(m, d)
+      wp.capture_launch(capture.graph)
+      initial_acc = d.qacc.numpy().copy()
+
+      m.opt.solver = SolverType.CG
+      m.opt.cone = ConeType.PYRAMIDAL
+      mjw.forward(m, d)
+      row = int(d.contact.efc_address.numpy()[0, 0])
+      second = int(d.contact.efc_address.numpy()[0, 1])
+      self.assertGreaterEqual(row, 0)
+      self.assertGreaterEqual(second, 0)
+      actual = float(d.efc.D.numpy()[0, row])
+      j = 0.5 * (_dense_jac(m, d, row) + _dense_jac(m, d, second))
+      nnz, adr, col = m.efm_qH_rownnz.numpy(), m.efm_qH_rowadr.numpy(), m.efm_qH_colind.numpy()
+      packed = d.efm_qH64.numpy()[0]
+      H = np.zeros((m.nv, m.nv))
+      for i in range(m.nv):
+        for k in range(adr[i], adr[i] + nnz[i]):
+          H[i, col[k]] = H[col[k], i] = packed[k]
+      normal_mass = j @ np.linalg.solve(H, j)
+      bodies = m.geom_bodyid.numpy()[d.contact.geom.numpy()[0]]
+      invweight = m.body_invweight0.numpy()[0, bodies, 0].sum()
+      mjw.make_constraint(m, d)
+      initial = float(d.efc.D.numpy()[0, row])
+      np.testing.assert_allclose(actual, initial * invweight / normal_mass, rtol=2e-5)
+
+      m.opt.solver = SolverType.NEWTON
+      m.opt.cone = ConeType.ELLIPTIC
+      wp.capture_launch(capture.graph)
+      np.testing.assert_array_equal(initial_acc, d.qacc.numpy())
       self.assertEqual(int(d.overflow.numpy()[0]), 0)
 
   @parameterized.parameters("cpu", "cuda:0")
