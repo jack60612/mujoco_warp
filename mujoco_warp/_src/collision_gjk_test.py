@@ -60,8 +60,8 @@ def _geom_dist(
   epa_vert = wp.empty(10 + 2 * m.opt.ccd_iterations, dtype=wp.vec3)
   epa_vert_index = wp.empty(10 + 2 * m.opt.ccd_iterations, dtype=int)
   epa_face = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=int)
-  epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=wp.vec3)
-  epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=float)
+  epa_face_normal = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=wp.vec3)
+  epa_face_dist = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=float)
   epa_horizon = wp.empty(MJ_MAX_EPAHORIZON if horizon_size is None else horizon_size, dtype=int)
   if overflow_out is None:
     overflow_out = wp.zeros(1, dtype=int)
@@ -107,8 +107,8 @@ def _geom_dist(
     vert: wp.array[wp.vec3],
     vert_index: wp.array[int],
     face: wp.array[int],
-    face_pr: wp.array[wp.vec3],
-    face_norm2: wp.array[float],
+    face_normal: wp.array[wp.vec3],
+    face_dist: wp.array[float],
     horizon: wp.array[int],
     polygon: wp.array[wp.vec3],
     clipped: wp.array[wp.vec3],
@@ -216,8 +216,8 @@ def _geom_dist(
       vert,
       vert_index,
       face,
-      face_pr,
-      face_norm2,
+      face_normal,
+      face_dist,
       horizon,
       wp.static(warn_overflow),
       worldid,
@@ -299,8 +299,8 @@ def _geom_dist(
       epa_vert,
       epa_vert_index,
       epa_face,
-      epa_pr,
-      epa_norm2,
+      epa_face_normal,
+      epa_face_dist,
       epa_horizon,
       multiccd_polygon,
       multiccd_clipped,
@@ -333,6 +333,48 @@ def _geom_dist(
 
 class GJKTest(parameterized.TestCase):
   """Tests for GJK/EPA."""
+
+  @parameterized.named_parameters(
+    (
+      "box_box_shallow",
+      'type="box" size="0.2 0.2 0.2" pos="0 0 0.19972974"',
+      'type="box" size="0.1 0.1 0.1" pos="-6.45435927e-10 -3.42421447e-09 0.499727875"',
+      -1.86500572e-6,
+    ),
+    (
+      "slab_plate_shallow",
+      'type="mesh" mesh="slab" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="-6.45435927e-10 -3.42421447e-09 0.221727878"',
+      -1.86179266e-6,
+    ),
+    (
+      "slab_plate_deep",
+      'type="mesh" mesh="slab" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="-1.28526196e-07 -9.86971926e-08 0.221469492"',
+      -0.000260247928,
+    ),
+    ("box_mesh_concentric", 'type="box" size="0.05 0.1 0.05"', 'type="mesh" mesh="cube"', -0.15),
+    ("mesh_mesh_offset", 'type="mesh" mesh="cube" pos="0.01 0 0"', 'type="mesh" mesh="cube"', -0.19),
+  )
+  def test_aligned_faces_upstream_epa(self, geom1: str, geom2: str, expected: float):
+    """Keep face-aligned shallow and deep contacts whose EPA face contains the origin."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="slab" vertex="-0.3 -0.3 -0.02 -0.3 -0.3 0.02 -0.3 0.3 -0.02 -0.3 0.3 0.02
+                                     0.3 -0.3 -0.02 0.3 -0.3 0.02 0.3 0.3 -0.02 0.3 0.3 0.02"/>
+          <mesh name="plate" vertex="-0.105 -0.148 -0.002 -0.105 -0.148 0.002 -0.105 0.148 -0.002 -0.105 0.148 0.002
+                                      0.105 -0.148 -0.002 0.105 -0.148 0.002 0.105 0.148 -0.002 0.105 0.148 0.002"/>
+          <mesh name="cube" vertex="-0.1 -0.1 -0.1 -0.1 -0.1 0.1 -0.1 0.1 -0.1 -0.1 0.1 0.1
+                                     0.1 -0.1 -0.1 0.1 -0.1 0.1 0.1 0.1 -0.1 0.1 0.1 0.1"/>
+        </asset>
+        <worldbody><geom {geom1}/><geom {geom2}/></worldbody>
+      </mujoco>
+      """
+    )
+    dist, _, _, _ = _geom_dist(m, d, 0, 1)
+    self.assertAlmostEqual(expected, dist, delta=1e-6 if expected < -0.1 else 1e-7)
 
   @parameterized.parameters(4.49, 20.0)
   def test_single_mesh_witness_distance(self, tilt):
@@ -1450,8 +1492,8 @@ class GJKTest(parameterized.TestCase):
       epa_vert: wp.array[wp.vec3],
       epa_vert_index: wp.array[int],
       epa_face: wp.array[int],
-      epa_pr: wp.array[wp.vec3],
-      epa_norm2: wp.array[float],
+      epa_face_normal: wp.array[wp.vec3],
+      epa_face_dist: wp.array[float],
       epa_horizon: wp.array[int],
       overflow: wp.array[int],
       out_dist: wp.array[float],
@@ -1484,8 +1526,8 @@ class GJKTest(parameterized.TestCase):
         epa_vert,
         epa_vert_index,
         epa_face,
-        epa_pr,
-        epa_norm2,
+        epa_face_normal,
+        epa_face_dist,
         epa_horizon,
         False,
         0,
@@ -1499,8 +1541,8 @@ class GJKTest(parameterized.TestCase):
     epa_vert = wp.empty(4 + 2 * ccd_iterations, dtype=wp.vec3)
     epa_vert_index = wp.empty(4 + 2 * ccd_iterations, dtype=int)
     epa_face = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=int)
-    epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=wp.vec3)
-    epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=float)
+    epa_face_normal = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=wp.vec3)
+    epa_face_dist = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=float)
     epa_horizon = wp.empty(MJ_MAX_EPAHORIZON, dtype=int)
 
     wp.launch(
@@ -1513,8 +1555,8 @@ class GJKTest(parameterized.TestCase):
         epa_vert,
         epa_vert_index,
         epa_face,
-        epa_pr,
-        epa_norm2,
+        epa_face_normal,
+        epa_face_dist,
         epa_horizon,
         overflow,
       ],

@@ -266,6 +266,42 @@ def _wall_gap_sphere_xml() -> str:
 class CollisionSpeculativeTest(parameterized.TestCase):
   """Tests for speculative continuous collision detection."""
 
+  @parameterized.named_parameters(
+    ("translating", 'size="0.04 0.04 0.0002"', 'pos="0 0 0.0017"', 'size="0.03 0.03 0.0002"', 2, -1.0, (1, 3, 0, 0)),
+    ("rotating", 'pos="0.08 0 0.006" size="0.008 0.02 0.0002"', "", 'size="0.10 0.01 0.0002"', 4, -50.0, (1, 1, 0, 0)),
+  )
+  def test_thin_plate_contact_sets_match_native(
+    self, target: str, body: str, moving: str, velocity_axis: int, speed: float, expected_counts: tuple[int, ...]
+  ):
+    """Match the native speculative hit and subsequent thin convex manifold."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.002" gravity="0 0 0" solver="Newton" cone="elliptic" iterations="100" tolerance="1e-10">
+          <flag speculative="enable" multiccd="disable"/>
+        </option>
+        <worldbody>
+          <geom type="box" {target}/>
+          <body {body}><freejoint/><geom type="box" {moving} mass="0.1"/></body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mjd.qvel[velocity_axis] = speed
+    for expected in expected_counts:
+      mjd.qpos[:] = mjd.qpos.astype(np.float32)
+      mjd.qvel[:] = mjd.qvel.astype(np.float32)
+      mjd.qacc_warmstart[:] = mjd.qacc_warmstart.astype(np.float32)
+      _sync_forward(mjm, mjd, m, d)
+      ref = _extract_mj_contacts(mjd)
+      got = _extract_world_contacts(d)
+      self.assertLen(ref, expected)
+      self.assertLen(got, expected)
+      self.assertEqual(sorted(tuple(sorted(c["geom"])) for c in got), sorted(tuple(sorted(c["geom"])) for c in ref))
+      np.testing.assert_allclose(sorted(c["dist"] for c in got), sorted(c["dist"] for c in ref), atol=2e-6, rtol=1e-5)
+      mujoco.mj_step(mjm, mjd)
+
+
   def test_toi_pullback_and_grazing(self):
     """Test TOI, moving away, grazing near-miss, plane hit, oblique pullback, and positive dist."""
     mjm, mjd, m, d = test_data.fixture(
