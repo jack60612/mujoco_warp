@@ -155,6 +155,33 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
 
 
 
+@wp.kernel
+def _large_diagonal(h: wp.array3d[wp.float64]):
+  i = wp.tid()
+  h[0, i, i] = wp.float64(2.0 + float(i % 7) * 0.125)
+
+
+@pytest.mark.parametrize("nrows", [2055, 2305])
+def test_cuda_row_solve_above_2048(nrows):
+  if not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice("cuda:0"):
+    capacity = 4096
+    h = wp.zeros((1, capacity, capacity), dtype=wp.float64)
+    wp.launch(_large_diagonal, dim=nrows, outputs=[h])
+    x = wp.array(np.ones((1, capacity), dtype=np.float64), dtype=wp.float64)
+    nefc = wp.array([nrows], dtype=int)
+    done = wp.array([False], dtype=bool)
+    overflow = wp.zeros(1, dtype=int)
+    backend = sparse_newton_cusolver.Solver(1, capacity)
+    with wp.ScopedCapture() as graph:
+      backend.row_solve(nefc, done, h, x, overflow)
+    wp.capture_launch(graph.graph)
+    diagonal = 2.0 + np.arange(nrows) % 7 * 0.125
+    np.testing.assert_allclose(x.numpy()[0, :nrows], 1.0 / diagonal, rtol=1e-6, atol=1e-7)
+    assert not np.any(overflow.numpy())
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 def test_sparse_support_sums_duplicate_jacobian_columns(device):
   if device.startswith("cuda") and not wp.is_cuda_available():
