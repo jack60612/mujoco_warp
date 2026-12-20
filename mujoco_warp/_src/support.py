@@ -914,7 +914,8 @@ def mul_m_indices(entry: wp.uint64):
   return wp.int32(entry), wp.int32(entry >> wp.uint64(32))
 
 
-@wp.func_native(snippet="""
+@wp.func_native(
+  snippet="""
   float sum = value;
 #if defined(__CUDA_ARCH__)
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -922,9 +923,9 @@ def mul_m_indices(entry: wp.uint64):
   }
 #endif
   return sum;
-""")
-def _warp_sum_f32(value: float) -> float:
-  ...
+"""
+)
+def _mul_m_warp_sum(value: float) -> float: ...
 
 
 @cache_kernel
@@ -944,7 +945,7 @@ def mul_m_warp_kernel(check_skip: bool, skip_sleeping: bool = False):
     # Out:
     res: wp.array2d[float],
   ):
-    """Sparse matmul: one warp per DOF, coalesced gather + warp reduction."""
+    """Sparse matmul: one warp per DOF, with a fixed-order warp reduction."""
     worldid, dofid, lane = wp.tid()
 
     if wp.static(check_skip):
@@ -964,7 +965,7 @@ def mul_m_warp_kernel(check_skip: bool, skip_sleeping: bool = False):
       col, madr = mul_m_indices(M_mulm_entry[k])
       acc += M_in[worldid, madr] * vec[worldid, col]
 
-    acc = _warp_sum_f32(acc)
+    acc = _mul_m_warp_sum(acc)
     if lane == 0:
       res[worldid, dofid] = acc
 
@@ -1045,14 +1046,16 @@ def mul_m64(
 
 
 @cache_kernel
-def mul_m_kernel(check_skip: bool):
+def mul_m_kernel(check_skip: bool, skip_sleeping: bool = False):
   @wp.kernel(module="unique", grid_stride=False)
   def _mul_m(
     # Model:
     M_mulm_rowadr: wp.array[int],
     M_mulm_entry: wp.array[wp.uint64],
+    dof_treeid: wp.array[int],
     # Data in:
     M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     # In:
     vec: wp.array2d[float],
     skip: wp.array[bool],
@@ -1064,6 +1067,11 @@ def mul_m_kernel(check_skip: bool):
 
     if wp.static(check_skip):
       if skip[worldid]:
+        return
+
+    if wp.static(skip_sleeping):
+      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+        res[worldid, dofid] = 0.0
         return
 
     # Gather all contributions (diagonal + off-diagonal).
@@ -1140,7 +1148,12 @@ def mul_m(
       inputs=[M, vec, skip],
       outputs=[res],
     )
-  elif M.device.is_cuda and m.nv >= 128:
+  elif (
+    M.device.is_cuda
+    and m.nv >= 128
+    and m.M_mulm_entry.shape[0] >= 32 * m.nv
+    and not m.opt.deterministic
+  ):
     wp.launch(
       mul_m_warp_kernel(check_skip, skip_sleeping),
       dim=(d.nworld, m.nv, 32),
@@ -1150,9 +1163,9 @@ def mul_m(
     )
   else:
     wp.launch(
-      mul_m_kernel(check_skip),
+      mul_m_kernel(check_skip, skip_sleeping),
       dim=(d.nworld, m.nv),
-      inputs=[m.M_mulm_rowadr, m.M_mulm_entry, M, vec, skip],
+      inputs=[m.M_mulm_rowadr, m.M_mulm_entry, m.dof_treeid, M, d.tree_awake, vec, skip],
       outputs=[res],
     )
 
