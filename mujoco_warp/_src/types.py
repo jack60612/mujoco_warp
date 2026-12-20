@@ -1812,7 +1812,7 @@ class Model:
     ten_J_pair_madr: native mass addresses with tendon products
     ten_J_pair_adr: offsets of tendon products for each mass address
     ten_J_pair: (tendon, row Jacobian address, column Jacobian address) triples
-    M_elemid: (row, col) -> CSR madr addresses; -1 if not a chain ancestor
+    M_elemid: (row, col) -> CSR mass addresses, or -1 for absent entries; empty for large sparse models
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
@@ -2452,7 +2452,7 @@ class Model:
   efm_inverse_same_tree_col: array("nv", int)
   efm_inverse_offsets_host: tuple[int, ...]
   efm_inverse_same_tree: bool
-  M_elemid: array("nM_elemid", "nM_elemid", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
+  M_elemid: array("nM_elemid", "nM_elemid", int)  # optional dense (row, col) -> CSR madr lookup
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it

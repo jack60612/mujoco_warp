@@ -1768,7 +1768,10 @@ class SolverTest(parameterized.TestCase):
     wp.launch(
       solver._update_gradient_init_h_sparse(False),
       dim=(d.nworld, m.nv_pad, solver._INIT_H_SECTOR),
-      inputs=[m.nv, m.M_elemid, d.nf, d.M, d.efc.D, d.efc.state, d.dof_frictionadr, d.cdof_dof, ctx.done],
+      inputs=[
+        m.nv, m.M_elemid, m.M_rownnz, m.M_rowadr, m.M_colind, d.nf, d.M, d.efc.D, d.efc.state,
+        d.dof_frictionadr, d.cdof_dof, ctx.done,
+      ],
       outputs=[ctx.h],
     )
     jtdaj_kernel = solver._JTDACJ_sparse(False, ConeType.PYRAMIDAL, 3, m.block_dim.update_gradient_JTDAJ_sparse)
@@ -1809,6 +1812,15 @@ class SolverTest(parameterized.TestCase):
     qacc = d.qacc.numpy()[0]
     self.assertTrue(np.all(np.isfinite(qacc)), "Newton solve produced non-finite qacc")
     _assert_eq(qacc, mjd.qacc, "qacc")
+
+    # The same sparse Newton solve must work without the dense (row, col) lookup.
+    m.M_elemid = wp.empty((0, 0), dtype=int)
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    d.efc.force.fill_(wp.inf)
+    mjw.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-5, atol=1e-5)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "CSR qacc")
 
   @absltest.skipIf(not wp.get_device().is_cuda, "CUDA occupancy queries are not used on CPU")
   @parameterized.parameters(

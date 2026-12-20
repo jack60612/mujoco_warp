@@ -3264,24 +3264,8 @@ def _update_gradient_grad_tiled(
 _INIT_H_SECTOR = 8
 
 
-@wp.func
-def _find_m_csr(M_rownnz: wp.array[int], M_rowadr: wp.array[int], M_colind: wp.array[int], row: int, col: int) -> int:
-  lo = M_rowadr[row]
-  hi = lo + M_rownnz[row] - 1
-  while lo <= hi:
-    mid = (lo + hi) >> 1
-    c = M_colind[mid]
-    if c == col:
-      return mid
-    elif c < col:
-      lo = mid + 1
-    else:
-      hi = mid - 1
-  return -1
-
-
 @cache_kernel
-def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
+def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True, has_m_elemid: bool = True):
   COMPACT = compact
   HAS_FRICTION = has_friction
 
@@ -3290,6 +3274,9 @@ def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
     # Model:
     nv: int,
     M_elemid: wp.array2d[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     # Data in:
     nf_in: wp.array[int],
     M_in: wp.array2d[float],
@@ -3352,7 +3339,10 @@ def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
           h = wp.where(r == c, 1.0, 0.0)
         elif not padded:
           # sparse M is stored in the lower triangle and dof_c >= dof_r
-          elemid = M_elemid[dof_c, dof_r]
+          if wp.static(has_m_elemid):
+            elemid = M_elemid[dof_c, dof_r]
+          else:
+            elemid = math.find_m_csr(M_rownnz, M_rowadr, M_colind, dof_c, dof_r)
           if elemid >= 0:
             h = M_in[worldid, elemid]
           # a DOF friction row (J = e_dof) has no JTDAJ block: it adds D to the diagonal while
@@ -3363,82 +3353,6 @@ def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
               if efcid >= 0:
                 if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
                   h += efc_D_in[worldid, efcid]
-      ctx_h_out[worldid, r, c] = h
-
-  return kernel
-
-
-@cache_kernel
-def _update_gradient_init_h_sparse_csr(compact: bool):
-  COMPACT = compact
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Model:
-    nv: int,
-    M_rownnz: wp.array[int],
-    M_rowadr: wp.array[int],
-    M_colind: wp.array[int],
-    # Data in:
-    nf_in: wp.array[int],
-    M_in: wp.array2d[float],
-    efc_D_in: wp.array2d[float],
-    efc_state_in: wp.array2d[int],
-    dof_frictionadr_in: wp.array2d[int],
-    cdof_dof_in: wp.array2d[int],
-    # In:
-    ctx_done_in: wp.array[bool],
-    # Out:
-    ctx_h_out: wp.array3d[float],
-  ):
-    worldid, i, lane = wp.tid()
-
-    if ctx_done_in[worldid]:
-      return
-
-    n = ctx_h_out.shape[1]
-    sector = wp.static(_INIT_H_SECTOR)
-    row_end = (i + 1) * n
-
-    if wp.static(COMPACT):
-      dof_i = cdof_dof_in[worldid, i]
-      dof_next = cdof_dof_in[worldid, wp.min(i + 1, n - 1)]
-      padded_i = dof_i < 0
-      padded_next = dof_next < 0
-    else:
-      dof_i = i
-      dof_next = i + 1
-      padded_i = i >= nv
-      padded_next = i + 1 >= nv
-
-    first_sector = wp.max((i * n + sector - 1) // sector, (i * n + i) // sector)
-    last_sector = (row_end - 1) // sector
-    for s in range(first_sector, last_sector + 1):
-      e = s * sector + lane
-      next_row = e >= row_end
-      r = wp.where(next_row, i + 1, i)
-      c = e - r * n
-      h = float(0.0)
-      if c >= r:
-        dof_r = wp.where(next_row, dof_next, dof_i)
-        padded_row = wp.where(next_row, padded_next, padded_i)
-        if wp.static(COMPACT):
-          dof_c = cdof_dof_in[worldid, c]
-          padded = dof_c < 0
-        else:
-          dof_c = c
-          padded = c >= nv
-        if padded_row:
-          h = wp.where(r == c, 1.0, 0.0)
-        elif not padded:
-          elemid = _find_m_csr(M_rownnz, M_rowadr, M_colind, dof_c, dof_r)
-          if elemid >= 0:
-            h = M_in[worldid, elemid]
-          if r == c and nf_in[worldid] > 0:
-            efcid = dof_frictionadr_in[worldid, dof_r]
-            if efcid >= 0:
-              if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
-                h += efc_D_in[worldid, efcid]
       ctx_h_out[worldid, r, c] = h
 
   return kernel
@@ -5003,9 +4917,12 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
   done = wp.zeros((nworld,), dtype=bool)
   h = wp.empty((nworld, nv_pad, nv_pad), dtype=float)
   wp.launch(
-    _update_gradient_init_h_sparse(False, False),
+    _update_gradient_init_h_sparse(False, False, m.M_elemid.shape[0] > 0),
     dim=(nworld, nv_pad, _INIT_H_SECTOR),
-    inputs=[nv, m.M_elemid, d.nf, d.qH, d.efc.D, d.efc.state, d.dof_frictionadr, d.cdof_dof, done],
+    inputs=[
+      nv, m.M_elemid, m.M_rownnz, m.M_rowadr, m.M_colind, d.nf, d.qH, d.efc.D, d.efc.state,
+      d.dof_frictionadr, d.cdof_dof, done,
+    ],
     outputs=[h],
   )
   _add_discrete_metric_h(m, d, h, done)
@@ -6901,42 +6818,25 @@ def _update_gradient_newton_factor_solve(
     mj = ctx.compact_m_full if sc else m
     dj = ctx.compact_d_full if sc else d
     m_mat = dj.qH if is_discrete else dj.M
-    if mj.M_elemid.shape[0] > 0:
-      wp.launch(
-        _update_gradient_init_h_sparse(sc),
-        dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
-        inputs=[
-          mj.nv,
-          mj.M_elemid,
-          d.nf,
-          m_mat,
-          d.efc.D,
-          d.efc.state,
-          d.dof_frictionadr,
-          dj.cdof_dof,
-          ctx.done,
-        ],
-        outputs=[ctx.h],
-      )
-    else:
-      wp.launch(
-        _update_gradient_init_h_sparse_csr(sc),
-        dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
-        inputs=[
-          mj.nv,
-          mj.M_rownnz,
-          mj.M_rowadr,
-          mj.M_colind,
-          d.nf,
-          m_mat,
-          d.efc.D,
-          d.efc.state,
-          d.dof_frictionadr,
-          dj.cdof_dof,
-          ctx.done,
-        ],
-        outputs=[ctx.h],
-      )
+    wp.launch(
+      _update_gradient_init_h_sparse(sc, True, mj.M_elemid.shape[0] > 0),
+      dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
+      inputs=[
+        mj.nv,
+        mj.M_elemid,
+        mj.M_rownnz,
+        mj.M_rowadr,
+        mj.M_colind,
+        d.nf,
+        m_mat,
+        d.efc.D,
+        d.efc.state,
+        d.dof_frictionadr,
+        dj.cdof_dof,
+        ctx.done,
+      ],
+      outputs=[ctx.h],
+    )
 
     max_condim = 3
     if m.opt.cone == types.ConeType.ELLIPTIC and m.nmaxcondim > 3:

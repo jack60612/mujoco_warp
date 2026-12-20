@@ -41,6 +41,10 @@ CONTACT_EXCLUDE_GAP = 1
 CONTACT_EXCLUDE_PASSIVE = 4
 
 
+# Above this size the dense mass-index lookup alone occupies more than 64 MiB.
+_M_ELEMID_MAX_NV = 4096
+
+
 @warp_util.cache_kernel
 def _broadcast_row_kernel(dtype: Any):
   @wp.kernel(module="unique", enable_backward=False)
@@ -2035,8 +2039,8 @@ def put_model(
   m_adrs = np.arange(mjm.nC, dtype=np.int32)
   nv_int = int(mjm.nv)
 
-  # Omit the O(nv^2) table on large discrete models; CSR search handles the fallback.
-  build_m_elemid = not (mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and mjm.nv > 4096)
+  # Large sparse models use CSR lookup instead of an O(nv^2) table.
+  build_m_elemid = not (m.is_sparse and mjm.nv > _M_ELEMID_MAX_NV)
   M_elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32) if build_m_elemid else np.zeros((0, 0), dtype=np.int32)
   if build_m_elemid:
     M_elemid[m_rows, m_cols] = m_adrs
@@ -2147,6 +2151,9 @@ def put_model(
   # dense block and flat slot (row, col), store the CSR address of M[max(i,j), min(i,j)], or nC
   # (out of bounds -> read as 0) for structurally absent pairs. Laid out [block, slot] so the kernel
   # reads slice (block_size^2,) at offset blk * block_size^2.
+  if gather_tiles and not build_m_elemid:
+    m_keys = np.repeat(np.arange(mjm.nv, dtype=np.int64), mjm.M_rownnz) * np.int64(mjm.nv)
+    m_keys += mjm.M_colind[: len(m_keys)]
   for tile in gather_tiles:
     sz = tile.size
     starts = np.array(_lay["gather_tiles"][sz], dtype=np.int32)
@@ -2509,6 +2516,7 @@ def put_model(
       "njnt_limited_slide_hinge": len(m.jnt_limited_slide_hinge_adr),
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
+      "nM_elemid": m.M_elemid.shape[0],
       "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
       "ngeom_exclude": len(m.geom_exclude_signature),
       "nM_elemid": m.M_elemid.shape[0],
