@@ -5375,7 +5375,7 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
       outputs=[d.qH64],
     )
 
-  if smooth.skip_qacc_smooth(m, d) and not sparse_newton_cusolver.use_row_newton(m, d):
+  if smooth.skip_qacc_smooth(m, d) and not sparse_newton_cusolver.use_row_newton(m, d) and not m.efm_qH_coupled:
     return
 
   if m.efm_chol_active:

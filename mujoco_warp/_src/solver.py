@@ -5323,7 +5323,7 @@ def _sparse_newton_sync():
 
 
 @cache_kernel
-def _sparse_newton_inverse_mul(smem_cols: int):
+def _sparse_newton_inverse_mul(smem_cols: int, normal_only: bool = False, sleep: bool = False):
   snippet = f"""
 #if defined(__CUDA_ARCH__)
   constexpr int SMEM_COLS = {smem_cols};
@@ -5335,6 +5335,12 @@ def _sparse_newton_inverse_mul(smem_cols: int):
   int nefc_w = wp::index(nefc, world);
   if (nefc_w > max_rows) return;
   for (int row = base_row; row < nefc_w; row += nwarps) {{
+    if ({int(normal_only)}) {{
+      int kind = wp::index(etype, world, row);
+      if (kind < 5 || kind > 7) continue;
+      int cid = wp::index(eid, world, row);
+      if (wp::index(address, cid, 0) != row) continue;
+    }}
     int nnz = wp::index(rownnz, world, row);
     int adr = wp::index(rowadr, world, row);
     if (lane == 0) {{
@@ -5345,6 +5351,7 @@ def _sparse_newton_inverse_mul(smem_cols: int):
     if (nnz > 0) {{
       for (int jj = nnz - 1; jj >= 0; --jj) {{
         int dof = wp::index(colind, world, 0, adr + jj);
+        if ({int(normal_only and sleep)} && wp::index(awake, world, wp::index(treeid, dof)) == 0) continue;
         if (lane == 0) {{
           int count = sh_count;
           int lo = 0, hi = count;
@@ -5414,6 +5421,7 @@ def _sparse_newton_inverse_mul(smem_cols: int):
       double jac_val = static_cast<double>(wp::index(jac, world, 0, adr + j));
       if (jac_val != 0.0) {{
         int k = wp::index(colind, world, 0, adr + j);
+        if ({int(normal_only and sleep)} && wp::index(awake, world, wp::index(treeid, k)) == 0) continue;
         int start = wp::index(factor_adr, k);
         int fnz = wp::index(factor_nnz, k);
         if (fnz == count) {{
@@ -5454,6 +5462,11 @@ def _sparse_newton_inverse_mul(smem_cols: int):
     rowadr: wp.array2d[int],
     colind: wp.array3d[int],
     jac: wp.array3d[float],
+    etype: wp.array2d[int],
+    eid: wp.array2d[int],
+    address: wp.array2d[int],
+    treeid: wp.array[int],
+    awake: wp.array2d[int],
     factor_nnz: wp.array[int],
     factor_adr: wp.array[int],
     factor_col: wp.array[int],
@@ -5478,6 +5491,11 @@ def _sparse_newton_inverse_mul(smem_cols: int):
     rowadr: wp.array2d[int],
     colind: wp.array3d[int],
     jac: wp.array3d[float],
+    etype: wp.array2d[int],
+    eid: wp.array2d[int],
+    address: wp.array2d[int],
+    treeid: wp.array[int],
+    awake: wp.array2d[int],
     factor_nnz: wp.array[int],
     factor_adr: wp.array[int],
     factor_col: wp.array[int],
@@ -5495,6 +5513,11 @@ def _sparse_newton_inverse_mul(smem_cols: int):
       rowadr,
       colind,
       jac,
+      etype,
+      eid,
+      address,
+      treeid,
+      awake,
       factor_nnz,
       factor_adr,
       factor_col,
@@ -6438,6 +6461,7 @@ def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
       wp.launch(
         _sparse_newton_inverse_mul(smem_cols), dim=(d.nworld, nwarps, 32),
         inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J,
+                d.efc.type, d.efc.id, d.contact.efc_address, m.dof_treeid, d.tree_awake,
                 m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, d.efm_inverse64, nwarps],
         outputs=[ctx.sparse_columns, ctx.sparse_values, ctx.sparse_count, d.overflow],
         block_dim=32,

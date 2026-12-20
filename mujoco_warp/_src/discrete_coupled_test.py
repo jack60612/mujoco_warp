@@ -536,23 +536,10 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     self.assertNotIn(2, pairs[:, 0])
 
   def test_backbone_without_couplings(self):
-    """No coupled factor outside discrete, or when no tendon/actuator couples two dofs."""
+    """Non-discrete models do not use the discrete effective factor."""
     implicitfast = mujoco.MjModel.from_xml_string(_xml(False).replace('integrator="discrete"', 'integrator="implicitfast"'))
     self.assertFalse(io._efm_layout(implicitfast)["active"])
     self.assertFalse(mjw.put_model(implicitfast).efm_qH_coupled)
-    uncoupled = mujoco.MjModel.from_xml_string(
-      """
-      <mujoco>
-        <option integrator="discrete"/>
-        <worldbody>
-          <body><joint name="hinge" type="hinge" damping="1"/><geom size=".1" mass="1"/></body>
-        </worldbody>
-        <actuator><position joint="hinge" kp="1" kv=".1"/></actuator>
-      </mujoco>
-      """
-    )
-    self.assertFalse(io._efm_layout(uncoupled)["active"])
-    self.assertFalse(mjw.put_model(uncoupled).efm_qH_coupled)
 
   @parameterized.product(
     solver_=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),

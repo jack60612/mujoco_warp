@@ -6785,3 +6785,9 @@ def regularize_constraint(m: types.Model, d: types.Data):
     ],
     outputs=[d.efc.D, d.efc.aref],
   )
+  # Flex metrics have additional matrix-free terms, so retain their existing
+  # regularization until their full metric can be solved per contact row.
+  if not m.nflex:
+    from mujoco_warp._src import contact_metric
+
+    contact_metric.regularize(m, d)

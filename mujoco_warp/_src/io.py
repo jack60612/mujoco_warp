@@ -774,7 +774,7 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
     _EFM_SIZE_CACHE.move_to_end(cache_key)
     return _EFM_SIZE_CACHE[cache_key]
 
-  active = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and not mjm.nflex
+  active = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and mjm.nv > 0 and not mjm.nflex
   tendon_sources = []
   actuator_sources = []
   if active:
@@ -804,15 +804,13 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
           _body_dof_chain(mjm, int(mjm.site_bodyid[id0]))
           + (_body_dof_chain(mjm, int(mjm.site_bodyid[id1])) if id1 >= 0 else [])
         )
+      elif trn == int(mujoco.mjtTrn.mjTRN_BODY):
+        # Body actuator moments depend on the current contacts.
+        dofs = np.arange(mjm.nv)
       else:
         active = False
         break
       actuator_sources.append((a, dofs, dofs))
-    if (
-      not any(len(np.unique(s[1])) > 1 for s in tendon_sources + actuator_sources)
-      and not (mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV)
-    ):
-      active = False
 
   nv = mjm.nv
   rownnz = np.zeros(nv, dtype=int)
@@ -1057,6 +1055,7 @@ def put_model(
     batch_sizes: Optional per-field leading batch sizes for `Model` fields whose
       array spec starts with `*`. Fields not listed here keep the default shared
       leading dimension of 1.
+    geom_exclude_pairs: Optional pairs of geom IDs excluded from collision detection.
 
   Returns:
     The model containing kinematic and dynamic information (device).
