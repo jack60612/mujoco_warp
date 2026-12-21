@@ -14,6 +14,8 @@
 # ==============================================================================
 """Consumer-visible tests of discrete contact regularization."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -21,8 +23,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp._src import contact_metric
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import SolverType
 
 
@@ -118,6 +122,149 @@ class ContactMetricTest(parameterized.TestCase):
       initial = float(d.efc.D.numpy()[0, row])
       np.testing.assert_allclose(actual, initial * invweight / normal_mass, rtol=2e-5)
       self.assertEqual(int(d.overflow.numpy()[0]), 0)
+
+  @parameterized.product(nworld=(3, 5), sparse=(False, True), cone=("elliptic", "pyramidal"), sleep=(False, True))
+  def test_cuda_bounded_contact_workspace_matches_full(self, nworld, sparse, cone, sleep):
+    """World batches preserve contact outputs, overflow, and captured replay bit for bit."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA is not available")
+    mjm = _model(np.pi / 4, cone=cone, condim=3)
+    mjm.opt.jacobian = mujoco.mjtJacobian.mjJAC_SPARSE if sparse else mujoco.mjtJacobian.mjJAC_DENSE
+    with wp.ScopedDevice("cuda:0"):
+      m = mjw.put_model(mjm)
+      m.opt.deterministic = DeterminismType.ALL
+      d = mjw.put_data(mjm, mujoco.MjData(mjm), nworld=nworld, nconmax=16, njmax=32)
+      qpos = d.qpos.numpy()
+      qpos[:, 1] = np.linspace(-0.0002, -0.002, nworld) / np.cos(np.pi / 4)
+      qpos[1, 1] = 0.02
+      d.qpos.assign(qpos)
+      qvel = d.qvel.numpy()
+      qvel[:, 0] = np.linspace(0.01, 0.05, nworld)
+      d.qvel.assign(qvel)
+      mjw.forward(m, d)
+      mjw.make_constraint(m, d)
+      self.assertGreater(np.count_nonzero(d.nefc.numpy()), 1)
+
+      if sleep:
+        m.opt.enableflags |= EnableBit.SLEEP
+        awake = d.tree_awake.numpy()
+        awake[:] = 1
+        awake[2, :] = 0
+        d.tree_awake.assign(awake)
+
+      # Exercise the adhesion correction as well as D.
+      m.flg_adhesion = True
+      d.contact.adhesion.assign(np.full(d.contact.adhesion.shape, 0.5, dtype=np.float32))
+      initial_d = d.efc.D.numpy().copy()
+      initial_aref = d.efc.aref.numpy().copy()
+      original_maxrow = d._contact_metric_workspace[0].shape[2]
+      self.assertGreater(original_maxrow, 1)
+
+      for maxrow in (original_maxrow, 1):
+        bytes_per_world = d.njmax * maxrow * (4 + 8)
+        with mock.patch.object(contact_metric, "_CONTACT_METRIC_BUDGET_BYTES", nworld * bytes_per_world):
+          contact_metric.init_workspace(d, maxrow)
+        full = d._contact_metric_workspace
+        with mock.patch.object(contact_metric, "_CONTACT_METRIC_BUDGET_BYTES", 2 * bytes_per_world):
+          contact_metric.init_workspace(d, maxrow)
+        bounded = d._contact_metric_workspace
+        self.assertEqual(full[0].shape[0], nworld)
+        self.assertEqual(bounded[0].shape[0], 2)
+
+        def reset():
+          d.efc.D.assign(initial_d)
+          d.efc.aref.assign(initial_aref)
+          d.overflow.zero_()
+
+        def outputs():
+          return d.efc.D.numpy().copy(), d.efc.aref.numpy().copy(), d.overflow.numpy().copy()
+
+        d._contact_metric_workspace = full
+        reset()
+        contact_metric.regularize(m, d)
+        expected = outputs()
+        if maxrow == 1:
+          self.assertTrue(np.any(expected[2]))
+        else:
+          self.assertFalse(np.any(expected[2]))
+          nefc = d.nefc.numpy()
+          self.assertTrue(any(np.any(expected[0][w, :nefc[w]] != initial_d[w, :nefc[w]]) for w in range(nworld)))
+
+        d._contact_metric_workspace = bounded
+        reset()
+        contact_metric.regularize(m, d)
+        for actual, reference in zip(outputs(), expected):
+          np.testing.assert_array_equal(actual.view(np.uint8), reference.view(np.uint8))
+
+        with wp.ScopedCapture() as capture:
+          contact_metric.regularize(m, d)
+        for _ in range(2):
+          reset()
+          wp.capture_launch(capture.graph)
+          for actual, reference in zip(outputs(), expected):
+            np.testing.assert_array_equal(actual.view(np.uint8), reference.view(np.uint8))
+
+  @parameterized.parameters("elliptic", "pyramidal")
+  def test_cuda_single_world_inverse_workspace_budget(self, cone):
+    """The one-world minimum retains both inverse-metric paths and graph replay."""
+    if not wp.is_cuda_available():
+      self.skipTest("CUDA is not available")
+    # Allocate the inverse with the eligible elliptic model, then exercise the
+    # general inverse path too, as when the live cone changes after capture.
+    mjm = _model(np.pi / 4, cone="elliptic", condim=3, extra_bodies=254)
+    mjm.opt.jacobian = mujoco.mjtJacobian.mjJAC_SPARSE
+    with wp.ScopedDevice("cuda:0"):
+      m = mjw.put_model(mjm)
+      m.opt.deterministic = DeterminismType.ALL
+      d = mjw.put_data(mjm, mujoco.MjData(mjm), nconmax=16, njmax=32)
+      self.assertGreater(d.efm_inverse64.shape[1], 0)
+      m.opt.cone = ConeType.ELLIPTIC if cone == "elliptic" else ConeType.PYRAMIDAL
+      mjw.forward(m, d)
+      mjw.make_constraint(m, d)
+      initial_d = d.efc.D.numpy().copy()
+      initial_aref = d.efc.aref.numpy().copy()
+      original_maxrow = d._contact_metric_workspace[0].shape[2]
+      self.assertGreater(original_maxrow, 1)
+
+      for maxrow in (original_maxrow, 1):
+        with mock.patch.object(contact_metric, "_CONTACT_METRIC_BUDGET_BYTES", 1 << 30):
+          contact_metric.init_workspace(d, maxrow)
+        full = d._contact_metric_workspace
+        with mock.patch.object(contact_metric, "_CONTACT_METRIC_BUDGET_BYTES", 1):
+          contact_metric.init_workspace(d, maxrow)
+        bounded = d._contact_metric_workspace
+        self.assertEqual(bounded[0].shape[0], 1)
+
+        def reset():
+          d.efc.D.assign(initial_d)
+          d.efc.aref.assign(initial_aref)
+          d.overflow.zero_()
+
+        def outputs():
+          return d.efc.D.numpy().copy(), d.efc.aref.numpy().copy(), d.overflow.numpy().copy()
+
+        d._contact_metric_workspace = full
+        reset()
+        contact_metric.regularize(m, d)
+        expected = outputs()
+        if maxrow == 1:
+          self.assertTrue(np.any(expected[2]))
+        else:
+          self.assertFalse(np.any(expected[2]))
+
+        d._contact_metric_workspace = bounded
+        reset()
+        contact_metric.regularize(m, d)
+        for actual, reference in zip(outputs(), expected):
+          np.testing.assert_array_equal(actual.view(np.uint8), reference.view(np.uint8))
+
+        with wp.ScopedCapture() as capture:
+          contact_metric.regularize(m, d)
+        for _ in range(2):
+          reset()
+          wp.capture_launch(capture.graph)
+          for actual, reference in zip(outputs(), expected):
+            np.testing.assert_array_equal(actual.view(np.uint8), reference.view(np.uint8))
 
   def test_make_data_matches_imported_contact_result(self):
     """A freshly constructed Data object supports the same exact contact solve."""

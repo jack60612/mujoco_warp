@@ -21,6 +21,11 @@ from mujoco_warp._src import types
 from mujoco_warp._src.warp_util import cache_kernel
 
 
+# Bound the per-contact elimination scratch while leaving one complete world as
+# the minimum, just as the inverse-mass workspace does.
+_CONTACT_METRIC_BUDGET_BYTES = 256 * 1024 * 1024
+
+
 @wp.func
 def _find_column(columns: wp.array3d[int], world: int, row: int, count: int, dof: int) -> int:
   lo = int(0)
@@ -208,16 +213,24 @@ def _apply_metric(sparse: bool, adhesion_enabled: bool):
 
 def init_workspace(d: types.Data, maxrow: int):
   """Allocate contact scratch before simulation or CUDA graph capture."""
-  shape = (d.nworld, d.njmax, maxrow)
   device = d.qacc.device
   inverse = bool(d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1])
+  bytes_per_row = maxrow * (4 + 8 + (8 if inverse else 0)) + (4 if inverse else 0)
+  bytes_per_world = max(1, d.njmax * bytes_per_row)
+  scratch_worlds = min(d.nworld, max(1, _CONTACT_METRIC_BUDGET_BYTES // bytes_per_world))
+  shape = (scratch_worlds, d.njmax, maxrow)
   d._contact_metric_workspace = (
     wp.empty(shape, dtype=int, device=device),
     wp.empty(shape, dtype=wp.float64, device=device),
-    wp.empty((d.nworld, d.njmax) if inverse else (0, 0), dtype=int, device=device),
+    wp.empty((scratch_worlds, d.njmax) if inverse else (0, 0), dtype=int, device=device),
     wp.empty(shape if inverse else (0, 0, 0), dtype=wp.float64, device=device),
     wp.empty((d.nworld, d.njmax), dtype=wp.float64, device=device),
   )
+
+
+def _world_view(value: wp.array, worlds: slice) -> wp.array:
+  """Keep optional empty arrays intact when slicing a consecutive world batch."""
+  return value[worlds] if value.size else value
 
 
 def regularize(m: types.Model, d: types.Data):
@@ -255,13 +268,21 @@ def regularize(m: types.Model, d: types.Data):
       )
     else:
       factor = d.efm_inverse64 if inverse else d.efm_qHLD64
-      wp.launch(
-        _normal_metric(m.is_sparse, inverse, sleeping), dim=(d.nworld, capacity),
-        inputs=[m.nv, d.nefc, d.efc.type, d.efc.id, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind,
-                d.efc.J, d.contact.efc_address, m.dof_treeid, d.tree_awake, m.efm_qH_rownnz,
-                m.efm_qH_rowadr, m.efm_qH_colind, factor, d.efm_qHDiagInv64],
-        outputs=[columns, values, transformed, metric, d.overflow],
-      )
+      # Contact addresses are global, while constraint rows, factors, and
+      # overflow flags are world-local. Reuse the same preallocated scratch for
+      # successive world views; capture records the launches and their views.
+      for start in range(0, d.nworld, columns.shape[0]):
+        stop = min(start + columns.shape[0], d.nworld)
+        worlds = slice(start, stop)
+        wp.launch(
+          _normal_metric(m.is_sparse, inverse, sleeping), dim=(stop - start, capacity),
+          inputs=[m.nv, _world_view(d.nefc, worlds), _world_view(d.efc.type, worlds), _world_view(d.efc.id, worlds),
+                  _world_view(d.efc.J_rownnz, worlds), _world_view(d.efc.J_rowadr, worlds),
+                  _world_view(d.efc.J_colind, worlds), _world_view(d.efc.J, worlds), d.contact.efc_address,
+                  m.dof_treeid, _world_view(d.tree_awake, worlds), m.efm_qH_rownnz, m.efm_qH_rowadr,
+                  m.efm_qH_colind, _world_view(factor, worlds), _world_view(d.efm_qHDiagInv64, worlds)],
+          outputs=[columns, values, transformed, _world_view(metric, worlds), _world_view(d.overflow, worlds)],
+        )
     wp.launch(
       _apply_metric(m.is_sparse, m.flg_adhesion), dim=(d.nworld, d.njmax),
       inputs=[m.nv, d.nefc, d.efc.type, d.efc.id, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind,
