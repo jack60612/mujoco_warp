@@ -162,14 +162,17 @@ class ContactMetricTest(parameterized.TestCase):
 
       for maxrow in (original_maxrow, 1):
         bytes_per_world = d.njmax * maxrow * (4 + 8)
-        with mock.patch.object(contact_metric, "_CONTACT_METRIC_BUDGET_BYTES", nworld * bytes_per_world):
+        metric_bytes = nworld * d.njmax * 8
+        with mock.patch.object(contact_metric, "_CONTACT_METRIC_BUDGET_BYTES", metric_bytes + nworld * bytes_per_world):
           contact_metric.init_workspace(d, maxrow)
         full = d._contact_metric_workspace
-        with mock.patch.object(contact_metric, "_CONTACT_METRIC_BUDGET_BYTES", 2 * bytes_per_world):
+        budget = metric_bytes + 2 * bytes_per_world
+        with mock.patch.object(contact_metric, "_CONTACT_METRIC_BUDGET_BYTES", budget):
           contact_metric.init_workspace(d, maxrow)
         bounded = d._contact_metric_workspace
         self.assertEqual(full[0].shape[0], nworld)
         self.assertEqual(bounded[0].shape[0], 2)
+        self.assertLessEqual(sum(a.size * wp.types.type_size_in_bytes(a.dtype) for a in bounded), budget)
 
         def reset():
           d.efc.D.assign(initial_d)

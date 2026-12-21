@@ -217,7 +217,9 @@ def init_workspace(d: types.Data, maxrow: int):
   inverse = bool(d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1])
   bytes_per_row = maxrow * (4 + 8 + (8 if inverse else 0)) + (4 if inverse else 0)
   bytes_per_world = max(1, d.njmax * bytes_per_row)
-  scratch_worlds = min(d.nworld, max(1, _CONTACT_METRIC_BUDGET_BYTES // bytes_per_world))
+  metric_bytes = d.nworld * d.njmax * 8
+  scratch_budget = max(0, _CONTACT_METRIC_BUDGET_BYTES - metric_bytes)
+  scratch_worlds = min(d.nworld, max(1, scratch_budget // bytes_per_world))
   shape = (scratch_worlds, d.njmax, maxrow)
   d._contact_metric_workspace = (
     wp.empty(shape, dtype=int, device=device),
