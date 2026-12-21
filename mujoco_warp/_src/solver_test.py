@@ -18,6 +18,7 @@
 import contextlib
 import copy
 import dataclasses
+from types import SimpleNamespace
 from unittest import mock
 
 import mujoco
@@ -360,6 +361,122 @@ def _eval_elliptic_delta(
 
 
 class SolverTest(parameterized.TestCase):
+  def test_jtdaj_chunk_size_bounds_reserved_records(self):
+    # The leafy two-world scene formerly reserved 1.58 billion records.
+    worlds, njmax, support, lanes = 2, 53556, 171, 32
+    chunk = solver._jtdaj_chunk_size(worlds, njmax, support, lanes)
+    records_per_group = lanes * ((support * (support + 1) // 2 + lanes - 1) // lanes)
+    self.assertLess(chunk, njmax)
+    self.assertLessEqual(worlds * chunk * records_per_group, solver._JTDAJ_SCATTER_RECORD_BUDGET)
+    self.assertGreaterEqual(chunk, 1)
+    self.assertEqual(solver._jtdaj_chunk_size(worlds, njmax, 0, lanes), njmax)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Deterministic scatter buffers require CUDA.")
+  @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
+  def test_deterministic_sparse_jtdaj_chunks(self, cone):
+    """Compare multiple chunks with the full Hessian and replay them bitwise in a graph."""
+    nworld, groups, support, members, chunk = 2, 5, 4, 3, 2
+    nrow = groups * members
+    rng = np.random.default_rng(817)
+    values = rng.uniform(-1.0, 1.0, (nworld, 1, nrow * support)).astype(np.float32)
+    colind = np.tile(np.arange(support, dtype=np.int32), (nworld, 1, nrow))
+    rowadr = np.tile(np.arange(nrow, dtype=np.int32) * support, (nworld, 1))
+    heads = np.tile(np.arange(groups, dtype=np.int32) * members, (nworld, 1))
+    states = np.full((nworld, nrow), types.ConstraintState.QUADRATIC.value, dtype=np.int32)
+    if cone == ConeType.ELLIPTIC:
+      states[:, members:2 * members] = types.ConstraintState.CONE.value
+      states[:, 3 * members:4 * members] = types.ConstraintState.CONE.value
+    ids = np.repeat(np.arange(nworld * groups, dtype=np.int32).reshape(nworld, groups), members, axis=1)
+    device = wp.get_device()
+    def arr(data, dtype):
+      return wp.array(data, dtype=dtype, device=device)
+
+    count = arr(np.array([5, 3], dtype=np.int32), int)
+    start = wp.empty(1, dtype=int)
+    pending = wp.empty(1, dtype=int)
+    ctx = SimpleNamespace(jtdaj_chunk_start=start, jtdaj_chunk_pending=pending, done=wp.zeros(nworld, dtype=bool))
+    h = wp.zeros((nworld, support, support), dtype=float)
+    expected = wp.zeros_like(h)
+    block_dim = 32 if cone == ConeType.ELLIPTIC else 128
+    common = [
+      arr(np.array([1.0], dtype=np.float32), float),
+      arr(np.tile([0.7, 0.3, 0.2, 0.1, 0.05], (nworld * groups, 1)).astype(np.float32), types.vec5),
+      arr(np.full(nworld * groups, members, dtype=np.int32), int),
+      arr(ids, int),
+      arr(heads, int),
+      arr(np.full((nworld, groups), members, dtype=np.int32), int),
+      count,
+      arr(np.full((nworld, nrow), support, dtype=np.int32), int),
+      arr(rowadr, int),
+      arr(colind, int),
+      arr(values, float),
+      arr(rng.uniform(0.5, 2.0, (nworld, nrow)).astype(np.float32), float),
+      arr(states, int),
+      arr(np.tile(np.arange(support, dtype=np.int32), (nworld, 1)), int),
+      arr(rng.uniform(-1.0, 1.0, (nworld, nrow)).astype(np.float32), float),
+      ctx.done,
+    ]
+    full = solver._JTDACJ_sparse(False, cone, 3, block_dim)
+    wp.launch(
+      full, dim=(nworld, groups, 32), inputs=[*common, groups, start, groups],
+      outputs=[expected], block_dim=block_dim,
+    )
+    expected_np = expected.numpy()
+    self.assertTrue(np.any(expected_np))
+
+    bounded = solver._JTDACJ_sparse(False, cone, 3, block_dim, 1, False, True)
+    inputs = [*common, chunk, start, chunk]
+
+    def assemble():
+      h.zero_()
+      solver._run_jtdaj_chunks(bounded, count, chunk, (nworld, chunk, 32), inputs, h, block_dim, ctx, True)
+
+    assemble()
+    eager = h.numpy().copy()
+    np.testing.assert_allclose(eager, expected_np, rtol=1e-5, atol=1e-6)
+    assemble()
+    np.testing.assert_array_equal(h.numpy(), eager)
+    with wp.ScopedCapture() as captured:
+      assemble()
+    for _ in range(2):
+      wp.capture_launch(captured.graph)
+      np.testing.assert_array_equal(h.numpy(), eager)
+    ctx.done.assign(np.array([False, True]))
+    assemble()
+    np.testing.assert_array_equal(h.numpy()[0], eager[0])
+    np.testing.assert_array_equal(h.numpy()[1], np.zeros_like(eager[1]))
+
+    # Incremental Hessian updates use the same bounded loop but a different row roster.
+    changed_count = arr(np.array([nrow, 3 * members], dtype=np.int32), int)
+    changed_ids = arr(np.tile(np.arange(nrow, dtype=np.int32), (nworld, 1)), int)
+    incremental = [
+      common[7], common[8], common[9], common[10], common[11], common[12], common[13], changed_ids, changed_count,
+    ]
+    expected.zero_()
+    full_inc = solver._update_gradient_h_incremental_sparse(False)
+    wp.launch(
+      full_inc, dim=(nworld, nrow, 32), inputs=[*incremental, nrow, start, nrow], outputs=[expected],
+    )
+    expected_np = expected.numpy()
+    bounded_inc = solver._update_gradient_h_incremental_sparse(False, 1, True)
+    inputs_inc = [*incremental, chunk, start, chunk]
+
+    def update():
+      h.zero_()
+      solver._run_jtdaj_chunks(
+        bounded_inc, changed_count, chunk, (nworld, chunk, 32), inputs_inc, h,
+        bounded_inc.module.options["block_dim"], ctx, False,
+      )
+
+    update()
+    eager = h.numpy().copy()
+    np.testing.assert_allclose(eager, expected_np, rtol=1e-5, atol=1e-6)
+    with wp.ScopedCapture() as captured:
+      update()
+    for _ in range(2):
+      wp.capture_launch(captured.graph)
+      np.testing.assert_array_equal(h.numpy(), eager)
+
   @absltest.skipIf(not wp.get_device().is_cuda, "Deterministic scatter buffers require CUDA.")
   def test_deterministic_sparse_row_stride(self):
     """Narrow row launches keep deterministic sparse scatters within their record buffer."""
@@ -1797,6 +1914,8 @@ class SolverTest(parameterized.TestCase):
         ctx.Jaref,
         ctx.done,
         groups_per_world,
+        d.efc.jtdaj_nblock,
+        d.njmax,
       ],
       outputs=[ctx.h],
       block_dim=m.block_dim.update_gradient_JTDAJ_sparse,

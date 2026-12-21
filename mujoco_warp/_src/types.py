@@ -3065,6 +3065,9 @@ class SolverContext:
   quad_changed_ids: wp.array2d[int]
   quad_changed_count: wp.array[int]
   inertia_scale: wp.array[float]
+  # Scratch is allocated before entering conditional solver graphs.
+  jtdaj_chunk_start: Optional[wp.array] = None
+  jtdaj_chunk_pending: Optional[wp.array] = None
   # the full-coordinate Data, set by solve_compact (None natively)
   compact_m_full: Optional["Model"] = None
   compact_d_full: Optional["Data"] = None

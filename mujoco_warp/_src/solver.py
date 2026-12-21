@@ -112,6 +112,9 @@ def create_solver_context(
   alloc_cg = m.opt.solver == types.SolverType.CG
   alloc_mgrad = alloc_cg or sparse_newton
   alloc_incremental = _use_incremental(m)
+  alloc_jtdaj_chunks = (
+    alloc_h and (m.is_sparse or not dense_hessian) and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+  )
   alloc_cone_rows = alloc_h and m.opt.cone == types.ConeType.ELLIPTIC and not m.is_sparse and dense_hessian
   alloc_solve_ld_scratch = (
     alloc_mgrad and d.qLD.shape[1] > m.qLD_block_total and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
@@ -195,6 +198,8 @@ def create_solver_context(
     h_tile_is_diag=h_tile_is_diag,
     h_rhs_work=h_rhs_work,
     inertia_scale=wp.empty((nworld,), dtype=float),
+    jtdaj_chunk_start=wp.empty((1,), dtype=int) if alloc_jtdaj_chunks else None,
+    jtdaj_chunk_pending=wp.empty((1,), dtype=int) if alloc_jtdaj_chunks else None,
     cone_coef=wp.empty((nworld, njmax), dtype=types.vec6) if alloc_cone_rows else None,
     # tile-loaded in whole chunks, like efc.D
     cone_weight=wp.empty((nworld, d.njmax_pad), dtype=float) if alloc_cone_rows else None,
@@ -2866,6 +2871,7 @@ def _update_gradient_h_incremental(
 @cache_kernel
 def _update_gradient_h_incremental_sparse(compact: bool, max_records: int = 0, deterministic: bool = False):
   COMPACT = compact
+  DETERMINISTIC = deterministic
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2885,6 +2891,8 @@ def _update_gradient_h_incremental_sparse(compact: bool, max_records: int = 0, d
     quad_changed_ids_in: wp.array2d[int],
     quad_changed_count_in: wp.array[int],
     slots_per_world: int,
+    chunk_start_in: wp.array[int],
+    chunk_size: int,
     # Out:
     ctx_h_out: wp.array3d[float],
   ):
@@ -2897,7 +2905,11 @@ def _update_gradient_h_incremental_sparse(compact: bool, max_records: int = 0, d
     worldid, slot, lane = wp.tid()
 
     n_changes = quad_changed_count_in[worldid]
-    for change_idx in range(slot, n_changes, slots_per_world):
+    start = int(0)
+    if wp.static(DETERMINISTIC):
+      start = chunk_start_in[0]
+      n_changes = wp.min(n_changes, start + chunk_size)
+    for change_idx in range(start + slot, n_changes, slots_per_world):
       efcid = quad_changed_ids_in[worldid, change_idx]
       D = efc_D_in[worldid, efcid]
       sign = float(0.0)
@@ -4980,6 +4992,73 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
 # ---------------------------------------------------------------------------
 _JTDAJ_THREADS_PER_GROUP = 32
 _JTDAJ_OVERSUBSCRIBE_WAVES = 6
+# Warp retains each deterministic sort workspace for the lifetime of a captured graph.
+_JTDAJ_SCATTER_RECORD_BUDGET = 1 << 20
+
+
+def _jtdaj_chunk_size(nworld: int, max_groups: int, support: int, lanes: int) -> int:
+  """Bound a launch's record pool while allowing one complete row in every world."""
+  entries = support * (support + 1) // 2
+  records_per_group = lanes * ceil(entries / lanes)
+  if not records_per_group:
+    return max_groups
+  return min(max_groups, max(1, _JTDAJ_SCATTER_RECORD_BUDGET // (nworld * records_per_group)))
+
+
+@wp.kernel
+def _jtdaj_chunk_init(
+  count: wp.array[int], done: wp.array[bool], skip_done: bool, start: wp.array[int], pending: wp.array[int]
+):
+  start[0] = 0
+  more = int(0)
+  for world in range(count.shape[0]):
+    if count[world] > 0 and (not skip_done or not done[world]):
+      more = 1
+  pending[0] = more
+
+
+@wp.kernel
+def _jtdaj_chunk_advance(
+  count: wp.array[int], done: wp.array[bool], skip_done: bool, size: int, start: wp.array[int], pending: wp.array[int]
+):
+  next_start = start[0] + size
+  start[0] = next_start
+  more = int(0)
+  for world in range(count.shape[0]):
+    if count[world] > next_start and (not skip_done or not done[world]):
+      more = 1
+  pending[0] = more
+
+
+def _run_jtdaj_chunks(
+  kernel: wp.Kernel,
+  count: wp.array,
+  chunk_size: int,
+  dim: tuple[int, int, int],
+  inputs: list,
+  output: wp.array,
+  block_dim: int,
+  ctx: SolverContext,
+  skip_done: bool,
+):
+  """Reuse one bounded scatter/sort workspace for every live row chunk, including graph replay."""
+  assert ctx.jtdaj_chunk_start is not None
+  assert ctx.jtdaj_chunk_pending is not None
+  wp.launch(
+    _jtdaj_chunk_init, dim=1, inputs=[count, ctx.done, skip_done],
+    outputs=[ctx.jtdaj_chunk_start, ctx.jtdaj_chunk_pending],
+  )
+
+  def body():
+    wp.launch(kernel, dim=dim, inputs=inputs, outputs=[output], block_dim=block_dim)
+    wp.launch(
+      _jtdaj_chunk_advance,
+      dim=1,
+      inputs=[count, ctx.done, skip_done, chunk_size],
+      outputs=[ctx.jtdaj_chunk_start, ctx.jtdaj_chunk_pending],
+    )
+
+  wp.capture_while(ctx.jtdaj_chunk_pending, while_body=body)
 
 
 @cache_kernel
@@ -4994,6 +5073,7 @@ def _JTDACJ_sparse(
 ):
   COMPACT = compact
   IS_DISCRETE = is_discrete
+  DETERMINISTIC = deterministic
   ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   MAX_CONDIM = max_condim
   module_options = {"enable_backward": False, "block_dim": block_dim}
@@ -5169,6 +5249,8 @@ def _JTDACJ_sparse(
     ctx_Jaref_in: wp.array2d[float],
     ctx_done_in: wp.array[bool],
     groups_per_world: int,
+    chunk_start_in: wp.array[int],
+    chunk_size: int,
     # Out:
     h_out: wp.array3d[float],
   ):
@@ -5180,7 +5262,11 @@ def _JTDACJ_sparse(
     if ctx_done_in[worldid]:
       return
     count = efc_jtdaj_nblock_in[worldid]
-    for groupid in range(slot, count, groups_per_world):
+    start = int(0)
+    if wp.static(DETERMINISTIC):
+      start = chunk_start_in[0]
+      count = wp.min(count, start + chunk_size)
+    for groupid in range(start + slot, count, groups_per_world):
       head_row = efc_jtdaj_adr_in[worldid, groupid]
       block_rows = efc_jtdaj_nrow_in[worldid, groupid]
       head_adr = efc_J_rowadr_in[worldid, head_row]
@@ -6870,11 +6956,16 @@ def _update_gradient_newton_factor_solve(
     block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
     jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, block_dim, 0, is_discrete, False)
     groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
-    if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
-      # a group adds the upper triangle over its row support, not over all dofs
+    det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+    chunk_size = d.njmax
+    if det_atomics:
+      # Each chunk has an independent, fixed-order reduction into the same Hessian.
+      # Only one chunk's buffers are retained by the captured conditional loop.
       support = mj.max_efc_J_rownnz
       entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
-      max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
+      chunk_size = _jtdaj_chunk_size(d.nworld, d.njmax, support, threads_per_group)
+      groups_per_world = min(groups_per_world, chunk_size)
+      max_records = ceil(chunk_size / groups_per_world) * entries_per_lane
       jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, block_dim, max_records, is_discrete, True)
     jtdaj_inputs = [
       m.opt.impratio_invsqrt,
@@ -6894,14 +6985,14 @@ def _update_gradient_newton_factor_solve(
       ctx.Jaref,
       ctx.done,
       groups_per_world,
+      ctx.jtdaj_chunk_start if det_atomics else dj.efc.jtdaj_nblock,
+      chunk_size,
     ]
-    wp.launch(
-      jtdaj_kernel,
-      dim=(d.nworld, groups_per_world, threads_per_group),
-      inputs=jtdaj_inputs,
-      outputs=[ctx.h],
-      block_dim=block_dim,
-    )
+    dim = (d.nworld, groups_per_world, threads_per_group)
+    if det_atomics:
+      _run_jtdaj_chunks(jtdaj_kernel, dj.efc.jtdaj_nblock, chunk_size, dim, jtdaj_inputs, ctx.h, block_dim, ctx, True)
+    else:
+      wp.launch(jtdaj_kernel, dim=dim, inputs=jtdaj_inputs, outputs=[ctx.h], block_dim=block_dim)
   else:
     m_mat = d.qH if is_discrete else d.M
     elliptic = m.opt.cone == types.ConeType.ELLIPTIC
@@ -7151,29 +7242,38 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
     mj = ctx.compact_m_full if sc else m
     dj = ctx.compact_d_full if sc else d
     inc_kernel = _update_gradient_h_incremental_sparse(sc)
-    slots = _jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
+    max_groups = ctx.quad_changed_ids.shape[1]
+    slots = _jtdaj_groups_per_world(d.nworld, max_groups, inc_kernel)
+    chunk_size = max_groups
     if det_atomics:
       support = mj.max_efc_J_rownnz
       entries_per_lane = ceil((support * (support + 1) // 2) / _JTDAJ_THREADS_PER_GROUP)
-      max_records = ceil(ctx.quad_changed_ids.shape[1] / slots) * entries_per_lane
+      chunk_size = _jtdaj_chunk_size(d.nworld, max_groups, support, _JTDAJ_THREADS_PER_GROUP)
+      slots = min(slots, chunk_size)
+      max_records = ceil(chunk_size / slots) * entries_per_lane
       inc_kernel = _update_gradient_h_incremental_sparse(sc, max_records, True)
-    wp.launch(
-      inc_kernel,
-      dim=(d.nworld, slots, _JTDAJ_THREADS_PER_GROUP),
-      inputs=[
-        dj.efc.J_rownnz,
-        dj.efc.J_rowadr,
-        dj.efc.J_colind,
-        dj.efc.J,
-        d.efc.D,
-        d.efc.state,
-        dj.dof_cdof,
-        ctx.quad_changed_ids,
-        ctx.quad_changed_count,
-        slots,
-      ],
-      outputs=[ctx.h],
-    )
+    inputs = [
+      dj.efc.J_rownnz,
+      dj.efc.J_rowadr,
+      dj.efc.J_colind,
+      dj.efc.J,
+      d.efc.D,
+      d.efc.state,
+      dj.dof_cdof,
+      ctx.quad_changed_ids,
+      ctx.quad_changed_count,
+      slots,
+      ctx.jtdaj_chunk_start if det_atomics else ctx.quad_changed_count,
+      chunk_size,
+    ]
+    dim = (d.nworld, slots, _JTDAJ_THREADS_PER_GROUP)
+    if det_atomics:
+      _run_jtdaj_chunks(
+        inc_kernel, ctx.quad_changed_count, chunk_size, dim, inputs, ctx.h,
+        inc_kernel.module.options["block_dim"], ctx, False,
+      )
+    else:
+      wp.launch(inc_kernel, dim=dim, inputs=inputs, outputs=[ctx.h])
   else:
     # two groups per world keep busy iterations at large nworld as fast as one thread per element
     ntri = m.nv * (m.nv + 1) // 2
