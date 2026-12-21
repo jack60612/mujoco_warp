@@ -55,7 +55,7 @@ def _sphere_thin_mesh_gap(vertices: wp.array[wp.vec3], out: wp.array[float]):
   mesh.vertadr = 0
   mesh.vertnum = 24
   mesh.graphadr = -1
-  _, dist, _, _, _, _, _, _ = gjk_phase(
+  _run_epa, dist, _ncon, _x1, _x2, _result, _geom1, _geom2 = gjk_phase(
     1e-6, 0.0, 50, sphere, mesh, GeomType.SPHERE, GeomType.MESH, sphere.pos, mesh.pos
   )
   # gjk_phase works on margin-inflated shapes; return the true surface gap.
