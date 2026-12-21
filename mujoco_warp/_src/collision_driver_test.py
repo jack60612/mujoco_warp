@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests the collision driver."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -26,6 +28,7 @@ from mujoco_warp import DisableBit
 from mujoco_warp import GeomType
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
+from mujoco_warp._src import collision_driver
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
@@ -1315,6 +1318,53 @@ class CollisionTest(parameterized.TestCase):
         </mujoco>
         """,
   }
+
+  @parameterized.parameters("box_box_vf", "hfield_box", "hfield_mesh")
+  def test_convex_bounded_scratch_matches_full(self, fixture):
+    """EPA and multicontact scratch reuse preserves every contact across worlds."""
+    xml = self._HFIELD_FIXTURES[fixture] if fixture.startswith("hfield") else self._FIXTURES[fixture]
+    mjm, mjd, m, _ = test_data.fixture(xml=xml)
+    worlds = 300
+    d = mjw.put_data(mjm, mjd, nworld=worlds, nconmax=8, naccdmax=worlds * 2)
+    m.opt.deterministic |= mjw.DeterminismType.ATOMICS
+
+    def context(rows):
+      with mock.patch.object(collision_convex, "_convex_scratch_rows", return_value=rows):
+        return collision_driver.prepare_collision_context(m, d)
+
+    def contacts():
+      count = min(int(d.nacon.numpy()[0]), d.naconmax)
+      fields = (
+        "dist", "pos", "frame", "includemargin", "friction", "solref", "solreffriction",
+        "solimp", "dim", "geom", "worldid", "type", "geomcollisionid", "adhesion",
+      )
+      values = {name: getattr(d.contact, name).numpy()[:count] for name in fields}
+      pos, geom, world = values["pos"], values["geom"], values["worldid"]
+      order = np.lexsort((pos[:, 2], pos[:, 1], pos[:, 0], geom[:, 1], geom[:, 0], world))
+      return {name: value[order] for name, value in values.items()}
+
+    full = context(d.naconmax)
+    bounded = context(256 if d.qpos.device.is_cuda else 1)
+    d.overflow.zero_()
+    mjw.collision(m, d, ctx=full)
+    expected = contacts()
+    self.assertEqual(len(np.unique(expected["worldid"])), worlds)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    d.overflow.zero_()
+    mjw.collision(m, d, ctx=bounded)
+    for name, value in contacts().items():
+      np.testing.assert_array_equal(value, expected[name], err_msg=name)
+    self.assertFalse(np.any(d.overflow.numpy()))
+
+    if d.qpos.device.is_cuda:
+      with wp.ScopedCapture() as captured:
+        mjw.collision(m, d, ctx=bounded)
+      for _ in range(2):
+        d.overflow.zero_()
+        wp.capture_launch(captured.graph)
+        for name, value in contacts().items():
+          np.testing.assert_array_equal(value, expected[name], err_msg=f"captured {name}")
+        self.assertFalse(np.any(d.overflow.numpy()))
 
   @parameterized.parameters(_HFIELD_FIXTURES.keys())
   def test_hfield_collision(self, fixture):

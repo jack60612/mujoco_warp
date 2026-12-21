@@ -103,6 +103,13 @@ _SPEC_WORKSPACE_FIELDS = (
 )
 
 
+def _speculative_scratch_rows(d: Data) -> int:
+  """Only simultaneously launched CCD threads need private scratch."""
+  if d.qpos.device.is_cpu:
+    return d.naccdmax
+  return min(d.naccdmax, ccd_grid_size(_collect_fast_pairs, d.naconmax, d.qpos.device))
+
+
 def _make_speculative_workspace(ngeom: int, d: Data, npolygonmax: int, nmeshdegmax: int) -> CollisionContext:
   workspace = CollisionContext(None, None, None)
   with wp.ScopedDevice(d.qpos.device):
@@ -115,7 +122,7 @@ def _make_speculative_workspace(ngeom: int, d: Data, npolygonmax: int, nmeshdegm
     workspace.spec_pair_state = wp.empty(d.naconmax, dtype=int)
     workspace.spec_state = wp.zeros(4, dtype=int)
     workspace.sap_block_upper = wp.empty((d.nworld, (ngeom + 31) // 32), dtype=float)
-    allocate_multiccd_scratch(workspace, d.naccdmax, npolygonmax, nmeshdegmax)
+    allocate_multiccd_scratch(workspace, _speculative_scratch_rows(d), npolygonmax, nmeshdegmax)
   return workspace
 
 
@@ -162,7 +169,7 @@ def prepare_speculative_context(
       d._speculative_workspace = workspace
   else:
     with wp.ScopedDevice(d.qpos.device):
-      allocate_multiccd_scratch(workspace, d.naccdmax, npolygonmax, nmeshdegmax)
+      allocate_multiccd_scratch(workspace, _speculative_scratch_rows(d), npolygonmax, nmeshdegmax)
   for name in _SPEC_WORKSPACE_FIELDS:
     setattr(ctx, name, getattr(workspace, name))
 
@@ -1558,7 +1565,8 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
   )
   spec_grid = ccd_grid_size(spec_k, d.naconmax, d.ncollision.device)
   if (use_multiccd or has_plane) and d.naccdmax > 0:
-    spec_grid = min(spec_grid, d.naccdmax)
+    # Each grid-stride thread reuses its own row for every candidate.
+    spec_grid = min(spec_grid, ctx.multiccd_polygon.shape[0], d.naccdmax)
   wp.launch(
     spec_k,
     dim=spec_grid,

@@ -16,6 +16,7 @@
 
 import dataclasses
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
@@ -531,8 +532,28 @@ def _expand_world_mask(world_mask: wp.array[int], tree_mask: wp.array2d[int]):
   tree_mask[worldid, treeid] = world_mask[worldid]
 
 
+def _world_slice(value: wp.array, start: int, stop: int) -> wp.array:
+  if not value.size:
+    return value
+  if start >= value.shape[0]:
+    return wp.empty((0, *value.shape[1:]), dtype=value.dtype, device=value.device)
+  return value[start:min(stop, value.shape[0])]
+
+
+def _const_world_view(d: types.Data, start: int, stop: int):
+  """Views of the live factorization and kinematics for a consecutive world batch."""
+  fields = (
+    "qpos", "qLD", "qLDiagInv", "qLD64", "qLDiagInv64", "tree_awake", "solve_m64_rhs", "solve_m64_x",
+    "xipos64", "subtree_com64", "cdof", "ten_J", "moment_rownnz", "moment_rowadr", "moment_colind",
+    "actuator_moment",
+  )
+  return SimpleNamespace(nworld=stop - start, **{name: _world_slice(getattr(d, name), start, stop) for name in fields})
+
+
 class Const0Workspace:
   """Reusable qpos0 refresh buffers for graph capture."""
+
+  _MINV_BUDGET_BYTES = 256 * 1024 * 1024
 
   def __init__(self, m: types.Model, d: types.Data):
     self.qpos = wp.empty_like(d.qpos)
@@ -542,7 +563,11 @@ class Const0Workspace:
     self.wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector, device=d.qpos.device)
     self.moment_nnz = wp.empty((d.nworld,), dtype=int, device=d.qpos.device)
     self.ncon = wp.empty((d.nworld, m.nacttrnbody), dtype=int, device=d.qpos.device)
-    self.Minv = wp.empty((d.nworld, m.Minv_block_total), dtype=float, device=d.qpos.device)
+    bytes_per_world = max(1, m.Minv_block_total * wp.types.type_size_in_bytes(float))
+    self.inverse_worlds = min(d.nworld, max(1, self._MINV_BUDGET_BYTES // bytes_per_world))
+    self.Minv = wp.empty((self.inverse_worlds, m.Minv_block_total), dtype=float, device=d.qpos.device)
+    # Preserve the full batch's inverse algorithm and launch-count choice.
+    # The workspace rebinds its factor views to each bounded world slice.
     self.inverse_batch = smooth.InverseMassBatchWorkspace(m, d)
     self.world_mask = wp.ones(d.nworld, dtype=int, device=d.qpos.device)
     self.tree_mask = wp.empty((d.nworld, m.ntree), dtype=int, device=d.qpos.device)
@@ -623,11 +648,24 @@ def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace, wor
   smooth.factor_m(m, d)
   smooth.transmission(m, d, moment_nnz=workspace.moment_nnz, ncon=workspace.ncon)
 
-  Minv = workspace.Minv
   if masked:
     wp.launch(_expand_world_mask, dim=(d.nworld, m.ntree), inputs=[world_mask], outputs=[workspace.tree_mask])
-  smooth.inv_m(m, d, Minv, workspace=workspace.inverse_batch, tree_active=workspace.tree_mask if masked else None)
+  outputs = ("dof_invweight0", "body_invweight0", "tendon_invweight0", "actuator_acc0")
+  nworld = max((getattr(m, name).shape[0] for name in outputs if getattr(m, name).size), default=0)
+  for start in range(0, nworld, workspace.inverse_worlds):
+    stop = min(nworld, start + workspace.inverse_worlds)
+    if start == 0 and stop == d.nworld:
+      chunk_model, chunk_data = m, d
+    else:
+      chunk_model = dataclasses.replace(m, **{name: _world_slice(getattr(m, name), start, stop) for name in outputs})
+      chunk_data = _const_world_view(d, start, stop)
+    Minv = _world_slice(workspace.Minv, 0, stop - start)
+    tree_active = _world_slice(workspace.tree_mask, start, stop) if masked else None
+    smooth.inv_m(m, chunk_data, Minv, workspace=workspace.inverse_batch, tree_active=tree_active)
+    _write_inertia0(chunk_model, chunk_data, Minv, _world_slice(world_mask, start, stop))
 
+
+def _write_inertia0(m: types.Model, d, Minv: wp.array, world_mask: wp.array):
   # dof_invweight0: computed per joint with averaging for multi-DOF joints
   # FREE: 6 DOFs, trans gets mean(A[0:3]), rot gets mean(A[3:6])
   # BALL: 3 DOFs, all get mean(A[0:3])

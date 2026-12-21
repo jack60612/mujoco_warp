@@ -169,7 +169,7 @@ def ccd_hfield_kernel_builder(
   """Kernel builder for heightfield CCD collisions (no multiccd args)."""
 
   # runs convex collision on a set of geom pairs to recover contact info
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
   def ccd_hfield_kernel(
     # Model:
     opt_ccd_tolerance: wp.array[float],
@@ -219,6 +219,7 @@ def ccd_hfield_kernel_builder(
     naccdmax_in: int,
     ncollision_in: wp.array[int],
     # In:
+    scratch_stride_in: int,
     collision_pair_in: wp.array[wp.vec2i],
     collision_pairid_in: wp.array[wp.vec2i],
     collision_worldid_in: wp.array[int],
@@ -284,8 +285,8 @@ def ccd_hfield_kernel_builder(
     if no_hf_collision:
       return
 
-    ccdid = wp.atomic_add(nccd_in, wp.static(geomgeomid), 1)  # kernel_analyzer: ignore[atomic]
-    if ccdid >= naccdmax_in:
+    ccd_count = wp.atomic_add(nccd_in, wp.static(geomgeomid), 1)  # kernel_analyzer: ignore[atomic]
+    if ccd_count >= naccdmax_in:
       if wp.static(bool(warn_overflow & OverflowType.CCD)):
         wp.printf(
           "CCD overflow - please increase naccdmax beyond %u\n"
@@ -295,6 +296,8 @@ def ccd_hfield_kernel_builder(
       wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.CCD))
       return
 
+    # Grid-stride iterations of one physical thread reuse its private EPA row.
+    ccdid = collisionid % scratch_stride_in
     _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
       geom_condim,
       geom_priority,
@@ -802,6 +805,7 @@ def ccd_kernel_builder(
     geom2: Geom,
     geoms: wp.vec2i,
     worldid: int,
+    scratch_id: int,
     nccd_in: wp.array[int],
     margin: float,
     gap: float,
@@ -853,8 +857,8 @@ def ccd_kernel_builder(
     multiccd_idx = int(-1)
 
     if needs_epa:
-      ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)  # kernel_analyzer: ignore[atomic]
-      if ccdid >= naccdmax_in:
+      ccd_count = wp.atomic_add(nccd_in, geomgeomid, 1)  # kernel_analyzer: ignore[atomic]
+      if ccd_count >= naccdmax_in:
         if wp.static(bool(warn_overflow & OverflowType.CCD)):
           wp.printf(
             "CCD overflow - please increase naccdmax beyond %u\n"
@@ -863,6 +867,7 @@ def ccd_kernel_builder(
           )
         wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
         return
+      ccdid = scratch_id
       dist, ncollision, w1, w2, multiccd_idx = epa_phase(
         tolerance,
         epa_iterations,
@@ -908,8 +913,8 @@ def ccd_kernel_builder(
       or (use_multiccd and ((has_face1 and has_face2) or (has_edge1 and has_face2) or (has_face1 and has_edge2)))
     ):
       if not needs_epa and dist < margin and gjk_result.dim > 0:
-        ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)  # kernel_analyzer: ignore[atomic]
-        if ccdid >= naccdmax_in:
+        ccd_count = wp.atomic_add(nccd_in, geomgeomid, 1)  # kernel_analyzer: ignore[atomic]
+        if ccd_count >= naccdmax_in:
           if wp.static(bool(warn_overflow & OverflowType.CCD)):
             wp.printf(
               "CCD overflow - please increase naccdmax beyond %u\n"
@@ -918,6 +923,7 @@ def ccd_kernel_builder(
             )
           wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
           return
+        ccdid = scratch_id
         multiccd_idx = _gjk_simplex_to_epa(gjk_result, epa_vert_in[ccdid], epa_vert_index_in[ccdid], epa_face_in[ccdid])
 
       if wp.static(geomtype1 == GeomType.MESH):
@@ -1198,6 +1204,7 @@ def ccd_kernel_builder(
         geom2,
         geoms,
         worldid,
+        tid,
         nccd_in,
         margin,
         gap,
@@ -1255,20 +1262,46 @@ def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomTyp
   return ncollision, epa_iterations, use_multiccd, npolygonmax, nmeshdegmax
 
 
+def _convex_scratch_rows(m: Model, d: Data, collision_table: list[tuple[GeomType, GeomType]], epa_iterations: int) -> int:
+  """Bound private scratch to concurrently launched threads, not total CCD candidates."""
+  if d.qpos.device.is_cpu:
+    return min(d.naccdmax, d.naconmax)
+
+  for pair in collision_table:
+    geomgeomid = upper_trid_index(len(GeomType), pair[0].value, pair[1].value)
+    if not m.geom_pair_type_count[geomgeomid]:
+      continue
+    if GeomType.HFIELD in pair:
+      kernel = ccd_hfield_kernel_builder(
+        pair[0].value, pair[1].value, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow)
+      )
+    else:
+      kernel = ccd_kernel_builder(
+        pair[0].value, pair[1].value, m.opt.ccd_iterations, epa_iterations,
+        not bool(m.opt.disableflags & DisableBit.MULTICCD), geomgeomid, m.block_dim.convex_ccd, int(m.opt.warn_overflow),
+      )
+    rows = min(d.naconmax, max(d.naccdmax, 256), ccd_grid_size(kernel, d.naconmax, d.qpos.device))
+    # Heightfield uses 256-thread CUDA blocks. Keep the actual launch width
+    # equal to the allocated rows so modulo indexing cannot alias live threads.
+    return min(d.naconmax, max(256, (rows // 256) * 256))
+  return 0
+
+
 def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
   """Allocates EPA and multiccd scratch arrays on ctx for convex_narrowphase."""
   ncollision, epa_iterations, _, npolygonmax, nmeshdegmax = _convex_scratch_dims(m, collision_table)
   if ncollision == 0:
     return
 
+  rows = _convex_scratch_rows(m, d, collision_table, epa_iterations)
   ctx.nccd = wp.empty(len(GeomType) * (len(GeomType) + 1) // 2, dtype=int)
-  ctx.epa_vert = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=wp.vec3)
-  ctx.epa_vert_index = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=int)
-  ctx.epa_face = wp.empty(shape=(d.naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
-  ctx.epa_face_normal = wp.empty(shape=(d.naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3)
-  ctx.epa_face_dist = wp.empty(shape=(d.naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
-  ctx.epa_horizon = wp.empty(shape=(d.naccdmax, MJ_MAX_EPAHORIZON), dtype=int)
-  allocate_multiccd_scratch(ctx, d.naccdmax, npolygonmax, nmeshdegmax)
+  ctx.epa_vert = wp.empty(shape=(rows, 10 + 2 * epa_iterations), dtype=wp.vec3)
+  ctx.epa_vert_index = wp.empty(shape=(rows, 10 + 2 * epa_iterations), dtype=int)
+  ctx.epa_face = wp.empty(shape=(rows, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
+  ctx.epa_face_normal = wp.empty(shape=(rows, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3)
+  ctx.epa_face_dist = wp.empty(shape=(rows, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
+  ctx.epa_horizon = wp.empty(shape=(rows, MJ_MAX_EPAHORIZON), dtype=int)
+  allocate_multiccd_scratch(ctx, rows, npolygonmax, nmeshdegmax)
 
 
 @event_scope
@@ -1328,9 +1361,13 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     g2 = geom_pair[1].value
     count, geomgeomid = _pair_count(g1, g2)
     if (g1 == GeomType.HFIELD or g2 == GeomType.HFIELD) and count:
+      rows = ctx.epa_vert.shape[0]
+      max_blocks = max(1, rows // 256) if d.qpos.device.is_cuda else 0
+      scratch_stride = min(d.naconmax, max_blocks * 256) if max_blocks else max(1, rows)
       wp.launch(
         ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow)),
         dim=d.naconmax,
+        max_blocks=max_blocks,
         inputs=[
           m.opt.ccd_tolerance,
           m.geom_type,
@@ -1377,6 +1414,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           d.naconmax,
           d.naccdmax,
           d.ncollision,
+          scratch_stride,
           ctx.collision_pair,
           ctx.collision_pairid,
           ctx.collision_worldid,
@@ -1407,7 +1445,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         m.block_dim.convex_ccd,
         int(m.opt.warn_overflow),
       )
-      ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
+      ccd_grid = min(ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device), max(1, ctx.epa_vert.shape[0]))
       wp.launch(
         ccd_k,
         dim=ccd_grid,

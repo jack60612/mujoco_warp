@@ -810,6 +810,68 @@ class SetConstTest(parameterized.TestCase):
     for name, value in reused.items():
       _assert_eq(getattr(m, name).numpy(), value, name)
 
+  @parameterized.product(integrator=("euler", "discrete"), deterministic=(False, True), mixed=(False, True))
+  def test_set_const_bounded_world_batches(self, integrator, deterministic, mixed):
+    """Chunked inverse scratch preserves per-world constants and masked graph replay."""
+    worlds = 3
+    batch_sizes = {name: worlds for name in mujoco.MjModel._setconst_fields if _is_batched_model_field(name)}
+    if mixed:
+      batch_sizes.update(body_invweight0=1, actuator_acc0=1)
+    mjm, mjd, m, d = test_data.fixture(
+      "humanoid/humanoid.xml",
+      keyframe=0,
+      nworld=worlds,
+      batch_sizes=batch_sizes,
+      overrides={"opt.integrator": integrator},
+    )
+    if deterministic:
+      m.opt.deterministic |= mjwarp.DeterminismType.ATOMICS
+    inertia = m.body_inertia.numpy()
+    inertia *= np.array([1.0, 1.4, 0.7], dtype=np.float32)[:, None, None]
+    m.body_inertia.assign(inertia)
+    groups = mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0
+    fields = _setconst_output_fields("kin0", "inert0")
+    before = {name: getattr(m, name).numpy().copy() for name in fields}
+    qpos = d.qpos.numpy().copy()
+    # Mixed broadcast outputs are supported only by the unmasked API.
+    mask = None if mixed else wp.array([1, 0, 1], dtype=int)
+
+    mjwarp.set_const(m, d, groups=groups, world_mask=mask)
+    expected = {name: getattr(m, name).numpy().copy() for name in fields}
+    for name, value in before.items():
+      getattr(m, name).assign(value)
+    with mock.patch.object(Const0Workspace, "_MINV_BUDGET_BYTES", 1):
+      workspace = Const0Workspace(m, d)
+    self.assertEqual(workspace.inverse_worlds, 1)
+    self.assertEqual(workspace.inverse_batch.batched, smooth.InverseMassBatchWorkspace(m, d).batched)
+    mjwarp.set_const(m, d, groups=groups, workspace=workspace, world_mask=mask)
+    np.testing.assert_array_equal(d.qpos.numpy(), qpos)
+    for name, value in expected.items():
+      np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=name)
+
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as captured:
+        mjwarp.set_const(m, d, groups=groups, workspace=workspace, world_mask=mask)
+      for _ in range(2):
+        for name, value in before.items():
+          getattr(m, name).assign(value)
+        wp.capture_launch(captured.graph)
+        for name, value in expected.items():
+          np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=f"captured {name}")
+
+    # The bounded workspace must rebind factors when used with another Data.
+    other = mjwarp.put_data(mjm, mjd, nworld=worlds)
+    m.body_inertia.assign(m.body_inertia.numpy() * 1.3)
+    for name, value in before.items():
+      getattr(m, name).assign(value)
+    mjwarp.set_const(m, other, groups=groups, world_mask=mask)
+    expected_other = {name: getattr(m, name).numpy().copy() for name in fields}
+    for name, value in before.items():
+      getattr(m, name).assign(value)
+    mjwarp.set_const(m, other, groups=groups, workspace=workspace, world_mask=mask)
+    for name, value in expected_other.items():
+      np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=f"reused {name}")
+
   @parameterized.parameters("euler", "discrete")
   def test_set_const_world_mask(self, integrator):
     batch_sizes = {name: 2 for name in mujoco.MjModel._setconst_fields if _is_batched_model_field(name)}

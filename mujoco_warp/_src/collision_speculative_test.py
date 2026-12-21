@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for speculative continuous collision detection."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -30,6 +32,7 @@ from mujoco_warp import EnableBit
 from mujoco_warp import IntegratorType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
+from mujoco_warp._src import collision_speculative
 from mujoco_warp._src import island
 from mujoco_warp._src import sleep
 from mujoco_warp._src.types import ConstraintState
@@ -1989,6 +1992,24 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     mjw.collision(m, d_reuse)
     self.assertFalse(bool(int(d_reuse.overflow.numpy()[0]) & int(OverflowType.CCD)))
     self.assertEqual(len(_extract_world_contacts(d_reuse)), 8)
+
+    # A large requested capacity can use fewer scratch rows without losing contacts.
+    with (
+      mock.patch.object(collision_speculative, "_speculative_scratch_rows", return_value=1),
+      mock.patch.object(collision_speculative, "ccd_grid_size", return_value=1),
+    ):
+      d_bounded = mjw.put_data(mjm, mjd, naccdmax=16)
+      d_bounded.overflow.zero_()
+      _fill_contact_outputs(d_bounded)
+      mjw.collision(m, d_bounded)
+      self.assertFalse(bool(int(d_bounded.overflow.numpy()[0]) & int(OverflowType.CCD)))
+      actual = _extract_world_contacts(d_bounded)
+      expected = _extract_world_contacts(d_reuse)
+      self.assertEqual(len(actual), 8)
+      for got, want in zip(actual, expected):
+        self.assertEqual(got.keys(), want.keys())
+        for name in got:
+          np.testing.assert_array_equal(got[name], want[name], err_msg=name)
 
     # naccdmax=0: sets OverflowType.CCD and falls back cleanly to 1-point contacts
     d_zero = mjw.put_data(mjm, mjd, naccdmax=0)
