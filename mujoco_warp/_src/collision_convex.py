@@ -66,7 +66,6 @@ def _hfield_filter(
   geom_dataid: wp.array2d[int],
   geom_size: wp.array2d[wp.vec3],
   geom_rbound: wp.array2d[float],
-  geom_margin: wp.array2d[float],
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
@@ -80,6 +79,7 @@ def _hfield_filter(
   worldid: int,
   g1: int,
   g2: int,
+  margin: float,
 ) -> Tuple[bool, float, float, float, float, float, float]:
   """Filter for height field collisions.
 
@@ -92,7 +92,6 @@ def _hfield_filter(
 
   # geom info
   rbound_id = worldid % geom_rbound.shape[0]
-  margin_id = worldid % geom_margin.shape[0]
 
   pos1 = geom_xpos_in[worldid, g1]
   mat1 = quat_to_mat(geom_xquat_in[worldid, g1])
@@ -100,9 +99,6 @@ def _hfield_filter(
   pos2 = geom_xpos_in[worldid, g2]
   pos = mat1T @ (pos2 - pos1)
   r2 = geom_rbound[rbound_id, g2]
-
-  # TODO(team): margin?
-  margin = geom_margin[margin_id, g1] + geom_margin[margin_id, g2]
 
   # box-sphere test: horizontal plane
   for i in range(2):
@@ -155,6 +151,89 @@ def _hfield_filter(
     return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
   else:
     return False, xmin, xmax, ymin, ymax, zmin, zmax
+
+
+@wp.func
+def _hfield_sphere_contact_on_boundary(
+  data: wp.array[float],
+  adr: int,
+  nrow: int,
+  ncol: int,
+  size: wp.vec4,
+  tolerance: float,
+  row: int,
+  col: int,
+  point: wp.vec3,
+  center: wp.vec3,
+) -> bool:
+  """Reject a prism witness that is not a local closest point on the joined heightfield."""
+  dx = 2.0 * size[0] / float(ncol - 1)
+  dy = 2.0 * size[1] / float(nrow - 1)
+  magnitude = wp.max(1.0, wp.max(wp.abs(point[0]), wp.abs(point[1])))
+  tol = wp.max(tolerance, 8.0 * 1.1920928955078125e-7 * magnitude)
+  fx = (point[0] + size[0]) / dx - float(col)
+  fy = (point[1] + size[1]) / dy - float(row)
+  tx = tol / dx
+  ty = tol / dy
+
+  # Only witnesses on an edge can touch another prism. Avoid the neighborhood
+  # search for the common case of a contact in the interior of a triangle.
+  if (
+    wp.abs(fx) > tx
+    and wp.abs(fx - 1.0) > tx
+    and wp.abs(fy) > ty
+    and wp.abs(fy - 1.0) > ty
+    and wp.abs(fx - fy) > tx + ty
+  ):
+    return True
+
+  direction = center - point
+  inside_xy = (
+    point[0] > -size[0] + tol
+    and point[0] < size[0] - tol
+    and point[1] > -size[1] + tol
+    and point[1] < size[1] - tol
+  )
+  # Examine every top triangle incident on the witness, including all faces
+  # meeting at a vertex. A closest point cannot have a downhill distance
+  # derivative into any incident face.
+  for rr in range(wp.max(0, row - 1), wp.min(nrow - 1, row + 2)):
+    for cc in range(wp.max(0, col - 1), wp.min(ncol - 1, col + 2)):
+      x0 = dx * float(cc) - size[0]
+      y0 = dy * float(rr) - size[1]
+      u = (point[0] - x0) / dx
+      v = (point[1] - y0) / dy
+      if u < -tx or u > 1.0 + tx or v < -ty or v > 1.0 + ty:
+        continue
+      h00 = data[adr + rr * ncol + cc] * size[2]
+      h10 = data[adr + rr * ncol + cc + 1] * size[2]
+      h01 = data[adr + (rr + 1) * ncol + cc] * size[2]
+      h11 = data[adr + (rr + 1) * ncol + cc + 1] * size[2]
+      p00 = wp.vec3(x0, y0, h00)
+      p10 = wp.vec3(x0 + dx, y0, h10)
+      p01 = wp.vec3(x0, y0 + dy, h01)
+      p11 = wp.vec3(x0 + dx, y0 + dy, h11)
+      for tri in range(2):
+        if (tri == 0 and u < v - tx - ty) or (tri == 1 and u > v + tx + ty):
+          continue
+        h = wp.where(
+          tri == 0, h00 + u * (h10 - h00) + v * (h11 - h10), h00 + u * (h11 - h01) + v * (h01 - h00)
+        )
+        # Interior vertical prism walls are buried in the union; its external
+        # sides and bottom are still physical collision surfaces.
+        if inside_xy and point[2] > -size[3] + tol and point[2] < h - tol:
+          return False
+        if wp.abs(point[2] - h) <= tol:
+          a = p00 - point
+          b = wp.where(tri == 0, p10, p11) - point
+          c = wp.where(tri == 0, p11, p01) - point
+          if (
+            wp.dot(direction, a) > tol * wp.length(a)
+            or wp.dot(direction, b) > tol * wp.length(b)
+            or wp.dot(direction, c) > tol * wp.length(c)
+          ):
+            return False
+  return True
 
 
 @cache_kernel
@@ -262,14 +341,18 @@ def ccd_hfield_kernel_builder(
       return
 
     worldid = collision_worldid_in[collisionid]
+    collision_pairid = collision_pairid_in[collisionid]
+    margin, gap = contact_margin_gap(
+      geom_margin, geom_gap, pair_margin, pair_gap, geoms, collision_pairid[0], worldid
+    )
 
-    # height field filter
+    # Heightfield bounds must include the entire candidate envelope, including
+    # an explicit pair's gap rather than only the geom margins.
     no_hf_collision, xmin, xmax, ymin, ymax, zmin, zmax = _hfield_filter(
       geom_type,
       geom_dataid,
       geom_size,
       geom_rbound,
-      geom_margin,
       mesh_vertadr,
       mesh_vertnum,
       mesh_graphadr,
@@ -281,6 +364,7 @@ def ccd_hfield_kernel_builder(
       worldid,
       g1,
       g2,
+      margin + gap,
     )
     if no_hf_collision:
       return
@@ -298,26 +382,21 @@ def ccd_hfield_kernel_builder(
 
     # Grid-stride iterations of one physical thread reuse its private EPA row.
     ccdid = collisionid % scratch_stride_in
-    _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
+    condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
       geom_condim,
       geom_priority,
       geom_solref,
       geom_solimp,
       geom_friction,
-      geom_margin,
-      geom_gap,
       geom_adhesion,
       pair_dim,
       pair_solref,
       pair_solreffriction,
       pair_solimp,
-      pair_margin,
-      pair_gap,
       pair_adhesion,
       pair_friction,
-      collision_pair_in,
-      collision_pairid_in,
-      collisionid,
+      geoms,
+      collision_pairid[0],
       worldid,
     )
 
@@ -368,10 +447,10 @@ def ccd_hfield_kernel_builder(
     # subgrid
     x_scale = 0.5 * float(ncol - 1) / size[0]
     y_scale = 0.5 * float(nrow - 1) / size[1]
-    cmin = wp.max(0, int(wp.floor((xmin + size[0]) * x_scale)))
-    cmax = wp.min(ncol - 1, int(wp.ceil((xmax + size[0]) * x_scale)))
-    rmin = wp.max(0, int(wp.floor((ymin + size[1]) * y_scale)))
-    rmax = wp.min(nrow - 1, int(wp.ceil((ymax + size[1]) * y_scale)))
+    cmin = wp.max(0, int(wp.floor((xmin - margin - gap + size[0]) * x_scale)))
+    cmax = wp.min(ncol - 1, int(wp.ceil((xmax + margin + gap + size[0]) * x_scale)))
+    rmin = wp.max(0, int(wp.floor((ymin - margin - gap + size[1]) * y_scale)))
+    rmax = wp.min(nrow - 1, int(wp.ceil((ymax + margin + gap + size[1]) * y_scale)))
 
     dx = (2.0 * size[0]) / float(ncol - 1)
     dy = (2.0 * size[1]) / float(nrow - 1)
@@ -394,9 +473,6 @@ def ccd_hfield_kernel_builder(
     min_pos = wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL)
     min_id = int(-1)
 
-    # geom1 margin added to z-axis of hfield prism top points below
-    geom2.margin = margin
-
     # EPA memory
     epa_vert = epa_vert_in[ccdid]
     epa_vert_index = epa_vert_index_in[ccdid]
@@ -404,8 +480,6 @@ def ccd_hfield_kernel_builder(
     epa_face_normal = epa_face_normal_in[ccdid]
     epa_face_dist = epa_face_dist_in[ccdid]
     epa_horizon = epa_horizon_in[ccdid]
-
-    collision_pairid = collision_pairid_in[collisionid]
 
     # process all prisms in subgrid
     count = int(0)
@@ -418,7 +492,7 @@ def ccd_hfield_kernel_builder(
       for init_i in range(2):
         x = dx * float(cmin) - size[0]
         y = dy * float(r + dr[init_i]) - size[1]
-        z = hfield_data[adr + (r + dr[init_i]) * ncol + cmin] * size[2] + margin
+        z = hfield_data[adr + (r + dr[init_i]) * ncol + cmin] * size[2]
 
         prism[0] = prism[1]
         prism[1] = prism[2]
@@ -444,7 +518,7 @@ def ccd_hfield_kernel_builder(
           # add vert
           x = dx * float(c) - size[0]
           y = dy * float(r + dr[i]) - size[1]
-          z = hfield_data[adr + (r + dr[i]) * ncol + c] * size[2] + margin
+          z = hfield_data[adr + (r + dr[i]) * ncol + c] * size[2]
 
           prism[0] = prism[1]
           prism[1] = prism[2]
@@ -458,7 +532,11 @@ def ccd_hfield_kernel_builder(
           prism[5, 2] = z
 
           # prism height test
-          if prism[3, 2] < zmin and prism[4, 2] < zmin and prism[5, 2] < zmin:
+          if (
+            prism[3, 2] < zmin - margin - gap
+            and prism[4, 2] < zmin - margin - gap
+            and prism[5, 2] < zmin - margin - gap
+          ):
             continue
 
           geom1.polyvert = prism
@@ -466,9 +544,11 @@ def ccd_hfield_kernel_builder(
           # prism center
           x1 = geom1.pos + geom1.rot @ (prism[0] + prism[1] + prism[2] + prism[3] + prism[4] + prism[5]) * wp.static(1.0 / 6.0)
 
+          # Expand only the search cutoff: reported witnesses and distances
+          # must remain on the real, uninflated surface.
           dist, ncontact, w1, w2, idx = ccd(
             opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]],
-            0.0,
+            margin + gap,
             gjk_iterations,
             epa_iterations,
             geom1,
@@ -492,6 +572,21 @@ def ccd_hfield_kernel_builder(
           if ncontact == 0 or dist >= margin + gap:
             continue
 
+          if wp.static(geomtype2 == GeomType.SPHERE):
+            if not _hfield_sphere_contact_on_boundary(
+              hfield_data,
+              adr,
+              nrow,
+              ncol,
+              size,
+              opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]],
+              r,
+              c - 1,
+              w1,
+              geom2.pos,
+            ):
+              continue
+
           # cache contact information
           hfield_contact_dist[count] = dist
 
@@ -502,7 +597,7 @@ def ccd_hfield_kernel_builder(
           hfield_contact_pos[count, 1] = pos[1]
           hfield_contact_pos[count, 2] = pos[2]
 
-          frame_local = make_frame(w1 - w2)
+          frame_local = make_frame(wp.where(dist > 0.0, w2 - w1, w1 - w2))
           normal_local = wp.vec3(frame_local[0, 0], frame_local[0, 1], frame_local[0, 2])
           normal = hf_mat @ normal_local
           hfield_contact_normal[count, 0] = normal[0]
@@ -587,7 +682,7 @@ def ccd_hfield_kernel_builder(
           id1 = i
           dist1 = dist
 
-      if id1 == -1 or (0.0 < dist1 and dist1 < MIN_DIST_TO_NEXT_CONTACT):
+      if id1 == -1 or dist1 < MIN_DIST_TO_NEXT_CONTACT:
         return
 
       pos1 = wp.vec3(hfield_contact_pos[id1, 0], hfield_contact_pos[id1, 1], hfield_contact_pos[id1, 2])
@@ -644,7 +739,7 @@ def ccd_hfield_kernel_builder(
           id2 = i
           dist_12 = dist
 
-      if id2 == -1 or (0.0 < dist_12 and dist_12 < MIN_DIST_TO_NEXT_CONTACT):
+      if id2 == -1 or dist_12 < MIN_DIST_TO_NEXT_CONTACT:
         return
 
       pos2 = wp.vec3(hfield_contact_pos[id2, 0], hfield_contact_pos[id2, 1], hfield_contact_pos[id2, 2])
@@ -702,7 +797,7 @@ def ccd_hfield_kernel_builder(
           id3 = i
           dist3 = dist
 
-      if id3 == -1 or (0.0 < dist3 and dist3 < MIN_DIST_TO_NEXT_CONTACT):
+      if id3 == -1 or dist3 < MIN_DIST_TO_NEXT_CONTACT:
         return
 
       pos3 = wp.vec3(hfield_contact_pos[id3, 0], hfield_contact_pos[id3, 1], hfield_contact_pos[id3, 2])

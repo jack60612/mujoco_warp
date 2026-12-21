@@ -1376,6 +1376,134 @@ class CollisionTest(parameterized.TestCase):
 
     self.assertEqual(mjd.ncon > 0, d.nacon.numpy()[0] > 0, "If MJ collides, MJW should too")
 
+  def test_hfield_sphere_ignores_internal_seams(self):
+    """Flat cell edges and diagonals must not add a lateral sphere impulse."""
+    radius = 0.0389968343
+    local_positions = (
+      (4.016, 3.8593092),
+      (4.036, 3.8593092),
+      (4.056, 3.8993092),
+      (4.05, 3.85),
+      (4.01, 3.86),
+      (4.05, 3.9),
+    )
+    for speculative in (False, True):
+      for tilt in (0.0, 0.3):
+        quat = (np.cos(tilt / 2), np.sin(tilt / 2), 0.0, 0.0)
+        rotation = np.array(
+          [[1.0, 0.0, 0.0], [0.0, np.cos(tilt), -np.sin(tilt)], [0.0, np.sin(tilt), np.cos(tilt)]]
+        )
+        origin = np.array([-0.016, 0.1406908, 0.0])
+        flag = "enable" if speculative else "disable"
+        xml = f"""
+        <mujoco>
+          <option timestep=".002" ccd_iterations="35" ccd_tolerance=".000001">
+            <flag speculative="{flag}"/>
+          </option>
+          <asset><hfield name="terrain" nrow="111" ncol="112" size="5.55 5.5 .0001 .0001"/></asset>
+          <worldbody>
+            <geom type="hfield" hfield="terrain" pos="{' '.join(map(str, origin))}"
+                  quat="{' '.join(map(str, quat))}"/>
+            <body pos="4 4 .0252676">
+              <freejoint/><geom type="sphere" size="{radius}" gap=".01"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """
+        mjm, mjd, m, d = test_data.fixture(xml=xml, nconmax=64, njmax=256)
+        normal = rotation[:, 2]
+        for x, y in local_positions:
+          with self.subTest(speculative=speculative, tilt=tilt, x=x, y=y):
+            mjd.qpos[:3] = origin + rotation @ np.array([x, y, 0.0252676])
+            mjd.qvel[:3] = -3.9 * normal
+            mujoco.mj_forward(mjm, mjd)
+            d.qpos.assign(mjd.qpos[None, :])
+            d.qvel.assign(mjd.qvel[None, :])
+            mjw.kinematics(m, d)
+            mjw.collision(m, d)
+
+            self.assertGreater(mjd.ncon, 0)
+            self.assertEqual(int(d.nacon.numpy()[0]), 1)
+            deepest = int(np.argmin(mjd.contact.dist))
+            np.testing.assert_allclose(d.contact.dist.numpy()[0], mjd.contact.dist[deepest], atol=2e-6)
+            np.testing.assert_allclose(d.contact.frame.numpy()[0, 0], normal, atol=2e-3)
+            np.testing.assert_allclose(d.contact.frame.numpy()[0, 0], mjd.contact.frame[deepest, :3], atol=2e-3)
+
+  def test_hfield_sphere_preserves_real_features(self):
+    """Keep contacts on a valley, ridge, sloped face, external side and underside."""
+    cases = (
+      ("1 0 1 1 0 1 1 0 1", (0, 0, .08), ((-.4472136, 0, .8944272), (.4472136, 0, .8944272))),
+      ("0 1 0 0 1 0 0 1 0", (0, 0, .58), ((0, 0, 1),)),
+      ("0 .5 1 0 .5 1 0 .5 1", (.2, .1, .39), ((-.2425356, 0, .9701425),)),
+      ("0 0 0 0 0 0 0 0 0", (1.08, .2, -.05), ((1, 0, 0),)),
+      ("0 0 0 0 0 0 0 0 0", (.2, .1, -.18), ((0, 0, -1),)),
+    )
+    for elevation, pos, expected in cases:
+      with self.subTest(elevation=elevation, pos=pos):
+        xml = f"""
+        <mujoco>
+          <option ccd_tolerance=".000001"><flag speculative="enable"/></option>
+          <asset><hfield name="terrain" nrow="3" ncol="3" size="1 1 .5 .1" elevation="{elevation}"/></asset>
+          <worldbody>
+            <geom type="hfield" hfield="terrain"/>
+            <body pos="{' '.join(map(str, pos))}"><freejoint/><geom type="sphere" size=".1"/></body>
+          </worldbody>
+        </mujoco>
+        """
+        mjm, mjd, m, d = test_data.fixture(xml=xml, nconmax=64, njmax=256)
+        mujoco.mj_collision(mjm, mjd)
+        mjw.collision(m, d)
+        n = int(d.nacon.numpy()[0])
+        self.assertEqual(n, len(expected))
+        normals = d.contact.frame.numpy()[:n, 0]
+        normals = normals[np.argsort(normals[:, 0])]
+        np.testing.assert_allclose(normals, expected, atol=2e-3)
+        for normal in normals:
+          self.assertLess(np.linalg.norm(mjd.contact.frame[:, :3] - normal, axis=1).min(), 2e-3)
+
+  def test_hfield_margin_and_gap_are_geometric(self):
+    """Contact envelopes must not move the terrain or activate in-gap contacts."""
+    for geomtype, size in (("sphere", ".02"), ("box", ".02 .02 .02"), ("capsule", ".02 .01")):
+      for explicit in (False, True):
+        for margin, z, active, present in (
+          (.003, .025, False, True),
+          (.01, .025, True, True),
+          (.01, .035, False, True),
+          (.003, .035, False, False),
+        ):
+          with self.subTest(geomtype=geomtype, explicit=explicit, margin=margin, z=z):
+            attrs = 'margin="0" gap="0"' if explicit else f'margin="{margin}" gap=".01"'
+            pair = (
+              f'<contact><pair geom1="ground" geom2="object" margin="{margin}" gap=".01"/></contact>' if explicit else ""
+            )
+            body_z = z + (.01 if geomtype == "capsule" else 0)
+            xml = f"""
+            <mujoco>
+              <option><flag speculative="enable"/></option>
+              <asset><hfield name="terrain" nrow="11" ncol="11" size=".5 .5 .0001 .0001"/></asset>
+              <worldbody>
+                <geom name="ground" type="hfield" hfield="terrain"/>
+                <body pos=".016 .0093092 {body_z}"><freejoint/>
+                  <geom name="object" type="{geomtype}" size="{size}" {attrs}/>
+                </body>
+              </worldbody>
+              {pair}
+            </mujoco>
+            """
+            mjm, mjd, m, d = test_data.fixture(xml=xml, nconmax=64, njmax=256)
+            mjw.forward(m, d)
+            n = int(d.nacon.numpy()[0])
+            self.assertEqual(n > 0, present)
+            self.assertEqual(mjd.ncon > 0, present)
+            self.assertEqual(int(d.nefc.numpy()[0]) > 0, active)
+            self.assertEqual(mjd.nefc > 0, active)
+            if present:
+              distances = d.contact.dist.numpy()[:n]
+              closest = int(np.argmin(distances))
+              native_closest = int(np.argmin(mjd.contact.dist))
+              np.testing.assert_allclose(distances[closest], mjd.contact.dist[native_closest], atol=2e-6)
+              np.testing.assert_allclose(d.contact.frame.numpy()[closest, 0], [0, 0, 1], atol=2e-3)
+
   def test_contact_exclude(self):
     """Tests contact exclude."""
     mjm, mjd, m, d = test_data.fixture(
