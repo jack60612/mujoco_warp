@@ -1429,6 +1429,69 @@ class CollisionTest(parameterized.TestCase):
             np.testing.assert_allclose(d.contact.frame.numpy()[0, 0], normal, atol=2e-3)
             np.testing.assert_allclose(d.contact.frame.numpy()[0, 0], mjd.contact.frame[deepest, :3], atol=2e-3)
 
+  def test_hfield_convex_ignores_internal_seams(self):
+    """Other convex geoms must not receive impulses from internal cell edges either."""
+    for geomtype, size, z in (
+      ("capsule", ".02 .01", .025),
+      ("box", ".02 .02 .02", .015),
+      ("cylinder", ".02 .01", .005),
+      ("ellipsoid", ".02 .02 .03", .025),
+    ):
+      with self.subTest(geomtype=geomtype):
+        xml = f"""
+        <mujoco>
+          <option ccd_tolerance=".000001"><flag speculative="enable"/></option>
+          <asset><hfield name="terrain" nrow="11" ncol="11" size=".5 .5 .0001 .0001"/></asset>
+          <worldbody>
+            <geom type="hfield" hfield="terrain"/>
+            <body pos=".016 .0093092 {z}"><freejoint/>
+              <geom type="{geomtype}" size="{size}" gap=".01"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """
+        mjm, mjd, m, d = test_data.fixture(xml=xml, nconmax=64, njmax=256)
+        mjw.collision(m, d)
+        n = int(d.nacon.numpy()[0])
+        self.assertGreater(n, 0)
+        distances = d.contact.dist.numpy()[:n]
+        normals = d.contact.frame.numpy()[:n, 0]
+        active = normals[distances < 0]
+        self.assertGreater(len(active), 0)
+        np.testing.assert_allclose(active, np.tile([0, 0, 1], (len(active), 1)), atol=2e-3)
+        np.testing.assert_allclose(distances.min(), mjd.contact.dist.min(), atol=2e-6)
+
+  def test_hfield_capsule_preserves_real_features(self):
+    """Rejecting buried prism contacts must preserve an actual valley, ridge and outer wall."""
+    cases = (
+      ("1 0 1 1 0 1 1 0 1", (0, 0, .1), ((-.4472136, 0, .8944272), (.4472136, 0, .8944272))),
+      ("0 1 0 0 1 0 0 1 0", (0, 0, .6), ((0, 0, 1),)),
+      ("0 0 0 0 0 0 0 0 0", (1.08, .2, -.05), ((1, 0, 0),)),
+      ("0 0 0 0 0 0 0 0 0", (.99, .2, -.05), ((1, 0, 0),)),
+      ("0 0 0 0 0 0 0 0 0", (.2, .1, -.2), ((0, 0, -1),)),
+    )
+    for elevation, pos, expected in cases:
+      with self.subTest(elevation=elevation, pos=pos):
+        xml = f"""
+        <mujoco>
+          <option ccd_tolerance=".000001"><flag speculative="enable"/></option>
+          <asset><hfield name="terrain" nrow="3" ncol="3" size="1 1 .5 .1" elevation="{elevation}"/></asset>
+          <worldbody>
+            <geom type="hfield" hfield="terrain"/>
+            <body pos="{' '.join(map(str, pos))}"><freejoint/><geom type="capsule" size=".1 .02"/></body>
+          </worldbody>
+        </mujoco>
+        """
+        mjm, mjd, m, d = test_data.fixture(xml=xml, nconmax=64, njmax=256)
+        mjw.collision(m, d)
+        n = int(d.nacon.numpy()[0])
+        self.assertEqual(n, len(expected))
+        normals = d.contact.frame.numpy()[:n, 0]
+        normals = normals[np.argsort(normals[:, 0])]
+        np.testing.assert_allclose(normals, expected, atol=2e-3)
+        for normal in normals:
+          self.assertLess(np.linalg.norm(mjd.contact.frame[:, :3] - normal, axis=1).min(), 2e-3)
+
   def test_hfield_sphere_preserves_real_features(self):
     """Keep contacts on a valley, ridge, sloped face, external side and underside."""
     cases = (
@@ -2360,13 +2423,13 @@ class CollisionTest(parameterized.TestCase):
   @parameterized.parameters(1, 2)
   def test_hfield_sparse_subgrid_contacts(self, nworld):
     """Tests that non-colliding prisms in the subgrid do not starve active contacts."""
-    # The box is rotated 45 deg, so its subgrid is a large square while the box itself only
-    # occupies the diagonal: 1458 prisms, of which more than MJ_MAXCONPAIR are in contact.
+    # The box occupies the diagonal of a large square subgrid. At this resolution more than
+    # MJ_MAXCONPAIR genuine surface contacts remain after rejecting internal prism faces.
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <asset>
-          <hfield name="hfield" nrow="40" ncol="40" size="1 1 .1 .1"/>
+          <hfield name="hfield" nrow="60" ncol="60" size="1 1 .1 .1"/>
         </asset>
         <worldbody>
           <body pos="0 0 .095" euler="0 0 45">

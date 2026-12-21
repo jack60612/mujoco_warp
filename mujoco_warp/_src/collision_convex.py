@@ -154,7 +154,7 @@ def _hfield_filter(
 
 
 @wp.func
-def _hfield_sphere_contact_on_boundary(
+def _hfield_contact_on_boundary(
   data: wp.array[float],
   adr: int,
   nrow: int,
@@ -164,9 +164,9 @@ def _hfield_sphere_contact_on_boundary(
   row: int,
   col: int,
   point: wp.vec3,
-  center: wp.vec3,
+  direction: wp.vec3,
 ) -> bool:
-  """Reject a prism witness that is not a local closest point on the joined heightfield."""
+  """Reject buried prism witnesses and normals pointing into an incident terrain face."""
   dx = 2.0 * size[0] / float(ncol - 1)
   dy = 2.0 * size[1] / float(nrow - 1)
   magnitude = wp.max(1.0, wp.max(wp.abs(point[0]), wp.abs(point[1])))
@@ -187,7 +187,6 @@ def _hfield_sphere_contact_on_boundary(
   ):
     return True
 
-  direction = center - point
   inside_xy = (
     point[0] > -size[0] + tol
     and point[0] < size[0] - tol
@@ -195,8 +194,7 @@ def _hfield_sphere_contact_on_boundary(
     and point[1] < size[1] - tol
   )
   # Examine every top triangle incident on the witness, including all faces
-  # meeting at a vertex. A closest point cannot have a downhill distance
-  # derivative into any incident face.
+  # meeting at a vertex. A separating normal cannot point into an incident face.
   for rr in range(wp.max(0, row - 1), wp.min(nrow - 1, row + 2)):
     for cc in range(wp.max(0, col - 1), wp.min(ncol - 1, col + 2)):
       x0 = dx * float(cc) - size[0]
@@ -572,20 +570,22 @@ def ccd_hfield_kernel_builder(
           if ncontact == 0 or dist >= margin + gap:
             continue
 
-          if wp.static(geomtype2 == GeomType.SPHERE):
-            if not _hfield_sphere_contact_on_boundary(
-              hfield_data,
-              adr,
-              nrow,
-              ncol,
-              size,
-              opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]],
-              r,
-              c - 1,
-              w1,
-              geom2.pos,
-            ):
-              continue
+          tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+          direction = geom2.pos - w1
+          if wp.static(geomtype2 != GeomType.SPHERE):
+            # The witness normal, not the center direction, is the separating
+            # direction for general convex shapes. Near zero distance the
+            # witnesses cannot determine a reliable direction in float32.
+            witness = wp.where(dist > 0.0, w2 - w1, w1 - w2)
+            witness_length = wp.length(witness)
+            direction = wp.vec3(0.0)
+            if witness_length > tolerance:
+              radius = geom_rbound[worldid % geom_rbound.shape[0], g2]
+              direction = witness * (radius / witness_length)
+          if not _hfield_contact_on_boundary(
+            hfield_data, adr, nrow, ncol, size, tolerance, r, c - 1, w1, direction
+          ):
+            continue
 
           # cache contact information
           hfield_contact_dist[count] = dist
