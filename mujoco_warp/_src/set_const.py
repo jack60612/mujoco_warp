@@ -543,13 +543,12 @@ class Const0Workspace:
     self.moment_nnz = wp.empty((d.nworld,), dtype=int, device=d.qpos.device)
     self.ncon = wp.empty((d.nworld, m.nacttrnbody), dtype=int, device=d.qpos.device)
     self.Minv = wp.empty((d.nworld, m.Minv_block_total), dtype=float, device=d.qpos.device)
-    self.unit = wp.empty((d.nworld, m.nv), dtype=float, device=d.qpos.device)
-    self.col = wp.empty_like(self.unit)
+    self.inverse_batch = smooth.InverseMassBatchWorkspace(m, d)
     self.world_mask = wp.ones(d.nworld, dtype=int, device=d.qpos.device)
     self.tree_mask = wp.empty((d.nworld, m.ntree), dtype=int, device=d.qpos.device)
-    self.solve_scratch = wp.empty_like(self.unit)
-    self.solve_m64_rhs = wp.empty_like(d.solve_m64_rhs)
-    self.solve_m64_x = wp.empty_like(d.solve_m64_x)
+    save_m64 = m.opt.integrator == types.IntegratorType.DISCRETE and not self.inverse_batch.batched
+    self.solve_m64_rhs = wp.empty_like(d.solve_m64_rhs) if save_m64 else None
+    self.solve_m64_x = wp.empty_like(d.solve_m64_x) if save_m64 else None
 
 
 def _set_bound(m: types.Model):
@@ -627,10 +626,7 @@ def _set_inertia0(m: types.Model, d: types.Data, workspace: Const0Workspace, wor
   Minv = workspace.Minv
   if masked:
     wp.launch(_expand_world_mask, dim=(d.nworld, m.ntree), inputs=[world_mask], outputs=[workspace.tree_mask])
-  smooth.inv_m(
-    m, d, Minv, unit=workspace.unit, col=workspace.col, solve_scratch=workspace.solve_scratch,
-    tree_active=workspace.tree_mask if masked else None,
-  )
+  smooth.inv_m(m, d, Minv, workspace=workspace.inverse_batch, tree_active=workspace.tree_mask if masked else None)
 
   # dof_invweight0: computed per joint with averaging for multi-DOF joints
   # FREE: 6 DOFs, trans gets mean(A[0:3]), rot gets mean(A[3:6])
@@ -839,11 +835,11 @@ def set_const(
     if groups & types.SetConstGroup.KIN0:
       _set_kinematics0(m, d, mask)
     if groups & types.SetConstGroup.INERT0:
-      if m.opt.integrator == types.IntegratorType.DISCRETE:
+      if workspace.solve_m64_rhs is not None:
         wp.copy(workspace.solve_m64_rhs, d.solve_m64_rhs)
         wp.copy(workspace.solve_m64_x, d.solve_m64_x)
       _set_inertia0(m, d, workspace, mask, world_mask is not None)
-      if m.opt.integrator == types.IntegratorType.DISCRETE:
+      if workspace.solve_m64_rhs is not None:
         wp.copy(d.solve_m64_rhs, workspace.solve_m64_rhs)
         wp.copy(d.solve_m64_x, workspace.solve_m64_x)
 

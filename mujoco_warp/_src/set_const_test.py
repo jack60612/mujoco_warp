@@ -783,8 +783,11 @@ class SetConstTest(parameterized.TestCase):
       _assert_eq(getattr(m, f).numpy()[0].reshape(mjm_val.shape), mjm_val, f)
     _assert_eq(m.tendon_lengthspring.numpy()[0], mjm.tendon_lengthspring, "tendon_lengthspring")
 
-  def test_set_const_workspace(self):
-    _, _, m, d = test_data.fixture("humanoid/humanoid.xml", keyframe=0, nworld=2)
+  @parameterized.parameters("euler", "discrete")
+  def test_set_const_workspace(self, integrator):
+    mjm, mjd, m, d = test_data.fixture(
+      "humanoid/humanoid.xml", keyframe=0, nworld=2, overrides={"opt.integrator": integrator}
+    )
     groups = mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0
     workspace = Const0Workspace(m, d)
     qpos = d.qpos.numpy().copy()
@@ -797,10 +800,25 @@ class SetConstTest(parameterized.TestCase):
     for name, value in expected.items():
       _assert_eq(getattr(m, name).numpy(), value, name)
 
-  def test_set_const_world_mask(self):
+    # Reusing a workspace with a different Data must use its current factors,
+    # not the old Data's allocation captured by a batch view.
+    other = mjwarp.put_data(mjm, mjd, nworld=2)
+    m.body_inertia.assign(m.body_inertia.numpy() * 1.7)
+    mjwarp.set_const(m, other, groups=groups, workspace=workspace)
+    reused = {name: getattr(m, name).numpy().copy() for name in _setconst_output_fields("kin0", "inert0")}
+    mjwarp.set_const(m, other, groups=groups)
+    for name, value in reused.items():
+      _assert_eq(getattr(m, name).numpy(), value, name)
+
+  @parameterized.parameters("euler", "discrete")
+  def test_set_const_world_mask(self, integrator):
     batch_sizes = {name: 2 for name in mujoco.MjModel._setconst_fields if _is_batched_model_field(name)}
     _, _, m, d = test_data.fixture(
-      "humanoid/humanoid.xml", keyframe=0, nworld=2, batch_sizes=batch_sizes
+      "humanoid/humanoid.xml",
+      keyframe=0,
+      nworld=2,
+      batch_sizes=batch_sizes,
+      overrides={"opt.integrator": integrator},
     )
     groups = mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0
     workspace = Const0Workspace(m, d)
@@ -815,8 +833,8 @@ class SetConstTest(parameterized.TestCase):
       np.testing.assert_array_equal(masked[name][0], before[name][0], err_msg=name)
       _assert_eq(masked[name][1], value[1], name)
 
-  @parameterized.parameters(False, True)
-  def test_set_const_workspace_conditional_capture(self, deterministic):
+  @parameterized.product(deterministic=(False, True), integrator=("euler", "discrete"), warmup=(False, True))
+  def test_set_const_workspace_conditional_capture(self, deterministic, integrator, warmup):
     if not wp.get_device().is_cuda:
       self.skipTest("CUDA conditional graph required")
     batch_sizes = {name: 2 for name in mujoco.MjModel._setconst_fields if _is_batched_model_field(name)}
@@ -837,6 +855,7 @@ class SetConstTest(parameterized.TestCase):
       """,
       nworld=2,
       batch_sizes=batch_sizes,
+      overrides={"opt.integrator": integrator},
     )
     if deterministic:
       m.opt.deterministic |= mjwarp.DeterminismType.ATOMICS
@@ -856,7 +875,8 @@ class SetConstTest(parameterized.TestCase):
       smooth.transmission(m, d, moment_nnz=workspace.moment_nnz, ncon=workspace.ncon)
       mjwarp.set_const(m, d, groups=groups, workspace=workspace, world_mask=mask)
 
-    refresh()
+    if warmup:
+      refresh()
     before = m.dof_invweight0.numpy().copy()
     with wp.ScopedCapture() as capture:
       wp.capture_if(condition, on_true=refresh)

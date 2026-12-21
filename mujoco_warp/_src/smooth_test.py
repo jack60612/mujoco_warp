@@ -2004,9 +2004,15 @@ class SmoothTest(parameterized.TestCase):
     mjw.solve_m(m, d, result, rhs)
     _assert_eq(result.numpy()[0], expected, "heterogeneous factor + solve")
 
-  @parameterized.product(nworld=(1, 2), sparse_blocks=(False, True))
-  def test_inv_m(self, nworld, sparse_blocks):
-    """Tests inv_m for compact, scalar, tile, and sparse blocks with per-world masses."""
+  @parameterized.product(
+    nworld=(1, 2, 8),
+    sparse_blocks=(False, True),
+    integrator=("euler", "discrete"),
+    chunked=(False, True),
+    deterministic=(False, True),
+  )
+  def test_inv_m(self, nworld, sparse_blocks, integrator, chunked, deterministic):
+    """Inverse blocks match MuJoCo across integrators, block layouts, worlds and batches."""
     # the 7-dof tree exceeds the patched dense block size and joins the sparse LDL region
     blocks = mock.patch.multiple("mujoco_warp._src.types", M_BLOCK_DENSE_MAX=6)
     with blocks if sparse_blocks else contextlib.nullcontext():
@@ -2037,12 +2043,15 @@ class SmoothTest(parameterized.TestCase):
         qpos_noise=0.3,
         nworld=nworld,
         batch_sizes={"body_mass": nworld},
+        overrides={"opt.integrator": integrator},
       )
     block_adr = m.qLD_block_adr.numpy()[mjm.tree_dofadr]
     # the 2-dof scalar block takes the first 4 entries of qLD, ahead of the 7-dof tile block
     expected_blocks = [types.Q_LD_BLOCK_COMPACT, 0, types.Q_LD_BLOCK_SPARSE if sparse_blocks else 4]
     self.assertEqual(sorted(block_adr), sorted(expected_blocks))
 
+    if deterministic:
+      m.opt.deterministic |= types.DeterminismType.ATOMICS
     body_mass = m.body_mass.numpy()
     body_mass[nworld - 1] *= 1.0 + np.arange(mjm.nbody) / mjm.nbody
     m.body_mass.assign(body_mass)
@@ -2051,7 +2060,13 @@ class SmoothTest(parameterized.TestCase):
     mjw.crb(m, d)
     mjw.factor_m(m, d)
     Minv = wp.full((nworld, m.Minv_block_total), wp.inf, dtype=float)
-    mjw._src.smooth.inv_m(m, d, Minv)
+    budget = 3 * m.nv * (24 if integrator == "discrete" else 12)
+    with (
+      mock.patch.object(mjw._src.smooth.InverseMassBatchWorkspace, "_BUDGET_BYTES", budget)
+      if chunked
+      else contextlib.nullcontext()
+    ):
+      mjw._src.smooth.inv_m(m, d, Minv)
 
     Minv, Minv_block_adr = Minv.numpy(), m.Minv_block_adr.numpy()
     for w in range(nworld):

@@ -14,6 +14,7 @@
 # ==============================================================================
 
 
+from types import SimpleNamespace
 from typing import Optional, Tuple
 
 import warp as wp
@@ -5028,26 +5029,122 @@ def solve_m(
 
 @wp.kernel
 def _store_inv_m_column(
-  # Model:
   dof_treeid: wp.array[int],
   tree_dofadr: wp.array[int],
   tree_dofnum: wp.array[int],
   Minv_block_adr: wp.array[int],
-  # In:
   colid: int,
   col_in: wp.array2d[float],
-  # Out:
   Minv_out: wp.array2d[float],
   unit_out: wp.array2d[float],
 ):
-  """Stores column colid of each tree's inverse block and sets the next column's unit vector."""
   worldid, dofid = wp.tid()
   treeid = dof_treeid[dofid]
   start = tree_dofadr[treeid]
   size = tree_dofnum[treeid]
-  if (colid >= 0) and (colid < size):
+  if colid >= 0 and colid < size:
     Minv_out[worldid, Minv_block_adr[dofid] + (dofid - start) * size + colid] = col_in[worldid, dofid]
-  unit_out[worldid, dofid] = wp.where((dofid - start) == (colid + 1), 1.0, 0.0)
+  unit_out[worldid, dofid] = wp.where(dofid - start == colid + 1, 1.0, 0.0)
+
+
+@wp.kernel
+def _inverse_units(
+  dof_treeid: wp.array[int],
+  tree_dofadr: wp.array[int],
+  first_column: int,
+  unit: wp.array2d[float],
+):
+  column, dofid = wp.tid()
+  start = tree_dofadr[dof_treeid[dofid]]
+  unit[column, dofid] = wp.where(dofid - start == first_column + column, 1.0, 0.0)
+
+
+@wp.kernel
+def _store_inverse_batch(
+  dof_treeid: wp.array[int],
+  tree_dofadr: wp.array[int],
+  tree_dofnum: wp.array[int],
+  Minv_block_adr: wp.array[int],
+  world: int,
+  first_column: int,
+  columns: wp.array2d[float],
+  Minv: wp.array2d[float],
+):
+  column, dofid = wp.tid()
+  tree = dof_treeid[dofid]
+  size = tree_dofnum[tree]
+  index = first_column + column
+  if index < size:
+    row = dofid - tree_dofadr[tree]
+    Minv[world, Minv_block_adr[dofid] + row * size + index] = columns[column, dofid]
+
+
+def _repeat_world_row(array: wp.array, world: int, count: int) -> wp.array:
+  """Read-only zero-stride views share one world's factors across right-hand sides."""
+  if not array.ptr:
+    return wp.empty((count, 0), dtype=array.dtype, device=array.device)
+  return wp.array(
+    ptr=array.ptr + world * array.strides[0],
+    dtype=array.dtype,
+    shape=(count, array.shape[1]),
+    strides=(0, array.strides[1]),
+    device=array.device,
+    copy=False,
+  )
+
+
+class InverseMassBatchWorkspace:
+  """Bounded reusable buffers and per-world factor views for inverse mass columns."""
+
+  _BUDGET_BYTES = 16 * 1024 * 1024
+
+  def __init__(self, m: Model, d: Data):
+    self.discrete = m.opt.integrator == IntegratorType.DISCRETE
+    bytes_per_entry = 24 if self.discrete else 12
+    self.batch = min(m.Minv_block_dofmax, max(1, self._BUDGET_BYTES // max(m.nv * bytes_per_entry, 1)))
+    chunks = (m.Minv_block_dofmax + max(self.batch, 1) - 1) // max(self.batch, 1)
+    self.batched = bool(self.batch and d.nworld * chunks < m.Minv_block_dofmax)
+    rows = self.batch if self.batched else d.nworld
+    self.unit = wp.empty((rows, m.nv), dtype=float, device=d.qpos.device)
+    self.columns = wp.empty_like(self.unit)
+    self.scratch = None if self.discrete else wp.empty_like(self.unit)
+    self.rhs64 = wp.empty((rows, m.nv), dtype=wp.float64, device=d.qpos.device) if self.batched and self.discrete else None
+    self.out64 = wp.empty_like(self.rhs64) if self.rhs64 is not None else None
+    remainder = m.Minv_block_dofmax % max(self.batch, 1)
+    self._sizes = {self.batch, remainder} - {0}
+    self._factor_arrays = ()
+    self.views = {}
+    self._tree_active = None
+    self._tree_views = {}
+    if self.batched:
+      self.bind(d)
+
+  def bind(self, d: Data) -> None:
+    factors = (d.qLD64, d.qLDiagInv64, d.tree_awake) if self.discrete else (d.qLD, d.qLDiagInv, d.tree_awake)
+    if len(self._factor_arrays) == len(factors) and all(a is b for a, b in zip(self._factor_arrays, factors)):
+      return
+    self._factor_arrays = factors
+    self.views = {}
+    for world in range(d.nworld):
+      for count in self._sizes:
+        data = SimpleNamespace(nworld=count, tree_awake=_repeat_world_row(d.tree_awake, world, count))
+        if self.discrete:
+          data.qLD64 = _repeat_world_row(d.qLD64, world, count)
+          data.qLDiagInv64 = _repeat_world_row(d.qLDiagInv64, world, count)
+          data.solve_m64_rhs = self.rhs64[:count]
+          data.solve_m64_x = self.out64[:count]
+        else:
+          data.qLD = _repeat_world_row(d.qLD, world, count)
+          data.qLDiagInv = _repeat_world_row(d.qLDiagInv, world, count)
+        self.views[world, count] = data
+    self._tree_active = None
+    self._tree_views = {}
+
+  def tree_view(self, tree_active: wp.array, world: int, count: int) -> wp.array:
+    if tree_active is not self._tree_active:
+      self._tree_active = tree_active
+      self._tree_views = {key: _repeat_world_row(tree_active, key[0], key[1]) for key in self.views}
+    return self._tree_views[world, count]
 
 
 @event_scope
@@ -5055,37 +5152,52 @@ def inv_m(
   m: Model,
   d: Data,
   Minv: wp.array2d[float],
-  unit: Optional[wp.array] = None,
-  col: Optional[wp.array] = None,
-  solve_scratch: Optional[wp.array] = None,
+  workspace: Optional[InverseMassBatchWorkspace] = None,
   tree_active: Optional[wp.array] = None,
 ):
-  """Computes the inverse of the factorized inertia matrix.
+  """Compute dense inverse blocks using bounded batches of right-hand sides.
 
   inv(M) is block diagonal per kinematic tree, so a single solve gives the same column of every
-  tree's block. Each block is dense, row-major, and starts at Minv_block_adr.
-
-  Args:
-    m: The model containing inertia and factorization information.
-    d: The data object containing factorization results.
-    Minv: Output inverse blocks, (nworld, Minv_block_total).
-    unit: Optional unit-vector scratch, (nworld, nv).
-    col: Optional solution-column scratch, (nworld, nv).
-    solve_scratch: Optional deterministic sparse-solve scratch.
-    tree_active: Optional tree mask for inverse solves.
+  tree's block. Each block is dense, row-major, and starts at Minv_block_adr. The factorization
+  of one physical world is exposed read-only to the existing solver as one row per right-hand
+  side, retaining its native block and deterministic sparse solve paths.
   """
-  unit = unit if unit is not None else wp.empty((d.nworld, m.nv), dtype=float)
-  col = col if col is not None else wp.empty((d.nworld, m.nv), dtype=float)
-  # colid -1 only sets the unit vector of the first column
-  for colid in range(-1, m.Minv_block_dofmax):
-    if colid >= 0:
-      solve_m(m, d, col, unit, x_scratch=solve_scratch, tree_active=tree_active)
-    wp.launch(
-      _store_inv_m_column,
-      dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.Minv_block_adr, colid, col],
-      outputs=[Minv, unit],
-    )
+  if not m.Minv_block_dofmax:
+    return
+  workspace = workspace if workspace is not None else InverseMassBatchWorkspace(m, d)
+  if not workspace.batched:
+    for column in range(-1, m.Minv_block_dofmax):
+      if column >= 0:
+        solve_m(m, d, workspace.columns, workspace.unit, x_scratch=workspace.scratch, tree_active=tree_active)
+      wp.launch(
+        _store_inv_m_column,
+        dim=(d.nworld, m.nv),
+        inputs=[m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.Minv_block_adr, column, workspace.columns],
+        outputs=[Minv, workspace.unit],
+      )
+    return
+  workspace.bind(d)
+  for world in range(d.nworld):
+    for first in range(0, m.Minv_block_dofmax, workspace.batch):
+      count = min(workspace.batch, m.Minv_block_dofmax - first)
+      unit = workspace.unit[:count]
+      columns = workspace.columns[:count]
+      active = None if tree_active is None else workspace.tree_view(tree_active, world, count)
+      wp.launch(_inverse_units, dim=(count, m.nv), inputs=[m.dof_treeid, m.tree_dofadr, first], outputs=[unit])
+      solve_m(
+        m,
+        workspace.views[world, count],
+        columns,
+        unit,
+        x_scratch=None if workspace.scratch is None else workspace.scratch[:count],
+        tree_active=active,
+      )
+      wp.launch(
+        _store_inverse_batch,
+        dim=(count, m.nv),
+        inputs=[m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.Minv_block_adr, world, first, columns],
+        outputs=[Minv],
+      )
 
 
 @cache_kernel
