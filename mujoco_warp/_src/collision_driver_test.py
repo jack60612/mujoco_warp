@@ -2132,7 +2132,11 @@ class CollisionTest(parameterized.TestCase):
       mjd.qpos[:] = qpos[i]
       mujoco.mj_kinematics(mjm, mjd)
       mujoco.mj_collision(mjm, mjd)
-      ncon[i] = mjd.ncon
+      # Stock 4.1 C can emit two roundoff-equivalent copies of a clipped
+      # endpoint. Compare distinct physical contacts, not that multiplicity.
+      witnesses = np.column_stack((mjd.contact.pos, mjd.contact.dist, mjd.contact.frame[:, :3]))
+      duplicate = np.all(np.abs(witnesses[:, None] - witnesses[None, :]) <= 32 * np.finfo(float).eps, axis=2)
+      ncon[i] = mjd.ncon - np.any(np.tril(duplicate, k=-1), axis=1).sum()
 
     d.qpos.assign(qpos.astype(np.float32))
     d.nacon.fill_(-1)
