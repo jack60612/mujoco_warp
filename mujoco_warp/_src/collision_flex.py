@@ -22,6 +22,7 @@ from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import support as gjk_support
 from mujoco_warp._src.math import make_frame
@@ -29,7 +30,6 @@ from mujoco_warp._src.math import orthogonals
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINMU
@@ -3750,7 +3750,7 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
     epa_face=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int),
     epa_face_normal=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3),
     epa_face_dist=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
-    epa_horizon=wp.empty(shape=(capacity, MJ_MAX_EPAHORIZON), dtype=int),
+    epa_horizon=wp.empty(shape=(capacity, epa_horizon_size(epa_iterations)), dtype=int),
     nccd=nccd,
   )
 

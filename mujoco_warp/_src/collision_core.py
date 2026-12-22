@@ -22,6 +22,7 @@ import warp as wp
 
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_trid_index
+from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DisableBit
@@ -727,7 +728,7 @@ class CollisionContext:
     epa_face: polytope faces (three indices)        (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
     epa_face_normal: outward polytope face normals (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
     epa_face_dist: signed polytope face distances  (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
-    epa_horizon: index pair (i, j) of horizon edges (naccdmax, MJ_MAX_EPAHORIZON)
+    epa_horizon: index pair (i, j) of horizon edges (naccdmax, epa_horizon_size(epa_iterations))
     multiccd_polygon: clipped contact surface       (naccdmax, 2 * npolygonmax)
     multiccd_clipped: clipped contact surface (tmp) (naccdmax, 2 * npolygonmax)
     multiccd_pnormal: clipping polygon plane normal (naccdmax, npolygonmax)
@@ -858,6 +859,11 @@ def multiccd_scratch_dims(
         npolygonmax = max(npolygonmax, p1, p2)
         nmeshdegmax = max(nmeshdegmax, d1, d2)
   return npolygonmax, nmeshdegmax
+
+
+def epa_horizon_size(epa_iterations: int) -> int:
+  """Return the per-polytope edge capacity used by MuJoCo's epaBufferLayout."""
+  return MJ_MAX_EPAHORIZON + max(epa_iterations - 35, 0)
 
 
 def allocate_multiccd_scratch(ctx: CollisionContext, naccdmax: int, npolygonmax: int, nmeshdegmax: int):

@@ -1125,6 +1125,44 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(pos, mjd.contact.pos[:ncon], atol=1e-4)
     np.testing.assert_allclose(normal, mjd.contact.frame[:ncon, :3], atol=1e-4)
 
+  @parameterized.parameters(1, 2)
+  def test_ellipsoid_epa_horizon(self, nworld):
+    """EPA retains contacts when small ellipsoids require a larger horizon."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_iterations="128" ccd_tolerance="1e-10"/>
+        <worldbody>
+          <geom type="ellipsoid" size=".0011 .001 .0015"/>
+          <body pos=".0007 .0004 .0005">
+            <freejoint/>
+            <geom type="ellipsoid" size=".001 .00125 .0009" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      qpos[1, :3] = [0.0008, 0.0007, 0.0005]
+    expected = []
+    for q in qpos:
+      mjd.qpos[:] = q
+      mujoco.mj_forward(mjm, mjd)
+      self.assertEqual(mjd.ncon, 1)
+      expected.append(mjd.contact[0].dist)
+
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    mjw.collision(m, d)
+
+    self.assertFalse(np.any(d.overflow.numpy() & int(types.OverflowType.EPA_HORIZON)))
+    self.assertEqual(int(d.nacon.numpy()[0]), nworld)
+    order = np.argsort(d.contact.worldid.numpy()[:nworld])
+    np.testing.assert_array_equal(d.contact.worldid.numpy()[:nworld][order], np.arange(nworld))
+    np.testing.assert_allclose(d.contact.dist.numpy()[:nworld][order], expected, rtol=1e-5, atol=1e-8)
+
   def test_mesh_mesh_common_translation(self):
     """Test collision against translation."""
     vertices = np.array(
