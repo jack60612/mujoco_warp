@@ -20,6 +20,7 @@ import warp as wp
 from mujoco_warp._src import collision_driver
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
+from mujoco_warp._src import guarded_speculative
 from mujoco_warp._src import history
 from mujoco_warp._src import island
 from mujoco_warp._src import math
@@ -3032,6 +3033,8 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
+  if guarded_speculative.enabled(m):
+    guarded_speculative.promote(m, d)
   constraint.make_constraint(m, d)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance

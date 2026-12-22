@@ -17,6 +17,7 @@ from typing import Tuple
 
 import warp as wp
 
+from mujoco_warp._src import guarded_speculative
 from mujoco_warp._src import math
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
@@ -6791,3 +6792,5 @@ def regularize_constraint(m: types.Model, d: types.Data):
     from mujoco_warp._src import contact_metric
 
     contact_metric.regularize(m, d)
+  if guarded_speculative.enabled(m):
+    guarded_speculative.cap(m, d)

@@ -304,7 +304,6 @@ class CollisionSpeculativeTest(parameterized.TestCase):
       np.testing.assert_allclose(sorted(c["dist"] for c in got), sorted(c["dist"] for c in ref), atol=2e-6, rtol=1e-5)
       mujoco.mj_step(mjm, mjd)
 
-
   def test_toi_pullback_and_grazing(self):
     """Test TOI, moving away, grazing near-miss, plane hit, oblique pullback, and positive dist."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1160,8 +1159,7 @@ class CollisionSpeculativeTest(parameterized.TestCase):
   def test_sparse_sap_occlusion_filters(self, mode):
     """Sparse SAP applies the same pair filtering to the speculative occlusion ray."""
     filler = "".join(
-      f'<geom type="sphere" size="0.01" contype="0" conaffinity="0" pos="{10 + i * 0.05:.3f} 10 0"/>'
-      for i in range(997)
+      f'<geom type="sphere" size="0.01" contype="0" conaffinity="0" pos="{10 + i * 0.05:.3f} 10 0"/>' for i in range(997)
     )
     body_exclude = '<exclude body1="ball" body2="shield"/>' if mode == "body_exclude" else ""
     explicit = '<pair geom1="ball_geom" geom2="shield_geom"/>' if mode == "explicit_override" else ""

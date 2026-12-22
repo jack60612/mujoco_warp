@@ -785,6 +785,8 @@ class CollisionContext:
   geom_dx: wp.array = None
   geom_dw: wp.array = None
   geom_sweep: wp.array = None
+  spec_geom_gap: wp.array = None
+  spec_pair_gap: wp.array = None
   spec_pair_table: wp.array = None
   spec_fast_cid: wp.array = None
   spec_pair_state: wp.array = None

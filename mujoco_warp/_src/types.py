@@ -2516,12 +2516,14 @@ class ContactType(enum.IntFlag):
     SENSOR: contact for collision sensor (GEOMDIST, GEOMNORMAL, GEOMFROMTO)
     PASSIVE: passive contact for effective metric
     SPECULATIVE: speculative contact active even when dist >= includemargin
+    ACCELERATION_PREVIEW: guarded positive gap missed by the stock velocity sweep
   """
 
   CONSTRAINT = 1 << 0
   SENSOR = 1 << 1
   PASSIVE = 1 << 2
   SPECULATIVE = 1 << 3
+  ACCELERATION_PREVIEW = 1 << 4
 
 
 @dataclasses.dataclass

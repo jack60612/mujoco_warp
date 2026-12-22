@@ -18,6 +18,7 @@ from typing import Optional
 
 import warp as wp
 
+from mujoco_warp._src import guarded_speculative
 from mujoco_warp._src import sort
 from mujoco_warp._src.collision_convex import convex_narrowphase
 from mujoco_warp._src.collision_convex import prepare_convex_context
@@ -1536,6 +1537,8 @@ def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
     convex_pairs, _ = _collision_table_pairs(m)
     if speculative_enabled(m):
       prepare_speculative_context(m, d, ctx, convex_pairs)
+      if guarded_speculative.enabled(m):
+        guarded_speculative.allocate_detection_gaps(m, d, ctx)
     prepare_convex_context(m, d, ctx, convex_pairs)
     if m.has_sdf_geom:
       prepare_sdf_context(d, ctx)
@@ -1617,12 +1620,13 @@ def collision(
       d.contact.elem.fill_(wp.vec2i(-1, -1))
       d.contact.vert.fill_(wp.vec2i(-1, -1))
 
+  rigid_model = guarded_speculative.detection_model(m, d, ctx, incremental) if guarded_speculative.enabled(m) else m
   if m.opt.broadphase == BroadphaseType.NXN:
-    nxn_broadphase(m, d_col, ctx, awake_prev, woke=woke)
+    nxn_broadphase(rigid_model, d_col, ctx, awake_prev, woke=woke)
   else:
-    sap_broadphase(m, d_col, ctx, awake_prev, woke=woke)
+    sap_broadphase(rigid_model, d_col, ctx, awake_prev, woke=woke)
 
-  _narrowphase(m, d_col, ctx, incremental=incremental)
+  _narrowphase(rigid_model, d_col, ctx, incremental=incremental)
 
   if incremental:
     wp.launch(_accum_ncollision, dim=1, inputs=[ctx.ncollision_inc], outputs=[d.ncollision])
