@@ -1549,13 +1549,19 @@ def _aligned_faces(
   return found, res
 
 
-# find a face normal aligned with dir (within FACE_TOL) and an edge perpendicular to it
+# find a face aligned with dir and an edge perpendicular to it
 @wp.func
 def _aligned_face_edge(
-  edge: wp.array[wp.vec3], nedge: int, face: wp.array[wp.vec3], nface: int, dir: wp.vec3
+  edge: wp.array[wp.vec3],
+  nedge: int,
+  face: wp.array[wp.vec3],
+  nface: int,
+  dir: wp.vec3,
+  dir_tol: float,
+  best_only: bool,
 ) -> Tuple[int, wp.vec2i]:
   res = wp.vec2i()
-  best = wp.max(FACE_TOL * wp.norm_l2(dir), MINVAL)
+  best = dir_tol
   found = int(0)
   for i in range(nface):
     face_i = face[i]
@@ -1568,6 +1574,8 @@ def _aligned_face_edge(
         res[0] = j
         res[1] = i
         found = 1
+        if not best_only:
+          return found, res
         break
   return found, res
 
@@ -2505,20 +2513,25 @@ def multicontact_from_features(
     # box-box calls mjc_multicontact directly in MuJoCo C and tests both orders
     ntest = wp.where(not speculative and geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX, 1, 2)
 
+    dir_norm = wp.norm_l2(dir)
+    capsule = geomtype1 == GeomType.CAPSULE or geomtype2 == GeomType.CAPSULE
     for k in range(ntest):
+      # Use the capsule backport's best-aligned face only on capsule pairs. The
+      # 4.1 single-/second-pass tolerances remain for other contact manifolds.
+      dir_tol = wp.where(capsule, wp.max(FACE_TOL * dir_norm, MINVAL), wp.where(k == 0, MINVAL, EDGE_TOL * dir_norm))
       test_geom1 = (k == 0) != geom2_first
       if test_geom1:
         # the edges of geom 1 against the faces of geom 2
         if nface1 < 3 and nnorms2 > 0:
           nedge, v1 = _geom_edge_normals(geom1, geomtype1, nface1, feature_index1, edge, endvert)
-          nres, res = _aligned_face_edge(edge, nedge, n2, nnorms2, dir)
+          nres, res = _aligned_face_edge(edge, nedge, n2, nnorms2, dir, dir_tol, capsule)
           if nres:
             is_edge_contact_geom1 = 1
             break
       elif nface2 < 3 and nnorms1 > 0:
         # the edges of geom 2 against the faces of geom 1
         nedge, v2 = _geom_edge_normals(geom2, geomtype2, nface2, feature_index2, edge, endvert)
-        nres, res = _aligned_face_edge(edge, nedge, n1, nnorms1, dir_neg)
+        nres, res = _aligned_face_edge(edge, nedge, n1, nnorms1, dir_neg, dir_tol, capsule)
         if nres:
           is_edge_contact_geom2 = 1
           break
