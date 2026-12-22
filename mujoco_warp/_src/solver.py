@@ -182,6 +182,7 @@ def create_solver_context(
     grad_scale=wp.empty((nworld,), dtype=float),
     improvement=wp.empty((nworld,), dtype=float),
     ls_exhausted=wp.empty((nworld,), dtype=bool),
+    ls_remaining=wp.empty((nworld if alloc_incremental else 0,), dtype=float),
     search_unchanged=wp.empty((nworld,), dtype=bool),
     prev_grad=wp.empty((nworld, nv), dtype=float) if alloc_cg else wp.empty((nworld, 0), dtype=float),
     prev_Mgrad=wp.empty((nworld, nv), dtype=float) if alloc_cg else wp.empty((nworld, 0), dtype=float),
@@ -1284,6 +1285,7 @@ def _linesearch_iterative_kernel(
     ctx_improvement_out: wp.array[float],
     ctx_alpha_out: wp.array[float],
     ctx_ls_exhausted_out: wp.array[bool],
+    ctx_ls_remaining_out: wp.array[float],
   ):
     worldid, tid = wp.tid()
 
@@ -1556,6 +1558,7 @@ def _linesearch_iterative_kernel(
 
     alpha = float(0.0)
     improvement = float(0.0)
+    accepted = bool(False)
 
     # a slope at alpha = 0 below rounding noise means the start is already the line minimum
     ls_converged = wp.abs(p0[1]) < _ALPHA_NOISE_EPS * q1_abs
@@ -1632,6 +1635,7 @@ def _linesearch_iterative_kernel(
         ls_converged = True
         alpha = lo_alpha_in
         improvement = -lo_in[0]
+        accepted = True
 
     # main iterative loop - skip if already converged
     if not ls_converged:
@@ -1801,6 +1805,7 @@ def _linesearch_iterative_kernel(
 
         if ls_done:
           ls_converged = True
+          accepted = converged
           break
 
     # qacc and Ma update
@@ -1839,6 +1844,8 @@ def _linesearch_iterative_kernel(
       ctx_alpha_out[worldid] = alpha
       if wp.static(INCREMENTAL):
         ctx_ls_exhausted_out[worldid] = wp.abs(alpha) < noise_floor
+        # On an unchanged ray an accepted minimum leaves no gradient along the ray.
+        ctx_ls_remaining_out[worldid] = wp.where(accepted, 0.0, ctx_grad_scale_in[worldid] - alpha)
       if not ls_converged:
         if wp.static(bool(warn_overflow & OverflowType.LS_ITERATIONS)):
           wp.printf(
@@ -1922,6 +1929,7 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
       ctx.improvement,
       ctx.alpha,
       ctx.ls_exhausted,
+      ctx.ls_remaining,
     ],
     block_dim=m.block_dim.linesearch_iterative,
   )
@@ -2638,7 +2646,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
     # In:
     ctx_Jaref_in: wp.array2d[float],
     ctx_ls_exhausted_in: wp.array[bool],
-    ctx_alpha_in: wp.array[float],
+    ctx_ls_remaining_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Data out:
     qfrc_constraint_out: wp.array2d[float],
@@ -2698,7 +2706,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
     if changed_sum == 0:
       if tid == 0:
         sigma = ctx_grad_scale_out[worldid]
-        new_sigma = sigma - ctx_alpha_in[worldid]
+        new_sigma = ctx_ls_remaining_in[worldid]
         ratio = float(0.0)
         if sigma != 0.0:
           ratio = new_sigma / sigma
@@ -3141,7 +3149,7 @@ def _update_gradient_zero_grad_dot(stable_fast: bool):
   def kernel(
     # In:
     state_changed_count_in: wp.array[int],
-    ctx_alpha_in: wp.array[float],
+    ctx_ls_remaining_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Out:
     ctx_grad_dot_out: wp.array[float],
@@ -3159,13 +3167,12 @@ def _update_gradient_zero_grad_dot(stable_fast: bool):
     if ctx_done_in[worldid]:
       return
 
-    # Fast path: grad stays stale at its last rebuilt value g. The true
-    # gradient is grad_scale * g, and a linesearch step t along the (equally
-    # stale) search direction changes it to (grad_scale - t) * g.
+    # Stable constraint states keep the same search. The remaining scale is
+    # zero at an accepted minimum, otherwise the old scale minus the step.
     if wp.static(STABLE_FAST):
       if state_changed_count_in[worldid] == 0:
         sigma = ctx_grad_scale_out[worldid]
-        new_sigma = sigma - ctx_alpha_in[worldid]
+        new_sigma = ctx_ls_remaining_in[worldid]
         ratio = float(0.0)
         if sigma != 0.0:
           ratio = new_sigma / sigma
@@ -7124,7 +7131,7 @@ def _update_gradient(
     wp.launch(
       _update_gradient_zero_grad_dot(False),
       dim=d.nworld,
-      inputs=[d.nefc, ctx.alpha, ctx.done],
+      inputs=[d.nefc, ctx.ls_remaining, ctx.done],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
     if not compact and d.qacc.device.is_cuda and sparse_newton_cusolver.use_row_newton(m, d):
@@ -7316,7 +7323,7 @@ def _update_gradient_incremental(
     wp.launch(
       _update_gradient_zero_grad_dot(stable_fast),
       dim=d.nworld,
-      inputs=[changed, ctx.alpha, ctx.done],
+      inputs=[changed, ctx.ls_remaining, ctx.done],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
 
@@ -7595,7 +7602,7 @@ def _solver_iteration(
         d.njmax,
         ctx.Jaref,
         ctx.ls_exhausted,
-        ctx.alpha,
+        ctx.ls_remaining,
         ctx.done,
       ],
       outputs=[
