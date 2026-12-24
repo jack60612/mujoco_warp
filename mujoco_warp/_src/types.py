@@ -2443,7 +2443,8 @@ class Model:
   efm_qH_act_pair: array("nefm_qH_act_pair", wp.vec3i)
   efm_qH_all_updates: array("nefm_qH_all_updates", wp.vec3i)
   efm_qH_level_offsets: array("nefm_qH_level_offsets", int)
-  efm_qH_factor_terms: array("nefm_qH_factor_terms", wp.vec3i)
+  efm_qH_factor_terms: array("nefm_qH_factor_terms", wp.vec4i)
+  efm_qH_factor_group_terms: array("nefm_qH_factor_terms", int)
   efm_qH_factor_groups: array("nefm_qH_factor_groups", wp.vec2i)
   efm_qH_factor_offsets: array("nefm_qH_level_offsets", int)
   efm_qH_level_offsets_host: tuple[int, ...]

@@ -219,11 +219,13 @@ def factor_m(m, d):
 
 
 @cache_kernel
-def _factor_general(nv: int, nlevels: int):
-  @wp.kernel(module="unique", enable_backward=False)
+def _factor_general(nv: int, nlevels: int, deterministic: bool):
+  # The unconstrained atomic order is deliberate in fast mode. Deterministic
+  # mode never uses atomics, which cannot be deferred across these barriers.
+  @wp.kernel(module="unique", module_options={"enable_backward": False, "deterministic": wp.DeterministicMode.NOT_GUARANTEED})
   def kernel(
     rownnz: wp.array[int], rowadr: wp.array[int], updates: wp.array[wp.vec3i], offsets: wp.array[int],
-    terms: wp.array[wp.vec3i], groups: wp.array[wp.vec2i], group_offsets: wp.array[int],
+    terms: wp.array[wp.vec4i], group_terms: wp.array[int], groups: wp.array[wp.vec2i], group_offsets: wp.array[int],
     matrix: wp.array2d[wp.float64], factor: wp.array2d[wp.float64], diag: wp.array2d[wp.float64],
   ):
     w, tid = wp.tid()
@@ -233,13 +235,20 @@ def _factor_general(nv: int, nlevels: int):
     _sync()
     for level in range(wp.static(nlevels)):
       idx = wp.static(nlevels) - 1 - level
-      for group in range(group_offsets[idx] + tid, group_offsets[idx + 1], block):
-        dest, begin = groups[group][0], groups[group][1]
-        value = factor[w, dest]
-        for adr in range(begin, groups[group + 1][1]):
+      first = int(group_offsets[idx])
+      last = int(group_offsets[idx + 1])
+      if wp.static(deterministic):
+        for group in range(first + tid, last, block):
+          dest, begin = groups[group][0], groups[group][1]
+          value = factor[w, dest]
+          for adr in range(begin, groups[group + 1][1]):
+            term = terms[group_terms[adr]]
+            value -= factor[w, term[1]] * factor[w, term[2]] / factor[w, term[3]]
+          factor[w, dest] = value
+      else:
+        for adr in range(groups[first][1] + tid, groups[last][1], block):
           term = terms[adr]
-          value -= factor[w, term[0]] * factor[w, term[1]] / factor[w, term[2]]
-        factor[w, dest] = value
+          wp.atomic_sub(factor[w], term[0], factor[w, term[1]] * factor[w, term[2]] / factor[w, term[3]])
       _sync()
       for adr in range(offsets[idx] + tid, offsets[idx + 1], block):
         u = updates[adr]
@@ -254,11 +263,12 @@ def factor_general(m, d, matrix, factor, diag, prefix):
   levels = getattr(m, prefix + "level_offsets_host")
   block = m.block_dim.solve_LD_sparse_fused if matrix.device.is_cuda else 1
   wp.launch(
-    _factor_general(m.nv, len(levels) - 1), dim=(d.nworld, block),
+    _factor_general(m.nv, len(levels) - 1, _serial_atomics(m)), dim=(d.nworld, block),
     inputs=[getattr(m, prefix + "rownnz"), getattr(m, prefix + "rowadr"),
             getattr(m, prefix + "all_updates"), getattr(m, prefix + "level_offsets"),
-            getattr(m, prefix + "factor_terms"), getattr(m, prefix + "factor_groups"),
-            getattr(m, prefix + "factor_offsets"), matrix, factor, diag], block_dim=block,
+            getattr(m, prefix + "factor_terms"), getattr(m, prefix + "factor_group_terms"),
+            getattr(m, prefix + "factor_groups"), getattr(m, prefix + "factor_offsets"),
+            matrix, factor, diag], block_dim=block,
   )
 
 

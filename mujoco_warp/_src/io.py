@@ -818,7 +818,8 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
   colind = np.zeros(0, dtype=int)
   madr = np.zeros(0, dtype=int)
   updates = np.zeros((1, 3), dtype=int)
-  terms = np.empty((0, 3), dtype=np.int32)
+  terms = np.empty((0, 4), dtype=np.int32)
+  group_terms = np.empty(0, dtype=np.int32)
   groups = []
   level_offsets, factor_offsets = [0], [0]
   keys = np.zeros(0, dtype=np.int64)
@@ -883,10 +884,12 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
       j = np.arange(total_elem, dtype=np.int64) - np.repeat(np.cumsum(n) - n, n)
       src = np.repeat(rowadr[uk], n) + j
       dst = np.searchsorted(keys, np.repeat(ui, n).astype(np.int64) * nv + colind[src])
-      terms = np.empty((total_elem, 3), dtype=np.int32)
-      terms[:, 0] = src
-      terms[:, 1] = np.repeat(uadr, n)
-      terms[:, 2] = np.repeat(rowadr[uk] + rownnz[uk] - 1, n)
+      terms = np.empty((total_elem, 4), dtype=np.int32)
+      terms[:, 0] = dst
+      terms[:, 1] = src
+      terms[:, 2] = np.repeat(uadr, n)
+      terms[:, 3] = np.repeat(rowadr[uk] + rownnz[uk] - 1, n)
+      group_terms = np.empty(total_elem, dtype=np.int32)
       counts = np.bincount(udepth, weights=n).astype(int)
       start = 0
       for count in counts[levels > 0]:
@@ -896,7 +899,7 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
         # within that destination while reordering only independent writes.
         destinations = dst[start:end]
         perm = np.argsort(destinations, kind="stable")
-        terms[start:end] = terms[start:end][perm]
+        group_terms[start:end] = perm + start
         ordered = destinations[perm]
         first = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1]
         groups.append(np.column_stack((ordered[first], first + start)).astype(np.int32))
@@ -929,7 +932,8 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
   return dict(active=active, rownnz=rownnz, rowadr=rowadr, colind=colind, madr=madr,
               ten_adr=ten_adr, ten_pair=ten_pair, act_adr=act_adr, act_pair=act_pair,
               all_updates=updates, level_offsets=level_offsets,
-              factor_terms=terms, factor_groups=np.concatenate(groups), factor_offsets=factor_offsets)
+              factor_terms=terms, factor_group_terms=group_terms,
+              factor_groups=np.concatenate(groups), factor_offsets=factor_offsets)
 
 
 def _efm_maxrow(mjm: mujoco.MjModel, efm: dict) -> int:
@@ -1962,7 +1966,7 @@ def put_model(
   m.efm_qH_coupled = efm["active"]
   for name in (
     "rownnz", "rowadr", "colind", "madr", "ten_adr", "ten_pair", "act_adr", "act_pair",
-    "all_updates", "level_offsets", "factor_terms", "factor_groups", "factor_offsets",
+    "all_updates", "level_offsets", "factor_terms", "factor_group_terms", "factor_groups", "factor_offsets",
   ):
     setattr(m, "efm_qH_" + name, efm[name])
   m.efm_qH_level_offsets_host = tuple(int(x) for x in efm["level_offsets"])

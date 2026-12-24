@@ -412,7 +412,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
       np.testing.assert_allclose(actual[w], expected, rtol=2e-4, atol=2e-4)
 
   def test_per_level_factor(self):
-    """The fixed-order factor reconstructs the full coupled metric in both modes."""
+    """Both factor schedules reconstruct the full coupled metric."""
     _, _, m, d = test_data.fixture(xml=_xml(False), keyframe=0)
     for mode in (DeterminismType.NONE, DeterminismType.ATOMICS):
       m.opt.deterministic = mode
@@ -492,16 +492,14 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     )
     layout = io._efm_layout(mjm)
     groups = layout["factor_groups"]
-    total = 0
+    terms = layout["factor_terms"]
+    group_terms = layout["factor_group_terms"]
     for level, (start, end) in enumerate(zip(layout["factor_offsets"], layout["factor_offsets"][1:])):
-      expected = sorted(self._serial_level_terms(layout, level), key=lambda term: term[0])
-      actual = []
-      for group in range(start, end):
-        dst, first = groups[group]
-        actual.extend((dst, *term) for term in layout["factor_terms"][first : groups[group + 1, 1]])
-      np.testing.assert_array_equal(actual, expected)
-      total += len(actual)
-    self.assertGreater(total, 262144)
+      expected = list(self._serial_level_terms(layout, level))
+      begin, stop = groups[start, 1], groups[end, 1]
+      np.testing.assert_array_equal(terms[begin:stop], expected)
+      np.testing.assert_array_equal(terms[group_terms[begin:stop]], sorted(expected, key=lambda term: term[0]))
+    self.assertGreater(len(terms), 262144)
 
   def test_grouped_factor_matches_serial_and_capture(self):
     mjm, _, m, d = test_data.fixture(xml=_xml(True), keyframe=0, nworld=3)
