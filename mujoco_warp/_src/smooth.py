@@ -255,6 +255,16 @@ def _kinematics_branch(
     prev_xquat = xquat
 
 
+@wp.struct
+class _SubtreeCoMCache:
+  dirty: wp.array[int]
+  valid: wp.array[int]
+  xipos: wp.array[wp.vec3d]
+  mass: wp.array[wp.vec2]
+  center: wp.array[wp.vec3d]
+  group_mass: wp.array[wp.float64]
+
+
 class _KinematicsWorkspace:
   """Snapshots used to identify sleeping paths whose kinematics remain valid."""
 
@@ -278,6 +288,15 @@ class _KinematicsWorkspace:
     self.xanchor = wp.empty_like(d.xanchor)
     self.xaxis = wp.empty_like(d.xaxis)
     self.xanchor64 = wp.empty_like(d.xanchor64)
+    self.subtree_com = _SubtreeCoMCache()
+    # The fused CoM pass processes one world. Allocate before any graph capture.
+    if d.nworld == 1 and mjm.nbody > 1:
+      self.subtree_com.dirty = wp.empty(mjm.nbody, dtype=int, device=device)
+      self.subtree_com.valid = wp.zeros(mjm.nbody, dtype=int, device=device)
+      self.subtree_com.xipos = wp.empty(mjm.nbody, dtype=wp.vec3d, device=device)
+      self.subtree_com.mass = wp.empty(mjm.nbody, dtype=wp.vec2, device=device)
+      self.subtree_com.center = wp.empty(mjm.nbody, dtype=wp.vec3d, device=device)
+      self.subtree_com.group_mass = wp.zeros(mjm.nbody, dtype=wp.float64, device=device)
 
 
 @wp.kernel
@@ -1323,9 +1342,45 @@ def _com_level_sync():
   pass
 
 
+@wp.kernel(enable_backward=False)
+def _mark_dirty_subtree_com(
+  body_rootid: wp.array[int],
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  xipos: wp.array2d[wp.vec3d],
+  subtree_mass64: wp.array2d[wp.float64],
+  subtree_com: wp.array2d[wp.vec3],
+  subtree_com64: wp.array2d[wp.vec3d],
+  cache: _SubtreeCoMCache,
+):
+  body = wp.tid()
+  if body == 0:
+    return  # World CoM is reduced separately from its immediate children.
+  pos = xipos[0, body]
+  mass = wp.vec2(body_mass[0, body], body_subtreemass[0, body])
+  if cache.valid[body] != 0:
+    old_mass = cache.mass[body]
+    old_center = cache.center[body]
+    if (
+      _same_vec3d_bits(pos, cache.xipos[body])
+      and wp.cast(mass[0], wp.int32) == wp.cast(old_mass[0], wp.int32)
+      and wp.cast(mass[1], wp.int32) == wp.cast(old_mass[1], wp.int32)
+      and _same_vec3d_bits(subtree_com64[0, body], old_center)
+      and _same_vec3_bits(subtree_com[0, body], _to_vec3(old_center))
+      and wp.cast(subtree_mass64[0, body], wp.int64) == wp.cast(cache.group_mass[body], wp.int64)
+    ):
+      return
+  cache.xipos[body] = pos
+  cache.mass[body] = mass
+  cache.valid[body] = 1
+  wp.atomic_or(cache.dirty, body_rootid[body], 1)
+
+
 @wp.kernel
 def _subtree_com_fused(
   level_offsets: wp.array[int],
+  body_rootid: wp.array[int],
+  cache: _SubtreeCoMCache,
   body_mass: wp.array2d[float],
   body_subtreemass: wp.array2d[float],
   body_child_ptr: wp.array[int],
@@ -1343,6 +1398,9 @@ def _subtree_com_fused(
     start = level_offsets[level]
     end = level_offsets[level + 1]
     for group in range(start + lane, end, wp.block_dim()):
+      group_start = body_com_group_ptr[group]
+      if cache.dirty and cache.dirty[body_rootid[body_com_group_body[group_start]]] == 0:
+        continue
       _subtree_com_group(
         worldid,
         group,
@@ -1357,6 +1415,11 @@ def _subtree_com_fused(
         subtree_com_out,
         subtree_com64_out,
       )
+      if cache.dirty:
+        for x in range(group_start, body_com_group_ptr[group + 1]):
+          body = body_com_group_body[x]
+          cache.center[body] = subtree_com64_out[worldid, body]
+          cache.group_mass[body] = subtree_mass64_out[worldid, body]
     _com_level_sync()
 
 
@@ -1546,11 +1609,40 @@ def com_pos(m: Model, d: Data):
     if m.body_com_levels and d.nworld == 1 and d.qpos.device.is_cuda and max(n for _, n in m.body_com_levels) <= 512:
       # At most two groups per lane in the widest level. Barriers preserve
       # the bottom-up order without one CUDA graph node per level.
+      cache = _SubtreeCoMCache()
+      kinematics_cache = getattr(d, "_kinematics_workspace", None) if enable_sleep else None
+      if kinematics_cache is not None and not (
+        m.body_mass.requires_grad
+        or m.body_subtreemass.requires_grad
+        or d.xipos64.requires_grad
+        or d.subtree_mass64.requires_grad
+        or d.subtree_com.requires_grad
+        or d.subtree_com64.requires_grad
+      ):
+        cache = kinematics_cache.subtree_com
+      if cache.dirty is not None:
+        cache.dirty.zero_()
+        wp.launch(
+          _mark_dirty_subtree_com,
+          dim=m.nbody,
+          inputs=[
+            m.body_rootid,
+            m.body_mass,
+            m.body_subtreemass,
+            d.xipos64,
+            d.subtree_mass64,
+            d.subtree_com,
+            d.subtree_com64,
+          ],
+          outputs=[cache],
+        )
       wp.launch_tiled(
         _subtree_com_fused,
         dim=d.nworld,
         inputs=[
           m.body_com_level_offsets,
+          m.body_rootid,
+          cache,
           m.body_mass,
           m.body_subtreemass,
           m.body_child_ptr,

@@ -28,6 +28,7 @@ import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import DisableBit
 from mujoco_warp import test_data
+from mujoco_warp._src import sleep
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
@@ -2995,6 +2996,79 @@ class SmoothTest(parameterized.TestCase):
       d.subtree_mass64.zero_()
       wp.capture_launch(cap.graph)
       np.testing.assert_array_equal(d.subtree_com64.numpy()[0, 1:], expected)
+
+  def test_sleeping_com_cache_tracks_edits_in_captured_graph(self):
+    """A sleeping root with edited CoM inputs must match the uncached reduction."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA fused CoM traversal")
+
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <option gravity="0 0 0"><flag sleep="enable"/></option>
+        <worldbody>
+          <body><joint/><geom size=".1" mass="1"/></body>
+          <body name="branch" pos="1 0 0">
+            <joint/><geom size=".1" mass="1"/>
+            <body name="tip" pos=".2 0 0"><joint/><geom size=".1" mass="2"/></body>
+            <body pos=".1 .2 0"><joint/><geom size=".1" mass=".5"/></body>
+          </body>
+        </worldbody>
+      </mujoco>
+    """)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd)
+    ref = mjw.put_data(mjm, mjd)
+    ref._kinematics_workspace = None
+    tip = mjm.body("tip").id
+    root = mjm.body("branch").id
+    tree = mjm.body_treeid[root]
+    for data in (d, ref):
+      asleep = data.tree_asleep.numpy()
+      asleep[0, tree] = tree
+      data.tree_asleep.assign(asleep)
+      sleep.update_sleep(m, data)
+    self.assertEqual(int(d.tree_awake.numpy()[0, tree]), 0)
+    self.assertEqual(int(d.ntree_awake.numpy()[0]), 1)
+
+    def capture(data):
+      with wp.ScopedCapture() as cap:
+        mjw.com_pos(m, data)
+      return cap.graph
+
+    def compare():
+      wp.capture_launch(graph)
+      wp.capture_launch(ref_graph)
+      for name in ("subtree_com", "subtree_com64", "cinert", "cdof"):
+        got = getattr(d, name).numpy().view(np.uint8)
+        expected = getattr(ref, name).numpy().view(np.uint8)
+        np.testing.assert_array_equal(got, expected, err_msg=name)
+
+    for data in (d, ref):
+      mjw.kinematics(m, data)
+    graph, ref_graph = capture(d), capture(ref)
+    compare()
+    compare()
+    original_center = d.subtree_com64.numpy()[0, root].copy()
+
+    # This is a legal local model edit even while the kinematic tree sleeps.
+    mass = m.body_mass.numpy()
+    mass[0, tip] *= 4
+    m.body_mass.assign(mass)
+    compare()
+    self.assertFalse(np.array_equal(d.subtree_com64.numpy()[0, root], original_center))
+
+    # Kinematics, and deliberate writes to derived storage, are both observable inputs.
+    xipos = d.xipos64.numpy()
+    xipos[0, tip, 1] += 0.25
+    for data in (d, ref):
+      data.xipos64.assign(xipos)
+    compare()
+    d.subtree_com.fill_(wp.inf)
+    d.subtree_com64.fill_(wp.inf)
+    d.subtree_mass64.zero_()
+    compare()
 
 
 if __name__ == "__main__":
