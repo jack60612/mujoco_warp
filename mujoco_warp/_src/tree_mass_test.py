@@ -292,7 +292,7 @@ class TreeMassTest(absltest.TestCase):
         np.testing.assert_allclose(actual[world], expected, rtol=2e-6, atol=2e-6)
 
   def test_fused_levels_match_individual_levels_exactly(self):
-    """A captured level fusion preserves the exact awake factor across transitions."""
+    """Captured level fusion and sleeping rank dispatch preserve the exact factor."""
     if not wp.is_cuda_available():
       self.skipTest("CUDA articulated factor")
     with wp.ScopedDevice("cuda:0"):
@@ -306,10 +306,13 @@ class TreeMassTest(absltest.TestCase):
       d.nbody_awake.fill_(1)
       awake = np.ones((1, model.ntree), dtype=np.int32)
       tree = model.body_treeid[model.site_bodyid[model.site("b").id]]
+      rank_trees = model.dof_treeid[d._tree_mass_workspace.active.numpy()]
+      self.assertLess(len(np.unique(rank_trees)), model.ntree)
       with wp.ScopedCapture() as capture:
         mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64)
-      for asleep in (False, True, False):
-        awake[0, tree] = not asleep
+      for sleeping in ((), (tree,), rank_trees, ()):
+        awake.fill(1)
+        awake[0, list(sleeping)] = 0
         d.tree_awake.assign(awake)
         wp.capture_launch(capture.graph)
         actual = [x.numpy() for x in (d.efm_qHLD64, d.efm_qHDiagInv64, d.efm_inverse64)]
