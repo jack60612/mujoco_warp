@@ -252,6 +252,9 @@ def create_solver_context(
         "sparse_tree_mass": getattr(d, "_tree_mass_workspace", None) is not None,
       })
       if d.qacc.device.is_cuda:
+        workspace[1]["sparse_schur_count"] = wp.empty(nworld, dtype=int)
+        workspace[1]["sparse_schur_rows"] = wp.empty((nworld, capacity), dtype=int)
+        workspace[1]["sparse_schur_inverse"] = wp.empty((nworld, capacity), dtype=int)
         workspace[1]["cusolver"] = sparse_newton_cusolver.Solver(
           nworld, capacity, getattr(d, "_sparse_newton_backend", None)
         )
@@ -5935,6 +5938,46 @@ def _sparse_newton_schur(
     coeff[world, row] = value
 
 
+@wp.kernel(enable_backward=False)
+def _compact_schur_rows(
+  nefc: wp.array[int],
+  done: wp.array[bool],
+  indices: wp.array3d[int],
+  rows: wp.array2d[int],
+  inverse: wp.array2d[int],
+  count: wp.array[int],
+):
+  world, lane = wp.tid()
+  n = nefc[world]
+  if done[world] or n > rows.shape[1]:
+    if lane == 0:
+      count[world] = 0
+    return
+  base = int(0)
+  for first in range(0, n, wp.block_dim()):
+    row = first + lane
+    keep = int(0)
+    if row < n:
+      for slot in range(6):
+        if indices[world, row, slot] >= 0:
+          keep = 1
+    # With no support in W, the Schur row is an isolated unit diagonal
+    # and its transformed RHS is zero. Omit it from the auxiliary solve,
+    # not from the simulator's contact rows.
+    prefix = wp.tile_scan_inclusive(wp.tile(keep, preserve_type=True))
+    j = base + prefix[lane] - 1
+    chunk_count = prefix[wp.block_dim() - 1]
+    if row < n:
+      if keep != 0:
+        rows[world, j] = row
+        inverse[world, row] = j
+      else:
+        inverse[world, row] = -1
+    base += chunk_count
+  if lane == 0:
+    count[world] = base
+
+
 @cache_kernel
 def _sparse_newton_schur_cuda(fp64_jz: bool):
   jz_type = wp.array2d[wp.float64] if fp64_jz else wp.array2d[float]
@@ -5961,8 +6004,9 @@ def _sparse_newton_schur_cuda(fp64_jz: bool):
       int slot = tid - k * 6;
       int r = (tile_r << 4) + k;
       if (r < nefc_w) {
-        s_r_idx[k][slot] = wp::index(indices, world, r, slot);
-        s_r_w[k][slot] = static_cast<double>(wp::index(weights, world, r, slot));
+        const int source = wp::index(rows, world, r);
+        s_r_idx[k][slot] = wp::index(indices, world, source, slot);
+        s_r_w[k][slot] = static_cast<double>(wp::index(weights, world, source, slot));
       } else {
         s_r_idx[k][slot] = -1;
         s_r_w[k][slot] = 0.0;
@@ -5973,8 +6017,9 @@ def _sparse_newton_schur_cuda(fp64_jz: bool):
       int slot = t2 - k * 6;
       int c = (tile_c << 4) + k;
       if (c < nefc_w) {
-        s_c_idx[k][slot] = wp::index(indices, world, c, slot);
-        s_c_w[k][slot] = static_cast<double>(wp::index(weights, world, c, slot));
+        const int source = wp::index(rows, world, c);
+        s_c_idx[k][slot] = wp::index(indices, world, source, slot);
+        s_c_w[k][slot] = static_cast<double>(wp::index(weights, world, source, slot));
       } else {
         s_c_idx[k][slot] = -1;
         s_c_w[k][slot] = 0.0;
@@ -6022,7 +6067,7 @@ def _sparse_newton_schur_cuda(fp64_jz: bool):
 
   @wp.func_native(snippet=snippet)
   def _schur_tile_native(
-    nefc: wp.array[int], done: wp.array[bool], indices: wp.array3d[int],
+    nefc: wp.array[int], done: wp.array[bool], rows: wp.array2d[int], indices: wp.array3d[int],
     weights: wp.array3d[float], gram: wp.array3d[wp.float64], jz: jz_type,
     schur: wp.array3d[wp.float64], coeff: wp.array2d[wp.float64],
     world: int, base_tile: int, nblocks: int, cap: int,
@@ -6031,12 +6076,14 @@ def _sparse_newton_schur_cuda(fp64_jz: bool):
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
-    nefc: wp.array[int], done: wp.array[bool], indices: wp.array3d[int],
+    nefc: wp.array[int], done: wp.array[bool], rows: wp.array2d[int], indices: wp.array3d[int],
     weights: wp.array3d[float], gram: wp.array3d[wp.float64], jz: jz_type,
     nblocks: int, schur: wp.array3d[wp.float64], coeff: wp.array2d[wp.float64],
   ):
     world, base_tile, _tid = wp.tid()
-    _schur_tile_native(nefc, done, indices, weights, gram, jz, schur, coeff, world, base_tile, nblocks, schur.shape[1])
+    _schur_tile_native(
+      nefc, done, rows, indices, weights, gram, jz, schur, coeff, world, base_tile, nblocks, schur.shape[1],
+    )
 
   return kernel
 
@@ -6082,7 +6129,8 @@ def _sparse_newton_factor(
 def _sparse_newton_beta(
   nefc: wp.array[int], done: wp.array[bool], indices: wp.array3d[int], weights: wp.array3d[float],
   coeff: wp.array2d[wp.float64], row_type: wp.array2d[int], ids: wp.array2d[int],
-  contact_dim: wp.array[int], address: wp.array2d[int], stride: int, beta: wp.array2d[wp.float64],
+  contact_dim: wp.array[int], address: wp.array2d[int], stride: int, schur_inverse: wp.array2d[int],
+  compacted: bool, beta: wp.array2d[wp.float64],
 ):
   world, base_col = wp.tid()
   n = nefc[world]
@@ -6098,9 +6146,13 @@ def _sparse_newton_beta(
       first = address[contact, 0]
       last = first + contact_dim[contact]
     for row in range(first, wp.min(last, n)):
-      for slot in range(6):
-        if indices[world, row, slot] == col:
-          value += wp.float64(weights[world, row, slot]) * coeff[world, row]
+      j = row
+      if compacted:
+        j = schur_inverse[world, row]
+      if j >= 0:
+        for slot in range(6):
+          if indices[world, row, slot] == col:
+            value += wp.float64(weights[world, row, slot]) * coeff[world, j]
     beta[world, col] = value
     col += stride
 
@@ -6814,14 +6866,20 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
   max_total_tiles = max_tiles_1d * (max_tiles_1d + 1) // 2
   nblocks_schur = min(max_total_tiles, 280)
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
+  wp.launch(
+    _sparse_newton_curvature_strided, dim=(d.nworld, stride_nj, 6),
+    inputs=[d.nefc, ctx.done, d.contact.friction, d.contact.dim,
+            d.contact.efc_address, d.efc.id, d.efc.state, d.efc.D, ctx.Jaref, stride_nj],
+    outputs=[ctx.sparse_indices, ctx.sparse_weights],
+  )
+  schur_inverse = ctx.sparse_schur_inverse if cuda else None
+  if cuda:
+    wp.launch_tiled(
+      _compact_schur_rows, dim=d.nworld, inputs=[d.nefc, ctx.done, ctx.sparse_indices],
+      outputs=[ctx.sparse_schur_rows, schur_inverse, ctx.sparse_schur_count], block_dim=128,
+    )
   if cuda and d.efm_inverse64.shape[1]:
     mass64.solve_inverse64(m, d, ctx.sparse_z64, ctx.sparse_grad64, done=ctx.done)
-    wp.launch(
-      _sparse_newton_curvature_strided, dim=(d.nworld, stride_nj, 6),
-      inputs=[d.nefc, ctx.done, d.contact.friction, d.contact.dim,
-              d.contact.efc_address, d.efc.id, d.efc.state, d.efc.D, ctx.Jaref, stride_nj],
-      outputs=[ctx.sparse_indices, ctx.sparse_weights],
-    )
     wp.launch(
       _sparse_newton_jz64, dim=(d.nworld, stride_row),
       inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.sparse_z64, stride_row],
@@ -6829,14 +6887,17 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
     )
     wp.launch(
       _sparse_newton_schur_cuda(True), dim=(d.nworld, nblocks_schur, 256),
-      inputs=[d.nefc, ctx.done, ctx.sparse_indices, ctx.sparse_weights, ctx.sparse_gram, ctx.sparse_jz64, nblocks_schur],
+      inputs=[
+        ctx.sparse_schur_count, ctx.done, ctx.sparse_schur_rows, ctx.sparse_indices, ctx.sparse_weights,
+        ctx.sparse_gram, ctx.sparse_jz64, nblocks_schur,
+      ],
       outputs=[ctx.sparse_schur, ctx.sparse_coeff], block_dim=256,
     )
-    ctx.cusolver.row_solve(d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, d.overflow)
+    ctx.cusolver.row_solve(ctx.sparse_schur_count, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, d.overflow)
     wp.launch(
       _sparse_newton_beta, dim=(d.nworld, stride_row),
       inputs=[d.nefc, ctx.done, ctx.sparse_indices, ctx.sparse_weights, ctx.sparse_coeff,
-              d.efc.type, d.efc.id, d.contact.dim, d.contact.efc_address, stride_row],
+              d.efc.type, d.efc.id, d.contact.dim, d.contact.efc_address, stride_row, schur_inverse, True],
       outputs=[ctx.sparse_beta],
     )
     wp.launch(
@@ -6858,12 +6919,6 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
     return
   derivative.eff_solve_qH(m, d, ctx.Mgrad, ctx.grad, done=ctx.done)
   wp.launch(
-    _sparse_newton_curvature_strided, dim=(d.nworld, stride_nj, 6),
-    inputs=[d.nefc, ctx.done, d.contact.friction, d.contact.dim,
-            d.contact.efc_address, d.efc.id, d.efc.state, d.efc.D, ctx.Jaref, stride_nj],
-    outputs=[ctx.sparse_indices, ctx.sparse_weights],
-  )
-  wp.launch(
     _sparse_newton_jz, dim=(d.nworld, stride_row),
     inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.Mgrad, stride_row],
     outputs=[ctx.jv],
@@ -6871,7 +6926,10 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
   if cuda:
     wp.launch(
       _sparse_newton_schur_cuda(False), dim=(d.nworld, nblocks_schur, 256),
-      inputs=[d.nefc, ctx.done, ctx.sparse_indices, ctx.sparse_weights, ctx.sparse_gram, ctx.jv, nblocks_schur],
+      inputs=[
+        ctx.sparse_schur_count, ctx.done, ctx.sparse_schur_rows, ctx.sparse_indices, ctx.sparse_weights,
+        ctx.sparse_gram, ctx.jv, nblocks_schur,
+      ],
       outputs=[ctx.sparse_schur, ctx.sparse_coeff], block_dim=256,
     )
   else:
@@ -6881,13 +6939,13 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
       outputs=[ctx.sparse_schur, ctx.sparse_coeff],
     )
   if cuda:
-    ctx.cusolver.row_solve(d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, d.overflow)
+    ctx.cusolver.row_solve(ctx.sparse_schur_count, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, d.overflow)
   else:
     wp.launch(_sparse_newton_factor, dim=d.nworld, inputs=[d.nefc, ctx.done, ctx.sparse_schur, ctx.sparse_coeff, d.overflow])
   wp.launch(
     _sparse_newton_beta, dim=(d.nworld, stride_row),
     inputs=[d.nefc, ctx.done, ctx.sparse_indices, ctx.sparse_weights, ctx.sparse_coeff,
-            d.efc.type, d.efc.id, d.contact.dim, d.contact.efc_address, stride_row],
+            d.efc.type, d.efc.id, d.contact.dim, d.contact.efc_address, stride_row, schur_inverse, cuda],
     outputs=[ctx.sparse_beta],
   )
   if d.qacc.device.is_cuda:

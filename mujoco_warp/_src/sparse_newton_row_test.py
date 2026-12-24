@@ -198,6 +198,63 @@ def test_cuda_row_solve_above_2048(nrows):
     assert not np.any(overflow.numpy())
 
 
+def test_compact_cuda_schur_preserves_full_row_direction():
+  if not wp.is_cuda_available() or not wp.is_conditional_graph_supported():
+    pytest.skip("CUDA conditional graphs unavailable")
+  with wp.ScopedDevice("cuda:0"):
+    # Omit nonconsecutive rows across multiple scan tiles. Nonzero couplings
+    # in the original Gram still vanish only for rows with zero W support.
+    n = 267
+    mask = np.arange(n) % 7 != 3
+    weights_np = np.where(mask, 0.75 + np.arange(n) % 5 / 8.0, 0.0).astype(np.float32)
+    indices_np = np.full((1, n, 6), -1, dtype=np.int32)
+    indices_np[0, mask, 0] = np.arange(n, dtype=np.int32)[mask]
+    weights_full = np.zeros((1, n, 6), dtype=np.float32)
+    weights_full[0, :, 0] = weights_np
+    weights = wp.array(weights_full, dtype=float)
+    indices = wp.array(indices_np, dtype=int)
+    v = np.linspace(-0.01, 0.02, n)
+    gram_np = 1.5 * np.eye(n) + np.outer(v, v)
+    jz_np = np.linspace(0.2, 1.2, n)
+    gram = wp.array(gram_np[None], dtype=wp.float64)
+    jz = wp.array(jz_np[None], dtype=wp.float64)
+    nefc = wp.array([n], dtype=int)
+    done = wp.array([False], dtype=bool)
+    count = wp.empty(1, dtype=int)
+    rows = wp.empty((1, n), dtype=int)
+    inverse = wp.empty_like(rows)
+    h = wp.empty((1, n, n), dtype=wp.float64)
+    coeff = wp.empty((1, n), dtype=wp.float64)
+    beta = wp.empty_like(coeff)
+    row_types = wp.full((1, n), int(types.ConstraintType.EQUALITY), dtype=int)
+    overflow = wp.zeros(1, dtype=int)
+    backend = sparse_newton_cusolver.Solver(1, n)
+
+    def update():
+      wp.launch_tiled(
+        solver._compact_schur_rows, dim=1, inputs=[nefc, done, indices], outputs=[rows, inverse, count], block_dim=128,
+      )
+      wp.launch(
+        solver._sparse_newton_schur_cuda(True), dim=(1, 48, 256),
+        inputs=[count, done, rows, indices, weights, gram, jz, 48], outputs=[h, coeff], block_dim=256,
+      )
+      backend.row_solve(count, done, h, coeff, overflow)
+      wp.launch(
+        solver._sparse_newton_beta, dim=(1, n),
+        inputs=[nefc, done, indices, weights, coeff, row_types, None, None, None, n, inverse, True],
+        outputs=[beta],
+      )
+
+    update()
+    with wp.ScopedCapture() as graph:
+      update()
+    wp.capture_launch(graph.graph)
+    w = weights_np.astype(np.float64)
+    expected = w * np.linalg.solve(np.eye(n) + w[:, None] * gram_np * w[None], w * jz_np)
+    np.testing.assert_allclose(beta.numpy()[0], expected, atol=1e-12, rtol=1e-12)
+    assert not np.any(overflow.numpy())
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 def test_sparse_support_sums_duplicate_jacobian_columns(device):
   if device.startswith("cuda") and not wp.is_cuda_available():
