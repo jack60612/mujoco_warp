@@ -57,6 +57,7 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 vec_maxconpair = wp.types.vector(length=MJ_MAXCONPAIR, dtype=float)
 mat_maxconpair = wp.types.matrix(shape=(MJ_MAXCONPAIR, 3), dtype=float)
+_HFIELD_CCD_BLOCK = 256
 
 
 @wp.func
@@ -66,42 +67,6 @@ def _hfield_sphere_disjoint(size: wp.vec4, pos: wp.vec3, radius: float, margin: 
     if size[i] < pos[i] - radius - margin or -size[i] > pos[i] + radius + margin:
       return True
   return size[2] < pos[2] - radius - margin or -size[3] > pos[2] + radius + margin
-
-
-@wp.kernel(grid_stride=True)
-def _find_hfield_candidate(
-  geom_type: wp.array[int],
-  geom_dataid: wp.array2d[int],
-  geom_rbound: wp.array2d[float],
-  geom_margin: wp.array2d[float],
-  geom_gap: wp.array2d[float],
-  pair_margin: wp.array2d[float],
-  pair_gap: wp.array2d[float],
-  hfield_size: wp.array[wp.vec4],
-  geom_xpos: wp.array2d[wp.vec3],
-  geom_xquat: wp.array2d[wp.quat],
-  ncollision: wp.array[int],
-  collision_pair: wp.array[wp.vec2i],
-  collision_pairid: wp.array[wp.vec2i],
-  collision_worldid: wp.array[int],
-  candidate: wp.array[int],
-):
-  i = wp.tid()
-  if i >= ncollision[0]:
-    return
-  geoms = collision_pair[i]
-  g1, g2 = geoms[0], geoms[1]
-  if geom_type[g1] != GeomType.HFIELD:
-    return
-
-  world = collision_worldid[i]
-  size = hfield_size[geom_dataid[world % geom_dataid.shape[0], g1]]
-  mat = quat_to_mat(geom_xquat[world, g1])
-  pos = wp.transpose(mat) @ (geom_xpos[world, g2] - geom_xpos[world, g1])
-  radius = geom_rbound[world % geom_rbound.shape[0], g2]
-  margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, collision_pairid[i][0], world)
-  if not _hfield_sphere_disjoint(size, pos, radius, margin + gap):
-    wp.atomic_or(candidate, 0, 1)
 
 
 @wp.func
@@ -187,6 +152,93 @@ def _hfield_filter(
     return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
   else:
     return False, xmin, xmax, ymin, ymax, zmin, zmax
+
+
+@wp.func
+def _hfield_subgrid(
+  nrow: int, ncol: int, size: wp.vec4, xmin: float, xmax: float, ymin: float, ymax: float,
+  margin: float, gap: float,
+) -> wp.vec4i:
+  sx = 0.5 * float(ncol - 1) / size[0]
+  sy = 0.5 * float(nrow - 1) / size[1]
+  cmin = wp.max(0, int(wp.floor((xmin - margin - gap + size[0]) * sx)))
+  cmax = wp.min(ncol - 1, int(wp.ceil((xmax + margin + gap + size[0]) * sx)))
+  rmin = wp.max(0, int(wp.floor((ymin - margin - gap + size[1]) * sy)))
+  rmax = wp.min(nrow - 1, int(wp.ceil((ymax + margin + gap + size[1]) * sy)))
+  return wp.vec4i(cmin, cmax, rmin, rmax)
+
+
+@wp.kernel(grid_stride=True)
+def _find_hfield_candidate(
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  geom_rbound: wp.array2d[float],
+  geom_margin: wp.array2d[float],
+  geom_gap: wp.array2d[float],
+  pair_margin: wp.array2d[float],
+  pair_gap: wp.array2d[float],
+  mesh_vertadr: wp.array[int],
+  mesh_vertnum: wp.array[int],
+  mesh_graphadr: wp.array[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_graph: wp.array[int],
+  hfield_size: wp.array[wp.vec4],
+  hfield_nrow: wp.array[int],
+  hfield_ncol: wp.array[int],
+  hfield_adr: wp.array[int],
+  hfield_data: wp.array[float],
+  geom_xpos: wp.array2d[wp.vec3],
+  geom_xquat: wp.array2d[wp.quat],
+  ncollision: wp.array[int],
+  naccdmax: int,
+  collision_pair: wp.array[wp.vec2i],
+  collision_pairid: wp.array[wp.vec2i],
+  collision_worldid: wp.array[int],
+  candidate: wp.array[int],
+):
+  i = wp.tid()
+  if i == 0:
+    candidate[wp.static(len(GeomType))] = int(ncollision[0] <= wp.static(_HFIELD_CCD_BLOCK))
+  if i >= ncollision[0]:
+    return
+  geoms = collision_pair[i]
+  g1, g2 = geoms[0], geoms[1]
+  if geom_type[g1] != GeomType.HFIELD:
+    return
+
+  world = collision_worldid[i]
+  margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, collision_pairid[i][0], world)
+  disjoint, xmin, xmax, ymin, ymax, zmin, _ = _hfield_filter(
+    geom_type, geom_dataid, geom_size, geom_rbound, mesh_vertadr, mesh_vertnum, mesh_graphadr,
+    mesh_vert, mesh_graph, hfield_size, geom_xpos, geom_xquat, world, g1, g2, margin + gap,
+  )
+  if disjoint:
+    return
+
+  kind = geom_type[g2]
+  if ncollision[0] > naccdmax:
+    # The CCD counter is incremented before the per-prism test. Preserve the
+    # original capacity/overflow behavior whenever that counter could overflow.
+    wp.atomic_or(candidate, kind, 1)
+    return
+
+  hfield = geom_dataid[world % geom_dataid.shape[0], g1]
+  size = hfield_size[hfield]
+  nrow, ncol = hfield_nrow[hfield], hfield_ncol[hfield]
+  grid = _hfield_subgrid(nrow, ncol, size, xmin, xmax, ymin, ymax, margin, gap)
+  if grid[0] >= grid[1] or grid[2] >= grid[3]:
+    return
+  base = hfield_adr[hfield]
+  bottom = zmin - margin - gap
+  # Every top vertex of a visited triangle is in this inclusive rectangle. If
+  # they are all strictly below the original cutoff, no prism can reach CCD.
+  for row in range(grid[2], grid[3] + 1):
+    for col in range(grid[0], grid[1] + 1):
+      z = hfield_data[base + row * ncol + col] * size[2]
+      if not (z < bottom):
+        wp.atomic_or(candidate, kind, 1)
+        return
 
 
 @wp.func
@@ -479,12 +531,8 @@ def ccd_hfield_kernel_builder(
     size = hfield_size[geom1_dataid]
 
     # subgrid
-    x_scale = 0.5 * float(ncol - 1) / size[0]
-    y_scale = 0.5 * float(nrow - 1) / size[1]
-    cmin = wp.max(0, int(wp.floor((xmin - margin - gap + size[0]) * x_scale)))
-    cmax = wp.min(ncol - 1, int(wp.ceil((xmax + margin + gap + size[0]) * x_scale)))
-    rmin = wp.max(0, int(wp.floor((ymin - margin - gap + size[1]) * y_scale)))
-    rmax = wp.min(nrow - 1, int(wp.ceil((ymax + margin + gap + size[1]) * y_scale)))
+    grid = _hfield_subgrid(nrow, ncol, size, xmin, xmax, ymin, ymax, margin, gap)
+    cmin, cmax, rmin, rmax = grid[0], grid[1], grid[2], grid[3]
 
     dx = (2.0 * size[0]) / float(ncol - 1)
     dy = (2.0 * size[1]) / float(nrow - 1)
@@ -1427,7 +1475,7 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   rows = _convex_scratch_rows(m, d, collision_table, epa_iterations)
   ctx.nccd = wp.empty(len(GeomType) * (len(GeomType) + 1) // 2, dtype=int)
   if m.opt.graph_conditional and d.qpos.device.is_cuda and any(GeomType.HFIELD in pair for pair in collision_table):
-    ctx.hfield_candidate = wp.empty(1, dtype=int, device=d.qpos.device)
+    ctx.hfield_candidate = wp.empty(len(GeomType) + 1, dtype=int, device=d.qpos.device)
   ctx.epa_vert = wp.empty(shape=(rows, 10 + 2 * epa_iterations), dtype=wp.vec3)
   ctx.epa_vert_index = wp.empty(shape=(rows, 10 + 2 * epa_iterations), dtype=int)
   ctx.epa_face = wp.empty(shape=(rows, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
@@ -1488,18 +1536,16 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     d.nacon,
   ]
 
-  def heightfield_narrowphase():
-    for pair in collision_table:
-      g1, g2 = pair[0].value, pair[1].value
-      count, geomgeomid = _pair_count(g1, g2)
-      if g1 != GeomType.HFIELD or not count:
-        continue
+  filter_hfield = ctx.hfield_candidate is not None and d.qpos.device.is_capturing
+
+  def launch_heightfield(g1: int, g2: int, geomgeomid: int):
+    def run(capacity: int):
       rows = ctx.epa_vert.shape[0]
-      max_blocks = max(1, rows // 256) if d.qpos.device.is_cuda else 0
-      scratch_stride = min(d.naconmax, max_blocks * 256) if max_blocks else max(1, rows)
+      max_blocks = max(1, rows // _HFIELD_CCD_BLOCK) if d.qpos.device.is_cuda else 0
+      scratch_stride = min(capacity, max_blocks * _HFIELD_CCD_BLOCK) if max_blocks else max(1, rows)
       wp.launch(
         ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow)),
-        dim=d.naconmax,
+        dim=capacity,
         max_blocks=max_blocks,
         inputs=[
           m.opt.ccd_tolerance,
@@ -1562,7 +1608,24 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         outputs=contact_outputs + [d.overflow],
       )
 
-  if ctx.hfield_candidate is not None and d.qpos.device.is_capturing:
+    def run_candidates():
+      if d.naconmax <= _HFIELD_CCD_BLOCK:
+        run(d.naconmax)
+      else:
+        # A small broadphase list fits in one physical CCD block. Do not launch
+        # the kernel's private EPA rows for the entire contact capacity.
+        wp.capture_if(
+          ctx.hfield_candidate[-1:],
+          on_true=lambda: run(_HFIELD_CCD_BLOCK),
+          on_false=lambda: run(d.naconmax),
+        )
+
+    if filter_hfield:
+      wp.capture_if(ctx.hfield_candidate[g2 : g2 + 1], on_true=run_candidates)
+    else:
+      run(d.naconmax)
+
+  if filter_hfield:
     # This guards only discrete heightfield CCD. The speculative pass uses its
     # own swept bounds and still examines its entire broadphase input.
     ctx.hfield_candidate.zero_()
@@ -1572,24 +1635,37 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       inputs=[
         m.geom_type,
         m.geom_dataid,
+        m.geom_size,
         m.geom_rbound,
         m.geom_margin,
         m.geom_gap,
         m.pair_margin,
         m.pair_gap,
+        m.mesh_vertadr,
+        m.mesh_vertnum,
+        m.mesh_graphadr,
+        m.mesh_vert,
+        m.mesh_graph,
         m.hfield_size,
+        m.hfield_nrow,
+        m.hfield_ncol,
+        m.hfield_adr,
+        m.hfield_data,
         d.geom_xpos,
         d.geom_xquat,
         d.ncollision,
+        d.naccdmax,
         ctx.collision_pair,
         ctx.collision_pairid,
         ctx.collision_worldid,
       ],
       outputs=[ctx.hfield_candidate],
     )
-    wp.capture_if(ctx.hfield_candidate, on_true=heightfield_narrowphase)
-  else:
-    heightfield_narrowphase()
+  for pair in collision_table:
+    g1, g2 = pair[0].value, pair[1].value
+    count, geomgeomid = _pair_count(g1, g2)
+    if g1 == GeomType.HFIELD and count:
+      launch_heightfield(g1, g2, geomgeomid)
 
   # Launch non-heightfield collision kernels (no hfield args)
   for geom_pair in collision_table:
