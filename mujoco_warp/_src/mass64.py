@@ -624,6 +624,7 @@ def _inverse_forward64(masked: bool, enable_sleep: bool):
 
 def solve_inverse64(m, d, x64, y64, done=None):
   """Apply the chain-closed inverse in double precision to a float64 right-hand side."""
+  # Four independent rows per CTA; each still gets its own 32-lane reduction.
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   same_tree = bool(getattr(m, "efm_inverse_same_tree", False))
   same_tree_col = m.efm_inverse_same_tree_col if enable_sleep and not same_tree else None
@@ -631,13 +632,13 @@ def solve_inverse64(m, d, x64, y64, done=None):
     _inverse_transpose64(done is not None, enable_sleep, same_tree), dim=(m.nv, 32),
     inputs=[m.efm_inverse_colptr, m.efm_inverse_colrow, m.efm_inverse_perm,
             m.dof_treeid, d.tree_awake, same_tree_col, d.efm_inverse64, y64, d.efm_qHDiagInv64, done],
-    outputs=[d.solve_m64_rhs], block_dim=32,
+    outputs=[d.solve_m64_rhs], block_dim=128,
   )
   wp.launch(
     _inverse_forward64(done is not None, enable_sleep), dim=(m.nv, 32),
     inputs=[m.efm_qH_rowadr, m.efm_qH_rownnz, m.efm_qH_colind, m.dof_treeid,
             d.tree_awake, d.efm_inverse64, d.solve_m64_rhs, done],
-    outputs=[x64], block_dim=32,
+    outputs=[x64], block_dim=128,
   )
 
 
