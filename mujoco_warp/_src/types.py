@@ -2443,10 +2443,10 @@ class Model:
   efm_qH_act_pair: array("nefm_qH_act_pair", wp.vec3i)
   efm_qH_all_updates: array("nefm_qH_all_updates", wp.vec3i)
   efm_qH_level_offsets: array("nefm_qH_level_offsets", int)
-  efm_qH_factor_elem: array("nefm_qH_factor_elem", wp.vec4i)
-  efm_qH_factor_elem_offsets: array("nefm_qH_level_offsets", int)
+  efm_qH_factor_terms: array("nefm_qH_factor_terms", wp.vec3i)
+  efm_qH_factor_groups: array("nefm_qH_factor_groups", wp.vec2i)
+  efm_qH_factor_offsets: array("nefm_qH_level_offsets", int)
   efm_qH_level_offsets_host: tuple[int, ...]
-  efm_qH_factor_elem_offsets_host: tuple[int, ...]
   efm_inverse_groups: array("nefm_inverse_groups", wp.vec3i)
   efm_inverse_colptr: array("nefm_inverse_colptr", int)
   efm_inverse_colrow: array("nefm_inverse", int)
@@ -3032,6 +3032,8 @@ class InverseContext:
   quad_changed_count: wp.array[int]
   state_changed_count: wp.array[int]
   ls_exhausted: wp.array[bool]
+  jtdaj_chunk_start: Optional[wp.array] = None
+  jtdaj_chunk_pending: Optional[wp.array] = None
   # the full-coordinate Data, set by solve_compact (None natively)
   compact_m_full: Optional["Model"] = None
   compact_d_full: Optional["Data"] = None

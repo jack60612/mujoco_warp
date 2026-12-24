@@ -220,13 +220,11 @@ def factor_m(m, d):
 
 @cache_kernel
 def _factor_general(nv: int, nlevels: int):
-  # Deferred deterministic atomics cannot be read after an in-kernel barrier.
-  # Deterministic execution uses ordinary atomics on a single lane instead.
-  @wp.kernel(module="unique", module_options={"enable_backward": False, "deterministic": wp.DeterministicMode.NOT_GUARANTEED})
+  @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     rownnz: wp.array[int], rowadr: wp.array[int], updates: wp.array[wp.vec3i], offsets: wp.array[int],
-    elems: wp.array[wp.vec4i], elem_offsets: wp.array[int], matrix: wp.array2d[wp.float64],
-    factor: wp.array2d[wp.float64], diag: wp.array2d[wp.float64],
+    terms: wp.array[wp.vec3i], groups: wp.array[wp.vec2i], group_offsets: wp.array[int],
+    matrix: wp.array2d[wp.float64], factor: wp.array2d[wp.float64], diag: wp.array2d[wp.float64],
   ):
     w, tid = wp.tid()
     block = wp.block_dim()
@@ -235,9 +233,13 @@ def _factor_general(nv: int, nlevels: int):
     _sync()
     for level in range(wp.static(nlevels)):
       idx = wp.static(nlevels) - 1 - level
-      for adr in range(elem_offsets[idx] + tid, elem_offsets[idx + 1], block):
-        e = elems[adr]
-        wp.atomic_sub(factor[w], e[0], factor[w, e[1]] * factor[w, e[2]] / factor[w, e[3]])
+      for group in range(group_offsets[idx] + tid, group_offsets[idx + 1], block):
+        dest, begin = groups[group][0], groups[group][1]
+        value = factor[w, dest]
+        for adr in range(begin, groups[group + 1][1]):
+          term = terms[adr]
+          value -= factor[w, term[0]] * factor[w, term[1]] / factor[w, term[2]]
+        factor[w, dest] = value
       _sync()
       for adr in range(offsets[idx] + tid, offsets[idx + 1], block):
         u = updates[adr]
@@ -251,14 +253,12 @@ def _factor_general(nv: int, nlevels: int):
 def factor_general(m, d, matrix, factor, diag, prefix):
   levels = getattr(m, prefix + "level_offsets_host")
   block = m.block_dim.solve_LD_sparse_fused if matrix.device.is_cuda else 1
-  if _serial_atomics(m):
-    block = 1
   wp.launch(
     _factor_general(m.nv, len(levels) - 1), dim=(d.nworld, block),
     inputs=[getattr(m, prefix + "rownnz"), getattr(m, prefix + "rowadr"),
             getattr(m, prefix + "all_updates"), getattr(m, prefix + "level_offsets"),
-            getattr(m, prefix + "factor_elem"), getattr(m, prefix + "factor_elem_offsets"),
-            matrix, factor, diag], block_dim=block,
+            getattr(m, prefix + "factor_terms"), getattr(m, prefix + "factor_groups"),
+            getattr(m, prefix + "factor_offsets"), matrix, factor, diag], block_dim=block,
   )
 
 

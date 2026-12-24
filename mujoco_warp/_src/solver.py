@@ -68,6 +68,7 @@ def create_inverse_context(m: types.Model, d: types.Data) -> InverseContext:
   """
   nworld = d.nworld
   njmax = d.njmax
+  alloc_chunks = m.is_sparse and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
 
   return InverseContext(
     Jaref=wp.empty((nworld, njmax), dtype=float),
@@ -77,6 +78,8 @@ def create_inverse_context(m: types.Model, d: types.Data) -> InverseContext:
     quad_changed_count=wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((0,), dtype=int),
     ls_exhausted=wp.empty((0,), dtype=bool),
+    jtdaj_chunk_start=wp.empty((1,), dtype=int) if alloc_chunks else None,
+    jtdaj_chunk_pending=wp.empty((1,), dtype=int) if alloc_chunks else None,
   )
 
 
@@ -113,7 +116,9 @@ def create_solver_context(
   alloc_mgrad = alloc_cg or sparse_newton
   alloc_incremental = _use_incremental(m)
   alloc_jtdaj_chunks = (
-    alloc_h and (m.is_sparse or not dense_hessian) and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+    m.opt.solver == types.SolverType.NEWTON
+    and (m.is_sparse or not dense_hessian)
+    and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
   )
   alloc_cone_rows = alloc_h and m.opt.cone == types.ConeType.ELLIPTIC and not m.is_sparse and dense_hessian
   alloc_solve_ld_scratch = (
@@ -2436,9 +2441,10 @@ def _init_qfrc_constraint_sparse(compact: bool, dof_friction: bool):
   return kernel
 
 
-def _scatter_qfrc_blocks(compact: bool):
+def _scatter_qfrc_blocks(compact: bool, chunked: bool = False):
   """J' force over JTDAJ blocks: one thread per block column sums its rows into one atomic."""
   COMPACT = compact
+  CHUNKED = chunked
 
   @wp.func
   def scatter(
@@ -2453,6 +2459,8 @@ def _scatter_qfrc_blocks(compact: bool):
     efc_force_in: wp.array2d[float],
     dof_cdof_in: wp.array2d[int],
     njmax_in: int,
+    chunk_start_in: wp.array[int],
+    chunk_size: int,
     # In:
     worldid: int,
     tid: int,
@@ -2460,7 +2468,11 @@ def _scatter_qfrc_blocks(compact: bool):
     qfrc_constraint_out: wp.array2d[float],
   ):
     nblock = wp.min(efc_jtdaj_nblock_in[worldid], njmax_in)
-    for pass_start in range(0, nblock, wp.block_dim()):
+    start = int(0)
+    if wp.static(CHUNKED):
+      start = chunk_start_in[0]
+      nblock = wp.min(nblock, start + chunk_size)
+    for pass_start in range(start, nblock, wp.block_dim()):
       blockid = pass_start + tid
       head = int(0)
       nrow = int(0)
@@ -2518,7 +2530,7 @@ def _update_constraint_init_qfrc_constraint_blocks(
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
     module_options["deterministic_max_records"] = max_records
-  scatter = _scatter_qfrc_blocks(compact)
+  scatter = _scatter_qfrc_blocks(compact, deterministic)
 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
@@ -2533,6 +2545,8 @@ def _update_constraint_init_qfrc_constraint_blocks(
     efc_force_in: wp.array2d[float],
     dof_cdof_in: wp.array2d[int],
     njmax_in: int,
+    chunk_start_in: wp.array[int],
+    chunk_size: int,
     # In:
     state_changed_count_in: wp.array[int],
     ctx_done_in: wp.array[bool],
@@ -2558,6 +2572,8 @@ def _update_constraint_init_qfrc_constraint_blocks(
       efc_force_in,
       dof_cdof_in,
       njmax_in,
+      chunk_start_in,
+      chunk_size,
       worldid,
       tid,
       qfrc_constraint_out,
@@ -2735,6 +2751,8 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
       efc_J_in,
       efc_force_out,
       dof_cdof_in,
+      njmax_in,
+      efc_jtdaj_nblock_in,
       njmax_in,
       worldid,
       tid,
@@ -3043,28 +3061,34 @@ def _update_qfrc_constraint_blocks(m: types.Model, d: types.Data, ctx: SolverCon
     probe = _update_constraint_init_qfrc_constraint_blocks(sc, 32, 1 if det_atomics else 0, det_atomics)
     block_size, _ = wp.get_suggested_block_size(probe, device)
     block_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, device, probe, num_waves=1)))
-  # a pass gives each thread at most one block's worth of columns
-  max_records = ceil(d.njmax / block_dim) * mj.max_efc_J_rownnz if det_atomics else 0
-  wp.launch(
-    _update_constraint_init_qfrc_constraint_blocks(sc, block_dim, max_records, det_atomics),
-    dim=(d.nworld, block_dim),
-    inputs=[
-      dj.efc.jtdaj_adr,
-      dj.efc.jtdaj_nrow,
-      dj.efc.jtdaj_nblock,
-      dj.efc.J_rownnz,
-      dj.efc.J_rowadr,
-      dj.efc.J_colind,
-      dj.efc.J,
-      d.efc.force,
-      dj.dof_cdof,
-      d.njmax,
-      changed,
-      ctx.done,
-    ],
-    outputs=[d.qfrc_constraint],
-    block_dim=block_dim,
-  )
+  support = mj.max_efc_J_rownnz
+  chunk_size = d.njmax
+  if det_atomics and support:
+    waves = max(1, _JTDAJ_SCATTER_RECORD_BUDGET // (d.nworld * block_dim * support))
+    chunk_size = min(d.njmax, waves * block_dim)
+  max_records = ceil(chunk_size / block_dim) * support if det_atomics else 0
+  kernel = _update_constraint_init_qfrc_constraint_blocks(sc, block_dim, max_records, det_atomics)
+  inputs = [
+    dj.efc.jtdaj_adr,
+    dj.efc.jtdaj_nrow,
+    dj.efc.jtdaj_nblock,
+    dj.efc.J_rownnz,
+    dj.efc.J_rowadr,
+    dj.efc.J_colind,
+    dj.efc.J,
+    d.efc.force,
+    dj.dof_cdof,
+    d.njmax,
+    ctx.jtdaj_chunk_start if det_atomics else dj.efc.jtdaj_nblock,
+    chunk_size,
+    changed,
+    ctx.done,
+  ]
+  dim = (d.nworld, block_dim)
+  if det_atomics:
+    _run_jtdaj_chunks(kernel, dj.efc.jtdaj_nblock, chunk_size, dim, inputs, d.qfrc_constraint, block_dim, ctx, True)
+  else:
+    wp.launch(kernel, dim=dim, inputs=inputs, outputs=[d.qfrc_constraint], block_dim=block_dim)
 
 
 def _update_qfrc_constraint(
@@ -5041,11 +5065,11 @@ def _run_jtdaj_chunks(
   kernel: wp.Kernel,
   count: wp.array,
   chunk_size: int,
-  dim: tuple[int, int, int],
+  dim: tuple[int, ...],
   inputs: list,
   output: wp.array,
   block_dim: int,
-  ctx: SolverContext,
+  ctx: SolverContext | InverseContext,
   skip_done: bool,
 ):
   """Reuse one bounded scatter/sort workspace for every live row chunk, including graph replay."""

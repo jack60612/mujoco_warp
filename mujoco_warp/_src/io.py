@@ -818,7 +818,8 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
   colind = np.zeros(0, dtype=int)
   madr = np.zeros(0, dtype=int)
   updates = np.zeros((1, 3), dtype=int)
-  elements = np.zeros((1, 4), dtype=int)
+  terms = np.empty((0, 3), dtype=np.int32)
+  groups = []
   level_offsets, factor_offsets = [0], [0]
   keys = np.zeros(0, dtype=np.int64)
   if active:
@@ -882,13 +883,25 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
       j = np.arange(total_elem, dtype=np.int64) - np.repeat(np.cumsum(n) - n, n)
       src = np.repeat(rowadr[uk], n) + j
       dst = np.searchsorted(keys, np.repeat(ui, n).astype(np.int64) * nv + colind[src])
-      elements = np.empty((total_elem, 4), dtype=np.int32)
-      elements[:, 0] = dst
-      elements[:, 1] = src
-      elements[:, 2] = np.repeat(uadr, n)
-      elements[:, 3] = np.repeat(rowadr[uk] + rownnz[uk] - 1, n)
+      terms = np.empty((total_elem, 3), dtype=np.int32)
+      terms[:, 0] = src
+      terms[:, 1] = np.repeat(uadr, n)
+      terms[:, 2] = np.repeat(rowadr[uk] + rownnz[uk] - 1, n)
       counts = np.bincount(udepth, weights=n).astype(int)
-      factor_offsets = [0, *np.cumsum(counts[levels > 0])]
+      start = 0
+      for count in counts[levels > 0]:
+        end = start + count
+        # All sources in this level are deeper than its destinations. Assign
+        # one writer to each destination, retaining the serial update order
+        # within that destination while reordering only independent writes.
+        destinations = dst[start:end]
+        perm = np.argsort(destinations, kind="stable")
+        terms[start:end] = terms[start:end][perm]
+        ordered = destinations[perm]
+        first = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1]
+        groups.append(np.column_stack((ordered[first], first + start)).astype(np.int32))
+        factor_offsets.append(factor_offsets[-1] + len(first))
+        start = end
     level_offsets = [0, *np.cumsum(levels[levels > 0])]
   if size_only:
     size_summary = {"size": 0, "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
@@ -911,10 +924,12 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
 
   ten_adr, ten_pair = pairs(tendon_sources)
   act_adr, act_pair = pairs(actuator_sources)
+  # Sentinel end address for the last destination's term range.
+  groups.append(np.array([[-1, len(terms)]], dtype=np.int32))
   return dict(active=active, rownnz=rownnz, rowadr=rowadr, colind=colind, madr=madr,
               ten_adr=ten_adr, ten_pair=ten_pair, act_adr=act_adr, act_pair=act_pair,
               all_updates=updates, level_offsets=level_offsets,
-              factor_elem=elements, factor_elem_offsets=factor_offsets)
+              factor_terms=terms, factor_groups=np.concatenate(groups), factor_offsets=factor_offsets)
 
 
 def _efm_maxrow(mjm: mujoco.MjModel, efm: dict) -> int:
@@ -1947,11 +1962,10 @@ def put_model(
   m.efm_qH_coupled = efm["active"]
   for name in (
     "rownnz", "rowadr", "colind", "madr", "ten_adr", "ten_pair", "act_adr", "act_pair",
-    "all_updates", "level_offsets", "factor_elem", "factor_elem_offsets",
+    "all_updates", "level_offsets", "factor_terms", "factor_groups", "factor_offsets",
   ):
     setattr(m, "efm_qH_" + name, efm[name])
   m.efm_qH_level_offsets_host = tuple(int(x) for x in efm["level_offsets"])
-  m.efm_qH_factor_elem_offsets_host = tuple(int(x) for x in efm["factor_elem_offsets"])
   m.efm_qH_maxrow = _efm_maxrow(mjm, efm)
   m.efm_inverse_groups = np.zeros((0, 3), dtype=np.int32)
   m.efm_inverse_colptr = np.zeros(0, dtype=np.int32)
@@ -2588,7 +2602,8 @@ def put_model(
       "nefm_qH_act_pair": len(m.efm_qH_act_pair),
       "nefm_qH_all_updates": len(m.efm_qH_all_updates),
       "nefm_qH_level_offsets": len(m.efm_qH_level_offsets),
-      "nefm_qH_factor_elem": len(m.efm_qH_factor_elem),
+      "nefm_qH_factor_terms": len(m.efm_qH_factor_terms),
+      "nefm_qH_factor_groups": len(m.efm_qH_factor_groups),
       "nefm_inverse_groups": len(m.efm_inverse_groups),
       "nefm_inverse_colptr": len(m.efm_inverse_colptr),
       "nefm_inverse": len(m.efm_inverse_perm),

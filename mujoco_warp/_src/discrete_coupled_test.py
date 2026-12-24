@@ -412,7 +412,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
       np.testing.assert_allclose(actual[w], expected, rtol=2e-4, atol=2e-4)
 
   def test_per_level_factor(self):
-    """Both factor schedules reconstruct the full coupled metric."""
+    """The fixed-order factor reconstructs the full coupled metric in both modes."""
     _, _, m, d = test_data.fixture(xml=_xml(False), keyframe=0)
     for mode in (DeterminismType.NONE, DeterminismType.ATOMICS):
       m.opt.deterministic = mode
@@ -474,22 +474,78 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     # the per-level factorization reads the same schedule
     self.assertEqual(d.efm_qHLD64.shape[1], len(colind))
 
+  @staticmethod
+  def _serial_level_terms(layout, level):
+    rowadr, rownnz, colind = (layout[key] for key in ("rowadr", "rownnz", "colind"))
+    start, end = layout["level_offsets"][level : level + 2]
+    for i, k, ki in layout["all_updates"][start:end]:
+      for src in range(rowadr[k], ki + 1):
+        dst = rowadr[i] + np.searchsorted(colind[rowadr[i] : rowadr[i] + rownnz[i]], colind[src])
+        yield (dst, src, ki, rowadr[k] + rownnz[k] - 1)
+
   def test_deep_factor_layout_serial_oracle(self):
-    """Cross the construction chunk boundary while preserving the original update order."""
+    """The grouped schedule preserves each destination's original serial subtraction order."""
     body = "".join(f'<body><joint name="j{i}"/><geom size=".1"/>' for i in range(140)) + "</body>" * 140
     tendon = '<tendon><fixed damping="1"><joint joint="j0" coef="1"/><joint joint="j139" coef="1"/></fixed></tendon>'
     mjm = mujoco.MjModel.from_xml_string(
       f'<mujoco><option integrator="discrete"/><worldbody>{body}</worldbody>{tendon}</mujoco>'
     )
     layout = io._efm_layout(mjm)
-    rowadr, rownnz, colind = (layout[key] for key in ("rowadr", "rownnz", "colind"))
-    expected = []
-    for i, k, ki in layout["all_updates"]:
-      for src in range(rowadr[k], ki + 1):
-        dst = rowadr[i] + np.searchsorted(colind[rowadr[i] : rowadr[i] + rownnz[i]], colind[src])
-        expected.append((dst, src, ki, rowadr[k] + rownnz[k] - 1))
-    self.assertGreater(len(expected), 262144)
-    np.testing.assert_array_equal(layout["factor_elem"], expected)
+    groups = layout["factor_groups"]
+    total = 0
+    for level, (start, end) in enumerate(zip(layout["factor_offsets"], layout["factor_offsets"][1:])):
+      expected = sorted(self._serial_level_terms(layout, level), key=lambda term: term[0])
+      actual = []
+      for group in range(start, end):
+        dst, first = groups[group]
+        actual.extend((dst, *term) for term in layout["factor_terms"][first : groups[group + 1, 1]])
+      np.testing.assert_array_equal(actual, expected)
+      total += len(actual)
+    self.assertGreater(total, 262144)
+
+  def test_grouped_factor_matches_serial_and_capture(self):
+    mjm, _, m, d = test_data.fixture(xml=_xml(True), keyframe=0, nworld=3)
+    layout = io._efm_layout(mjm)
+    groups = np.diff(layout["factor_groups"][:, 1])
+    self.assertTrue(np.any(groups >= 2), "the oracle must exercise multiple updates to one matrix entry")
+    rowadr, rownnz = layout["rowadr"], layout["rownnz"]
+    diagonals = rowadr + rownnz - 1
+    # Unequal, positive definite sparse matrices using the model's coupled pattern.
+    rng = np.random.default_rng(716)
+    values = rng.uniform(-0.1, 0.1, (d.nworld, len(layout["colind"])))
+    values[:, diagonals] = rng.uniform(5, 20, (d.nworld, m.nv))
+    matrix = wp.array(values, dtype=wp.float64)
+    factor = wp.empty_like(matrix)
+    diag = wp.empty((d.nworld, m.nv), dtype=wp.float64)
+    m.opt.deterministic = DeterminismType.ALL
+
+    def serial(a):
+      result = a.copy()
+      offsets = layout["level_offsets"]
+      for level in reversed(range(len(offsets) - 1)):
+        for dst, src, ki, pivot in self._serial_level_terms(layout, level):
+          result[:, dst] -= result[:, src] * result[:, ki] / result[:, pivot]
+        for _, row, ki in layout["all_updates"][offsets[level] : offsets[level + 1]]:
+          result[:, ki] /= result[:, diagonals[row]]
+      return result, 1.0 / result[:, diagonals]
+
+    def launch():
+      mass64.factor_general(m, d, matrix, factor, diag, "efm_qH_")
+
+    launch()  # compile before capture
+    for actual, expected in zip((factor, diag), serial(values)):
+      np.testing.assert_allclose(actual.numpy(), expected, atol=1e-16, rtol=2e-14)
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as capture:
+        launch()
+      for scale in (0.5, 2.0):
+        matrix.assign(values * scale)
+        wp.capture_launch(capture.graph)
+        replayed = (factor.numpy(), diag.numpy())
+        launch()
+        for replay, eager, expected in zip(replayed, (factor.numpy(), diag.numpy()), serial(values * scale)):
+          np.testing.assert_array_equal(replay, eager)
+          np.testing.assert_allclose(replay, expected, atol=1e-16, rtol=2e-14)
 
   def test_layout_matches_m_without_couplings(self):
     """An uncoupled metric uses the native mass rows and their addresses."""

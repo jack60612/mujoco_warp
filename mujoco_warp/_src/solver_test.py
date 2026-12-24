@@ -372,6 +372,66 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(solver._jtdaj_chunk_size(worlds, njmax, 0, lanes), njmax)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "Deterministic scatter buffers require CUDA.")
+  def test_deterministic_sparse_constraint_force_chunks(self):
+    """Chunked J' force matches a row oracle, including unequal worlds in a replay."""
+    nworld, groups, support, members, chunk, block_dim = 2, 5, 4, 3, 2, 32
+    nrow = groups * members
+    rng = np.random.default_rng(93)
+    jac = rng.uniform(-1.0, 1.0, (nworld, 1, nrow * support)).astype(np.float32)
+    force = rng.uniform(-1.0, 1.0, (nworld, nrow)).astype(np.float32)
+    force[:, members:2 * members] = 0.0
+    counts = np.array([5, 3], dtype=np.int32)
+    expected = np.zeros((nworld, support), dtype=np.float32)
+    for world in range(nworld):
+      for row in range(int(counts[world]) * members):
+        expected[world] += jac[world, 0, row * support:(row + 1) * support] * force[world, row]
+
+    def arr(data, dtype):
+      return wp.array(data, dtype=dtype)
+
+    count = arr(counts, int)
+    start, pending = wp.empty(1, dtype=int), wp.empty(1, dtype=int)
+    done = wp.zeros(nworld, dtype=bool)
+    ctx = SimpleNamespace(jtdaj_chunk_start=start, jtdaj_chunk_pending=pending, done=done)
+    out = wp.zeros((nworld, support), dtype=float)
+    inputs = [
+      arr(np.tile(np.arange(groups, dtype=np.int32) * members, (nworld, 1)), int),
+      arr(np.full((nworld, groups), members, dtype=np.int32), int),
+      count,
+      arr(np.full((nworld, nrow), support, dtype=np.int32), int),
+      arr(np.tile(np.arange(nrow, dtype=np.int32) * support, (nworld, 1)), int),
+      arr(np.tile(np.arange(support, dtype=np.int32), (nworld, 1, nrow)), int),
+      arr(jac, float),
+      arr(force, float),
+      arr(np.tile(np.arange(support, dtype=np.int32), (nworld, 1)), int),
+      nrow,
+      start,
+      chunk,
+      arr(np.ones(nworld, dtype=np.int32), int),
+      done,
+    ]
+    kernel = solver._update_constraint_init_qfrc_constraint_blocks(False, block_dim, support, True)
+
+    def assemble():
+      out.zero_()
+      solver._run_jtdaj_chunks(kernel, count, chunk, (nworld, block_dim), inputs, out, block_dim, ctx, True)
+
+    assemble()
+    eager = out.numpy().copy()
+    np.testing.assert_allclose(eager, expected, rtol=1e-5, atol=1e-6)
+    assemble()
+    np.testing.assert_array_equal(out.numpy(), eager)
+    with wp.ScopedCapture() as captured:
+      assemble()
+    for _ in range(2):
+      wp.capture_launch(captured.graph)
+      np.testing.assert_array_equal(out.numpy(), eager)
+    done.assign(np.array([False, True]))
+    wp.capture_launch(captured.graph)
+    np.testing.assert_array_equal(out.numpy()[0], eager[0])
+    np.testing.assert_array_equal(out.numpy()[1], np.zeros_like(eager[1]))
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "Deterministic scatter buffers require CUDA.")
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_deterministic_sparse_jtdaj_chunks(self, cone):
     """Compare multiple chunks with the full Hessian and replay them bitwise in a graph."""
