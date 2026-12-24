@@ -744,7 +744,7 @@ class CollisionContext:
     geom_dx: per-geom step linear displacement      (nworld, ngeom)
     geom_dw: per-geom step angular displacement     (nworld, ngeom)
     geom_sweep: per-geom step surface sweep bound   (nworld, ngeom)
-    hfield_candidate: whether discrete heightfield CCD has any reachable pair (1,)
+    hfield_candidate: reachable discrete heightfield pair flags by other geom type, plus the small-list flag
     spec_pair_table: open-addressed pair hash table (table_size,)
     spec_fast_cid: compacted fast broadphase pairs  (naconmax,)
     spec_pair_state: per-pair speculative state     (naconmax,)

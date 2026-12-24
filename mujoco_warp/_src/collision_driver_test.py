@@ -1427,7 +1427,7 @@ class CollisionTest(parameterized.TestCase):
       <contact><pair geom1="floor" geom2="ball" margin=".03" gap=".04"/></contact>
     </mujoco>
     """
-    _, native, m, d = test_data.fixture(xml=xml, nconmax=32, nworld=2)
+    _, native, m, d = test_data.fixture(xml=xml, nconmax=512, nworld=2)
     m.opt.graph_conditional = True
     mjw.collision(m, d)  # Warm generated narrowphase before capturing.
     with wp.ScopedCapture() as capture:
