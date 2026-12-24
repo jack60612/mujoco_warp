@@ -323,7 +323,7 @@ class Solver:
     self.worlds = worlds
     self.capacity = capacity
     # Keep large row solves close to their actual size without constraining capacity.
-    bucket_sizes = (32, 64, 128, 256, 512, 640, 768, 832, 896, 960, 1024, 1152, 1280, 1536, 2048)
+    bucket_sizes = (32, 64, 128, 256, 320, 384, 448, 512, 640, 768, 832, 896, 960, 1024, 1152, 1280, 1536, 2048)
     self.buckets = sorted({
       min(capacity, n)
       for n in (*bucket_sizes, *range(2304, capacity, 256), capacity)
