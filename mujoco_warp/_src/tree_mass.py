@@ -711,6 +711,39 @@ def _suffix_scan(stride: int, count: int, src: wp.array3d[wp.float64], dst: wp.a
   dst[i, r, c] = v
 
 
+@wp.kernel(enable_backward=False)
+def _select_rank_updates(
+  active: wp.array[int], dof_treeid: wp.array[int], tree_awake: wp.array2d[int], needed: wp.array[int],
+):
+  _, lane = wp.tid()
+  any_awake = int(0)
+  for row in range(lane, active.shape[0], wp.block_dim()):
+    if tree_awake[0, dof_treeid[active[row]]] != 0:
+      any_awake = 1
+      break
+  count = wp.tile_max(wp.tile(any_awake))[0]
+  if lane == 0:
+    needed[0] = count
+
+
+@wp.func
+def _copy_sleeping_rank_diagonal(
+  row: int, index: int, base: wp.array2d[wp.float64], diag: wp.array2d[wp.float64], bad: wp.array[int],
+):
+  value = base[0, index]
+  valid = value > wp.float64(0.0) and wp.isfinite(value)
+  diag[0, index] = value if valid else wp.float64(1.0)
+  bad[row] = int(not valid)
+
+
+@wp.kernel(enable_backward=False)
+def _finish_sleeping_rank_diagonals(
+  active: wp.array[int], base: wp.array2d[wp.float64], diag: wp.array2d[wp.float64], bad: wp.array[int],
+):
+  row = wp.tid()
+  _copy_sleeping_rank_diagonal(row, active[row], base, diag, bad)
+
+
 @cache_kernel
 def _rank_solve(rank: int, enable_sleep: bool):
   # The shared array's size is specialized to the model's actual rank; each active
@@ -824,13 +857,7 @@ def _rank_solve(rank: int, enable_sleep: bool):
         for col in range(lane, rank, 32):
           coeff[row, col] = wp.float64(0.0)
         if lane == 0:
-          value = base[0, index]
-          if value > wp.float64(0.0) and wp.isfinite(value):
-            outdiag[0, index] = value
-            bad[row] = 0
-          else:
-            outdiag[0, index] = wp.float64(1.0)
-            bad[row] = 1
+          _copy_sleeping_rank_diagonal(row, index, base, outdiag, bad)
         return
     solve(row, na, active, rank_ptr, rank_cols, Z, sums, base, scale, coeff, outdiag, bad)
 
@@ -1005,7 +1032,8 @@ def factor(m, d, factor, diag, build_factor: bool = True):
               inputs=[m.dof_treeid, d.tree_awake, w.diagonal], outputs=[diag])
     wp.launch(_inverse_init(enable_sleep), dim=d.efm_inverse64.shape[1],
               inputs=[m.dof_treeid, d.tree_awake, w.efm_row, w.inverse_map, w.base_inverse], outputs=[d.efm_inverse64])
-    if w.rank > 0:
+
+    def _apply_rank_updates():
       wp.launch(_jacobian, dim=(m.nv, w.rank), inputs=[w.rank, enable_sleep, m.dof_treeid, d.tree_awake,
                 w.jac_map, w.source_kind, w.source_id, w.source_scale,
                 d.ten_J, d.efm_ts, w.tendon_armature, d.efm_as, d.actuator_moment, d.moment_rownnz,
@@ -1047,6 +1075,26 @@ def factor(m, d, factor, diag, build_factor: bool = True):
         wp.launch(_inverse_correct, dim=w.correction_count, inputs=[w.rank, enable_sleep, m.dof_treeid, d.tree_awake,
                   w.efm_row, w.selected, m.efm_qH_colind, w.active_index,
                   w.row_sums, w.coefficients], outputs=[d.efm_inverse64])
+
+    if w.active_count:
+      if enable_sleep and m.opt.graph_conditional:
+        # Every potential Jacobian source, and its ancestors in the base
+        # factor, is in active. If all are asleep the entire rank update is zero.
+        # Reuse the body-level predicate after its conditional has consumed it.
+        wp.launch_tiled(
+          _select_rank_updates, dim=1, inputs=[w.active, m.dof_treeid, d.tree_awake],
+          outputs=[w.few_awake], block_dim=128,
+        )
+
+        def _check_sleeping_diagonals():
+          wp.launch(
+            _finish_sleeping_rank_diagonals, dim=w.active_count, inputs=[w.active, w.diagonal],
+            outputs=[diag, w.bad_rank],
+          )
+
+        wp.capture_if(w.few_awake, on_true=_apply_rank_updates, on_false=_check_sleeping_diagonals)
+      else:
+        _apply_rank_updates()
     if build_factor:
       factor_from_inverse(m, d, factor, diag)
     wp.launch(
