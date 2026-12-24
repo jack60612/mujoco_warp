@@ -1414,6 +1414,45 @@ class CollisionTest(parameterized.TestCase):
 
     self.assertEqual(mjd.ncon > 0, d.nacon.numpy()[0] > 0, "If MJ collides, MJW should too")
 
+  def test_captured_heightfield_culling_preserves_contact_envelopes(self):
+    if not wp.get_device().is_cuda or not wp.is_conditional_graph_supported():
+      self.skipTest("CUDA conditional graphs required")
+    xml = """
+    <mujoco>
+      <asset><hfield name="terrain" nrow="5" ncol="6" size="4 2 .01 .1"/></asset>
+      <worldbody>
+        <geom name="floor" type="hfield" hfield="terrain" euler="10 12 3"/>
+        <body pos=".1 .1 1"><freejoint/><geom name="ball" type="sphere" size=".1"/></body>
+      </worldbody>
+      <contact><pair geom1="floor" geom2="ball" margin=".03" gap=".04"/></contact>
+    </mujoco>
+    """
+    _, native, m, d = test_data.fixture(xml=xml, nconmax=32, nworld=2)
+    m.opt.graph_conditional = True
+    mjw.collision(m, d)  # Warm generated narrowphase before capturing.
+    with wp.ScopedCapture() as capture:
+      mjw.collision(m, d)
+
+    pose = d.qpos.numpy()
+    rotation = native.geom_xmat[0].reshape(3, 3)
+
+    def contacts():
+      count = int(d.nacon.numpy()[0])
+      order = np.argsort(d.contact.worldid.numpy()[:count])
+      return tuple(arr.numpy()[:count][order] for arr in (d.contact.geom, d.contact.worldid, d.contact.pos,
+                                                        d.contact.dist, d.contact.frame, d.contact.includemargin))
+
+    for left, right, expected in ((1, 1, 0), (1, .145, 1), (.12, .075, 2), (1, 1, 0)):
+      pose[:, :3] = np.array([[.17, .19, left], [.17, .19, right]]) @ rotation.T
+      d.qpos.assign(pose)
+      mjw.kinematics(m, d)
+      wp.capture_launch(capture.graph)
+      actual = contacts()
+      self.assertLen(actual[0], expected)
+      mjw.collision(m, d)
+      for a, b in zip(actual, contacts(), strict=True):
+        np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8))
+
   def test_hfield_sphere_ignores_internal_seams(self):
     """Flat cell edges and diagonals must not add a lateral sphere impulse."""
     radius = 0.0389968343

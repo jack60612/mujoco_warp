@@ -744,6 +744,7 @@ class CollisionContext:
     geom_dx: per-geom step linear displacement      (nworld, ngeom)
     geom_dw: per-geom step angular displacement     (nworld, ngeom)
     geom_sweep: per-geom step surface sweep bound   (nworld, ngeom)
+    hfield_candidate: whether discrete heightfield CCD has any reachable pair (1,)
     spec_pair_table: open-addressed pair hash table (table_size,)
     spec_fast_cid: compacted fast broadphase pairs  (naconmax,)
     spec_pair_state: per-pair speculative state     (naconmax,)
@@ -764,6 +765,7 @@ class CollisionContext:
   nsdf: wp.array = None
   sdf_collisionid: wp.array = None
   nccd: wp.array = None
+  hfield_candidate: wp.array = None
   epa_vert: wp.array = None
   epa_vert_index: wp.array = None
   epa_face: wp.array = None

@@ -60,6 +60,51 @@ mat_maxconpair = wp.types.matrix(shape=(MJ_MAXCONPAIR, 3), dtype=float)
 
 
 @wp.func
+def _hfield_sphere_disjoint(size: wp.vec4, pos: wp.vec3, radius: float, margin: float) -> bool:
+  # Identical envelope in the launch predicate and in the narrowphase.
+  for i in range(2):
+    if size[i] < pos[i] - radius - margin or -size[i] > pos[i] + radius + margin:
+      return True
+  return size[2] < pos[2] - radius - margin or -size[3] > pos[2] + radius + margin
+
+
+@wp.kernel(grid_stride=True)
+def _find_hfield_candidate(
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_rbound: wp.array2d[float],
+  geom_margin: wp.array2d[float],
+  geom_gap: wp.array2d[float],
+  pair_margin: wp.array2d[float],
+  pair_gap: wp.array2d[float],
+  hfield_size: wp.array[wp.vec4],
+  geom_xpos: wp.array2d[wp.vec3],
+  geom_xquat: wp.array2d[wp.quat],
+  ncollision: wp.array[int],
+  collision_pair: wp.array[wp.vec2i],
+  collision_pairid: wp.array[wp.vec2i],
+  collision_worldid: wp.array[int],
+  candidate: wp.array[int],
+):
+  i = wp.tid()
+  if i >= ncollision[0]:
+    return
+  geoms = collision_pair[i]
+  g1, g2 = geoms[0], geoms[1]
+  if geom_type[g1] != GeomType.HFIELD:
+    return
+
+  world = collision_worldid[i]
+  size = hfield_size[geom_dataid[world % geom_dataid.shape[0], g1]]
+  mat = quat_to_mat(geom_xquat[world, g1])
+  pos = wp.transpose(mat) @ (geom_xpos[world, g2] - geom_xpos[world, g1])
+  radius = geom_rbound[world % geom_rbound.shape[0], g2]
+  margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, collision_pairid[i][0], world)
+  if not _hfield_sphere_disjoint(size, pos, radius, margin + gap):
+    wp.atomic_or(candidate, 0, 1)
+
+
+@wp.func
 def _hfield_filter(
   # Model:
   geom_type: wp.array[int],
@@ -100,16 +145,7 @@ def _hfield_filter(
   pos = mat1T @ (pos2 - pos1)
   r2 = geom_rbound[rbound_id, g2]
 
-  # box-sphere test: horizontal plane
-  for i in range(2):
-    if (size1[i] < pos[i] - r2 - margin) or (-size1[i] > pos[i] + r2 + margin):
-      return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
-
-  # box-sphere test: vertical direction
-  if size1[2] < pos[2] - r2 - margin:  # up
-    return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
-
-  if -size1[3] > pos[2] + r2 + margin:  # down
+  if _hfield_sphere_disjoint(size1, pos, r2, margin):
     return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
 
   # create geom in height field frame for support function queries
@@ -1390,6 +1426,8 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
 
   rows = _convex_scratch_rows(m, d, collision_table, epa_iterations)
   ctx.nccd = wp.empty(len(GeomType) * (len(GeomType) + 1) // 2, dtype=int)
+  if m.opt.graph_conditional and d.qpos.device.is_cuda and any(GeomType.HFIELD in pair for pair in collision_table):
+    ctx.hfield_candidate = wp.empty(1, dtype=int, device=d.qpos.device)
   ctx.epa_vert = wp.empty(shape=(rows, 10 + 2 * epa_iterations), dtype=wp.vec3)
   ctx.epa_vert_index = wp.empty(shape=(rows, 10 + 2 * epa_iterations), dtype=int)
   ctx.epa_face = wp.empty(shape=(rows, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
@@ -1450,12 +1488,12 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     d.nacon,
   ]
 
-  # Launch heightfield collision kernels (no multiccd args, 72 args total)
-  for geom_pair in collision_table:
-    g1 = geom_pair[0].value
-    g2 = geom_pair[1].value
-    count, geomgeomid = _pair_count(g1, g2)
-    if (g1 == GeomType.HFIELD or g2 == GeomType.HFIELD) and count:
+  def heightfield_narrowphase():
+    for pair in collision_table:
+      g1, g2 = pair[0].value, pair[1].value
+      count, geomgeomid = _pair_count(g1, g2)
+      if g1 != GeomType.HFIELD or not count:
+        continue
       rows = ctx.epa_vert.shape[0]
       max_blocks = max(1, rows // 256) if d.qpos.device.is_cuda else 0
       scratch_stride = min(d.naconmax, max_blocks * 256) if max_blocks else max(1, rows)
@@ -1523,6 +1561,35 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         ],
         outputs=contact_outputs + [d.overflow],
       )
+
+  if ctx.hfield_candidate is not None and d.qpos.device.is_capturing:
+    # This guards only discrete heightfield CCD. The speculative pass uses its
+    # own swept bounds and still examines its entire broadphase input.
+    ctx.hfield_candidate.zero_()
+    wp.launch(
+      _find_hfield_candidate,
+      dim=d.naconmax,
+      inputs=[
+        m.geom_type,
+        m.geom_dataid,
+        m.geom_rbound,
+        m.geom_margin,
+        m.geom_gap,
+        m.pair_margin,
+        m.pair_gap,
+        m.hfield_size,
+        d.geom_xpos,
+        d.geom_xquat,
+        d.ncollision,
+        ctx.collision_pair,
+        ctx.collision_pairid,
+        ctx.collision_worldid,
+      ],
+      outputs=[ctx.hfield_candidate],
+    )
+    wp.capture_if(ctx.hfield_candidate, on_true=heightfield_narrowphase)
+  else:
+    heightfield_narrowphase()
 
   # Launch non-heightfield collision kernels (no hfield args)
   for geom_pair in collision_table:
