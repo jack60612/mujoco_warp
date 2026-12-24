@@ -1552,10 +1552,17 @@ def _narrowphase(m: Model, d: Data, ctx: CollisionContext, incremental: bool = F
   if use_speculative and incremental:
     speculative_begin_pass(d, ctx)
 
-  # TODO(team): we should reject far-away contacts in the narrowphase instead of constraint
-  #             partitioning because we can move some pressure of the atomics
-  convex_narrowphase(m, d, ctx, convex_pairs)
-  primitive_narrowphase(m, d, ctx, primitive_pairs)
+  def rigid_contacts():
+    # TODO(team): reject far-away contacts here instead of constraint partitioning.
+    convex_narrowphase(m, d, ctx, convex_pairs)
+    primitive_narrowphase(m, d, ctx, primitive_pairs)
+
+  if m.opt.graph_conditional and m.opt.enableflags & EnableBit.SLEEP and d.qpos.device.is_capturing:
+    # Even a fully asleep scene must first check for collision wake (for example
+    # from a mocap geom). An empty broadphase result needs no rigid narrowphase.
+    wp.capture_if(d.ncollision, on_true=rigid_contacts)
+  else:
+    rigid_contacts()
 
   if m.has_sdf_geom:
     sdf_narrowphase(m, d, ctx)
