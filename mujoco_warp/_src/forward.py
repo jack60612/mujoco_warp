@@ -20,6 +20,7 @@ import warp as wp
 from mujoco_warp._src import collision_driver
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
+from mujoco_warp._src import free_tree
 from mujoco_warp._src import guarded_speculative
 from mujoco_warp._src import history
 from mujoco_warp._src import island
@@ -1480,6 +1481,9 @@ def _advance(
     ],
     outputs=[d.qpos],
   )
+
+  if m.opt.integrator == IntegratorType.DISCRETE and m.free_articulated_roots.size:
+    free_tree.project(m, d)
 
   # compute whole-flex awake mask once for rod twist transport and flex plasticity
   spring_enabled = not (m.opt.disableflags & DisableBit.SPRING)
