@@ -1524,6 +1524,7 @@ def put_model(
     m.body_fluid_ellipsoid[fluid_bodyids[valid_mass]] = True
   m.body_fluid_ellipsoid_adr = np.nonzero(m.body_fluid_ellipsoid)[0]
   body_is_free = np.zeros(mjm.nbody, dtype=bool)
+  articulated_roots = np.empty(0, dtype=int)
   has_one_jnt = mjm.body_jntnum == 1
   if np.any(has_one_jnt):
     b_indices = np.nonzero(has_one_jnt)[0]
@@ -1536,8 +1537,27 @@ def put_model(
       tree_ids = mjm.dof_treeid[dof_adrs]
       tree_dof6 = mjm.tree_dofnum[tree_ids] == 6
       body_is_free[b_free] = tree_dof6
+      articulated_roots = b_free[~tree_dof6]
   m.body_is_free = body_is_free
   m.body_freeadr = np.nonzero(m.body_is_free)[0]
+  free_body_counts = m.body_subtreenum[articulated_roots]
+  free_body_offsets = np.cumsum(free_body_counts) - free_body_counts
+  attachments = {root: [] for root in articulated_roots}
+  if attachments:
+    for eq in np.flatnonzero(np.isin(mjm.eq_type, (types.EqType.CONNECT, types.EqType.WELD))):
+      b1, b2 = int(mjm.eq_obj1id[eq]), max(0, int(mjm.eq_obj2id[eq]))
+      if mjm.eq_objtype[eq] == types.ObjType.SITE:
+        b1, b2 = int(mjm.site_bodyid[b1]), int(mjm.site_bodyid[b2])
+      r1, r2 = mjm.body_rootid[b1], mjm.body_rootid[b2]
+      if r1 != r2:
+        if r1 in attachments:
+          attachments[r1].append(eq)
+        if r2 in attachments:
+          attachments[r2].append(eq)
+  eq_counts = np.array([len(attachments[root]) for root in articulated_roots], dtype=int)
+  eq_ends = np.cumsum(eq_counts)
+  m.free_articulated_roots = np.stack((articulated_roots, free_body_offsets, eq_ends - eq_counts, eq_ends), axis=1)
+  m.free_articulated_attachments = np.array([eq for items in attachments.values() for eq in items], dtype=int)
   body_fluid_box = np.zeros(mjm.nbody, dtype=bool)
   for b in range(1, mjm.nbody):
     if not m.body_fluid_ellipsoid[b] and mjm.body_mass[b] >= types.MJ_MINVAL:
@@ -2515,6 +2535,8 @@ def put_model(
       "nbody_com_group_body": len(m.body_com_group_body),
       "nbody_com_level_offsets": len(m.body_com_level_offsets),
       "nbodyfree": sum(body_is_free),
+      "nfree_articulated_roots": len(articulated_roots),
+      "nfree_articulated_attachments": len(m.free_articulated_attachments),
       "nbody_fluid_ellipsoid": len(m.body_fluid_ellipsoid_adr),
       "nbody_fluid_box": len(m.body_fluid_box_adr),
       "njnt_limited_slide_hinge": len(m.jnt_limited_slide_hinge_adr),
@@ -3187,6 +3209,15 @@ def _init_kinematics_workspace(mjm: mujoco.MjModel, d: types.Data):
     d._kinematics_workspace = smooth._KinematicsWorkspace(mjm, d)
 
 
+def _init_free_tree_workspace(mjm: mujoco.MjModel, d: types.Data):
+  from mujoco_warp._src import free_tree
+
+  roots = mjm.jnt_bodyid[mjm.jnt_type == mujoco.mjtJoint.mjJNT_FREE]
+  trees = mjm.body_treeid[roots]
+  count = int(mjm.tree_bodynum[trees[mjm.tree_dofnum[trees] > 6]].sum())
+  d._free_tree_workspace = free_tree.Workspace(d, count) if count else None
+
+
 def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
   # A cuSOLVER handle and its private stream must be created before graph capture.
   d._tree_mass_workspace = None
@@ -3631,6 +3662,7 @@ def make_data(
 
   _init_sparse_newton_backend(mjm, d)
   _init_kinematics_workspace(mjm, d)
+  _init_free_tree_workspace(mjm, d)
   _init_speculative_workspace(mjm, d)
   _init_contact_metric_workspace(mjm, d, efm)
   warp_util.mark_batched(d)
@@ -4033,6 +4065,7 @@ def put_data(
 
   _init_sparse_newton_backend(mjm, d)
   _init_kinematics_workspace(mjm, d)
+  _init_free_tree_workspace(mjm, d)
   _init_speculative_workspace(mjm, d)
   _init_contact_metric_workspace(mjm, d, efm)
   warp_util.mark_batched(d)

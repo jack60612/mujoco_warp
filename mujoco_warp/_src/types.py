@@ -2359,6 +2359,8 @@ class Model:
   body_fluid_ellipsoid_adr: array("nbody_fluid_ellipsoid", int)
   body_fluid_box_adr: array("nbody_fluid_box", int)
   body_freeadr: array("nbodyfree", int)
+  free_articulated_roots: array("nfree_articulated_roots", wp.vec4i)
+  free_articulated_attachments: array("nfree_articulated_attachments", int)
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
   body_isdofancestor: array("nbody", "nv_pad", int)
