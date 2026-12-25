@@ -2993,10 +2993,13 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   fwd_kinematics(m, d)
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  guard_enabled = guarded_speculative.enabled(m)
+  ctx = None
 
   if m.opt.run_collision_detection:
-    if sleep_enabled:
+    if sleep_enabled or guard_enabled:
       ctx = collision_driver.prepare_collision_context(m, d)
+    if sleep_enabled:
       collision_driver.collision(m, d, ctx=ctx, sort_contacts=False)
 
       ctx.woke.zero_()
@@ -3024,7 +3027,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
       ):
         sort.contacts(d)
     else:
-      collision_driver.collision(m, d)
+      collision_driver.collision(m, d, ctx=ctx)
 
   if sleep_enabled and m.neq > 0:
     woke_eq = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
@@ -3037,8 +3040,8 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
-  if guarded_speculative.enabled(m):
-    guarded_speculative.promote(m, d)
+  if guard_enabled:
+    guarded_speculative.promote(m, d, ctx)
   constraint.make_constraint(m, d)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance

@@ -968,14 +968,16 @@ def _sap_occlusion_block_upper(
   block_upper[worldid, block] = upper
 
 
-def _ensure_speculative_motion(m: Model, d: Data, ctx: CollisionContext, incremental: bool) -> tuple[bool, wp.array, wp.array]:
+def _ensure_speculative_motion(
+  m: Model, d: Data, ctx: CollisionContext, incremental: bool, motion_ready: bool = False
+) -> tuple[bool, wp.array, wp.array]:
   """Ensure speculative context and step motion exist, returning (enabled, geom_dx, geom_sweep)."""
   if not speculative_enabled(m):
     return False, d.geom_xpos, m.geom_rbound
   initialized = ctx.geom_dx is None
   if initialized:
     prepare_speculative_context(m, d, ctx)
-  if not incremental or initialized:
+  if not motion_ready and (not incremental or initialized):
     geom_step_motion(m, d, ctx)
   return True, ctx.geom_dx, ctx.geom_sweep
 
@@ -987,6 +989,8 @@ def sap_broadphase(
   ctx: CollisionContext,
   awake_prev: Optional[wp.array] = None,
   woke: Optional[wp.array] = None,
+  *,
+  motion_ready: bool = False,
 ):
   """Runs broadphase collision detection using a sweep-and-prune (SAP) algorithm.
 
@@ -1015,7 +1019,7 @@ def sap_broadphase(
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   check_woke = incremental and (woke is not None)
   woke_in = woke if woke is not None else d.nacon
-  enable_speculative, geom_dx_in, geom_sweep_in = _ensure_speculative_motion(m, d, ctx, incremental)
+  enable_speculative, geom_dx_in, geom_sweep_in = _ensure_speculative_motion(m, d, ctx, incremental, motion_ready)
 
   if incremental and ctx.sap_sort_index is not None and ctx.sap_cumulative_sum is not None:
     # Pass 2 runs at identical geom poses as Pass 1: reuse the sorted sweep intervals directly
@@ -1408,6 +1412,8 @@ def nxn_broadphase(
   ctx: CollisionContext,
   awake_prev: Optional[wp.array] = None,
   woke: Optional[wp.array] = None,
+  *,
+  motion_ready: bool = False,
 ):
   """Runs broadphase collision detection using a brute-force N-squared approach.
 
@@ -1429,7 +1435,7 @@ def nxn_broadphase(
   awake_prev_in = awake_prev if awake_prev is not None else d.body_awake
   check_woke = incremental and (woke is not None)
   woke_in = woke if woke is not None else d.nacon
-  enable_speculative, geom_dx_in, geom_sweep_in = _ensure_speculative_motion(m, d, ctx, incremental)
+  enable_speculative, geom_dx_in, geom_sweep_in = _ensure_speculative_motion(m, d, ctx, incremental, motion_ready)
 
   kernel = _nxn_broadphase(
     m.opt.broadphase_filter,
@@ -1627,11 +1633,16 @@ def collision(
       d.contact.elem.fill_(wp.vec2i(-1, -1))
       d.contact.vert.fill_(wp.vec2i(-1, -1))
 
-  rigid_model = guarded_speculative.detection_model(m, d, ctx, incremental) if guarded_speculative.enabled(m) else m
+  guard_enabled = guarded_speculative.enabled(m)
+  rigid_model = m
+  if guard_enabled:
+    _ensure_speculative_motion(m, d_col, ctx, incremental)
+    rigid_model = guarded_speculative.detection_model(m, d, ctx, incremental)
+
   if m.opt.broadphase == BroadphaseType.NXN:
-    nxn_broadphase(rigid_model, d_col, ctx, awake_prev, woke=woke)
+    nxn_broadphase(rigid_model, d_col, ctx, awake_prev, woke=woke, motion_ready=guard_enabled)
   else:
-    sap_broadphase(rigid_model, d_col, ctx, awake_prev, woke=woke)
+    sap_broadphase(rigid_model, d_col, ctx, awake_prev, woke=woke, motion_ready=guard_enabled)
 
   _narrowphase(rigid_model, d_col, ctx, incremental=incremental)
 

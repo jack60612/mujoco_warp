@@ -21,6 +21,7 @@ import warp as wp
 
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import speculative_enabled
+from mujoco_warp._src.collision_speculative import pair_min_size
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
@@ -48,27 +49,38 @@ def _pad_detection_gap(
   timestep: wp.array[float],
   gravity: wp.array[wp.vec3],
   gap: wp.array2d[float],
-  scale: float,
+  geom_type: wp.array[int],
+  geom_aabb: wp.array3d[wp.vec3],
+  sweep: wp.array2d[float],
+  first_geom: wp.array[int],
+  second_geom: wp.array[int],
+  is_pair: bool,
   expanded: wp.array2d[float],
 ):
-  w, g = wp.tid()
-  expanded[w, g] = gap[w % gap.shape[0], g] + scale * _gravity_travel(w, timestep, gravity)
+  w, i = wp.tid()
+  aabb_id = w % geom_aabb.shape[0]
+  gravity_travel = _gravity_travel(w, timestep, gravity)
+  if is_pair:
+    g1, g2 = first_geom[i], second_geom[i]
+    limit = pair_min_size(geom_type[g1], geom_type[g2], geom_aabb[aabb_id, g1, 1], geom_aabb[aabb_id, g2, 1])
+    s1, s2 = sweep[w, g1], sweep[w, g2]
+    pad = gravity_travel
+    if s1 < limit and s2 < limit:
+      pad = wp.max(pad, s1 + s2)
+  else:
+    size = geom_aabb[aabb_id, i, 1]
+    limit = pair_min_size(geom_type[i], geom_type[i], size, size)
+    s = sweep[w, i]
+    pad = 0.5 * gravity_travel
+    if s < limit:
+      pad = wp.max(pad, s)
+  expanded[w, i] = gap[w % gap.shape[0], i] + pad
 
 
 def allocate_detection_gaps(m: Model, d: Data, ctx: CollisionContext):
-  # A common solver profile and common geom parameters need only one row.
-  worldwise = m.opt.timestep.shape[0] > 1 or m.opt.gravity.shape[0] > 1
-  ctx.spec_geom_gap = wp.empty(
-    (d.nworld if worldwise or m.geom_gap.shape[0] > 1 else 1, m.ngeom),
-    dtype=float,
-    device=d.qpos.device,
-  )
+  ctx.spec_geom_gap = wp.empty((d.nworld, m.ngeom), dtype=float, device=d.qpos.device)
   if m.npair:
-    ctx.spec_pair_gap = wp.empty(
-      (d.nworld if worldwise or m.pair_gap.shape[0] > 1 else 1, m.npair),
-      dtype=float,
-      device=d.qpos.device,
-    )
+    ctx.spec_pair_gap = wp.empty((d.nworld, m.npair), dtype=float, device=d.qpos.device)
 
 
 def detection_model(m: Model, d: Data, ctx: CollisionContext, incremental: bool) -> Model:
@@ -76,17 +88,25 @@ def detection_model(m: Model, d: Data, ctx: CollisionContext, incremental: bool)
   if ctx.spec_geom_gap is None:
     allocate_detection_gaps(m, d, ctx)
   if not incremental:
+    # Bound the backwards displacement of any witness in addition to the
+    # gravity allowance. Only the narrowphase normal can admit a guard row.
     wp.launch(
       _pad_detection_gap,
       dim=ctx.spec_geom_gap.shape,
-      inputs=[m.opt.timestep, m.opt.gravity, m.geom_gap, 0.5],
+      inputs=[
+        m.opt.timestep, m.opt.gravity, m.geom_gap, m.geom_type, m.geom_aabb, ctx.geom_sweep, m.pair_geom1,
+        m.pair_geom2, False,
+      ],
       outputs=[ctx.spec_geom_gap],
     )
     if m.npair:
       wp.launch(
         _pad_detection_gap,
         dim=ctx.spec_pair_gap.shape,
-        inputs=[m.opt.timestep, m.opt.gravity, m.pair_gap, 1.0],
+        inputs=[
+          m.opt.timestep, m.opt.gravity, m.pair_gap, m.geom_type, m.geom_aabb, ctx.geom_sweep, m.pair_geom1,
+          m.pair_geom2, True,
+        ],
         outputs=[ctx.spec_pair_gap],
       )
   return dataclasses.replace(m, geom_gap=ctx.spec_geom_gap, pair_gap=ctx.spec_pair_gap if m.npair else m.pair_gap)
@@ -102,6 +122,15 @@ def _promote_guarded_rows(
   distance: wp.array[float],
   margin: wp.array[float],
   adhesion: wp.array[float],
+  pos: wp.array[wp.vec3],
+  frame: wp.array[wp.mat33],
+  geom_xpos: wp.array2d[wp.vec3],
+  displacement: wp.array2d[wp.vec3],
+  rotation: wp.array2d[wp.vec3],
+  sweep: wp.array2d[float],
+  geom_type: wp.array[int],
+  geom_aabb: wp.array3d[wp.vec3],
+  has_motion: bool,
   contact_type: wp.array[int],
   dim: wp.array[int],
 ):
@@ -117,11 +146,26 @@ def _promote_guarded_rows(
   gap = distance[c] - margin[c]
   if gap < 0.0:
     return
-  # The stock sweep removes the in-gap points of every pair it found.
-  # Only the remaining near points can receive this acceleration allowance.
-  if gap <= _gravity_travel(worldid[c], timestep, gravity):
-    contact_type[c] = typ | ContactType.SPECULATIVE | ContactType.ACCELERATION_PREVIEW
-    dim[c] = 1
+  # The stock forward sweep has priority. For a separating pair, the
+  # end-of-step velocity can also identify a just-opened contact by tracing
+  # the witness one step backwards. Keep only the normal of that candidate:
+  # the reference cap still lets it exert no force on a noncrossing path.
+  w = worldid[c]
+  if gap > _gravity_travel(w, timestep, gravity):
+    if not has_motion:
+      return
+    g1, g2 = pair[0], pair[1]
+    aabb_id = w % geom_aabb.shape[0]
+    limit = pair_min_size(geom_type[g1], geom_type[g2], geom_aabb[aabb_id, g1, 1], geom_aabb[aabb_id, g2, 1])
+    if sweep[w, g1] >= limit or sweep[w, g2] >= limit:
+      return
+    point = pos[c]
+    u1 = displacement[w, g1] + wp.cross(rotation[w, g1], point - geom_xpos[w, g1])
+    u2 = displacement[w, g2] + wp.cross(rotation[w, g2], point - geom_xpos[w, g2])
+    if gap > wp.dot(frame[c][0], u2 - u1):
+      return
+  contact_type[c] = typ | ContactType.SPECULATIVE | ContactType.ACCELERATION_PREVIEW
+  dim[c] = 1
 
 
 @wp.kernel(enable_backward=False)
@@ -152,7 +196,8 @@ def _cap_reference(
     aref[world, row] = wp.min(aref[world, row], end_gap_limit)
 
 
-def promote(m: Model, d: Data):
+def promote(m: Model, d: Data, ctx: CollisionContext | None):
+  has_motion = ctx is not None and ctx.geom_dx is not None
   wp.launch(
     _promote_guarded_rows,
     dim=d.naconmax,
@@ -165,6 +210,15 @@ def promote(m: Model, d: Data):
       d.contact.dist,
       d.contact.includemargin,
       d.contact.adhesion,
+      d.contact.pos,
+      d.contact.frame,
+      d.geom_xpos,
+      ctx.geom_dx if has_motion else d.geom_xpos,
+      ctx.geom_dw if has_motion else d.geom_xpos,
+      ctx.geom_sweep if has_motion else m.geom_gap,
+      m.geom_type,
+      m.geom_aabb,
+      has_motion,
     ],
     outputs=[d.contact.type, d.contact.dim],
   )

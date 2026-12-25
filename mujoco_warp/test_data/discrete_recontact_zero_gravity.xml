@@ -1,0 +1,27 @@
+<mujoco model="zero-gravity spring recontact">
+  <compiler angle="radian"/>
+  <option timestep="0.002" gravity="0 0 0" integrator="discrete" cone="elliptic"
+          impratio="10" solver="Newton" iterations="500" tolerance="1e-8">
+    <flag speculative="enable"/>
+  </option>
+  <default>
+    <geom type="capsule" size="0.00291666691" condim="3" solref="0.008329769380588069 0.24634015786226285"
+          solimp="0.95 0.95 0.001 0.5 2" friction="0.23 0 0"/>
+  </default>
+  <worldbody>
+    <body name="neighbor" pos="0.115 -0.119899975 -0.00583433382">
+      <inertial pos="0 0.119899975 0" mass="0.005659110844135284"
+                diaginertia="2.71300196e-5 2.31090951e-8 2.71300196e-5"/>
+      <joint name="neighbor" axis="1 0 0" springref="0.0013570927634826953"
+             stiffness="2.538639739341142" damping="0.001382690823432927"/>
+      <geom fromto="0 0.0028578036 0 0 0.237 0"/>
+    </body>
+    <body name="twig">
+      <inertial pos="0.05998503186488637 0 0" mass="0.002933712210506201"
+                diaginertia="1.24784663e-8 3.52493771e-6 3.52493771e-6"/>
+      <joint name="twig" axis="0 -1 0" springref="-0.00032350711922923283"
+             stiffness="2.287111827345864" damping="0.00047282432312481174"/>
+      <geom fromto="0.00291666691 0 0 0.11705339681977274 0 0"/>
+    </body>
+  </worldbody>
+</mujoco>

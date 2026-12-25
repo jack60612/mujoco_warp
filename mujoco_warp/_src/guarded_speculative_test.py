@@ -59,6 +59,7 @@ class GuardedSpeculativeTest(parameterized.TestCase):
   @parameterized.named_parameters(
     ("tangential", 1.0, 0.0, 9.81, 0.0),
     ("opening", 1.0, 0.001, 9.81, 0.0),
+    ("opening_zero_gravity", 0.0, 0.01, 0.0, 0.0),
     ("closing_without_crossing", 0.0, 0.0, -9.81, 0.05 * 7.81),
   )
   def test_clear_trajectory_has_no_force(self, vx, vz, gravity, applied):
@@ -110,6 +111,32 @@ class GuardedSpeculativeTest(parameterized.TestCase):
         if i >= 750:
           peak = max(peak, float(np.linalg.norm(wd.qvel.numpy()[0])))
       self.assertLess(peak, 0.04)
+      self.assertEqual(int(wd.overflow.numpy()[0]), 0)
+
+  @parameterized.parameters("cpu", "cuda:0")
+  def test_zero_gravity_spring_recontact_settles(self, device):
+    if device == "cuda:0" and not wp.is_cuda_available():
+      self.skipTest("CUDA device required")
+    fixture = Path(__file__).parents[1] / "test_data" / "discrete_recontact_zero_gravity.xml"
+    m = mujoco.MjModel.from_xml_path(str(fixture))
+    d = mujoco.MjData(m)
+    dof = int(m.joint("twig").dofadr[0])
+    with wp.ScopedDevice(device):
+      wm, wd = _data(m, d)
+      if device == "cuda:0":
+        with wp.ScopedCapture(force_module_load=True) as cap:
+          mjw.step(wm, wd)
+      peak = 0.0
+      for i in range(250):
+        if device == "cuda:0":
+          wp.capture_launch(cap.graph)
+        else:
+          mjw.step(wm, wd)
+        if i >= 150:
+          peak = max(peak, float(abs(wd.qvel.numpy()[0, dof])) * 0.115)
+      # Without a separated guard the tip keeps moving at 20 mm/s at 83 Hz.
+      # The resting fixture may still have an ordinary compressed contact.
+      self.assertLess(peak, 0.0001)
       self.assertEqual(int(wd.overflow.numpy()[0]), 0)
 
   def test_resting_stack_keeps_weight_support(self):
