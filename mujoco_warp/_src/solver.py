@@ -7713,9 +7713,10 @@ def _solver_iteration(
 
     _update_efc_force(m, d, ctx, track_changes=True)
 
-    # The H update only needs the state changes recorded above, so it can run beside
-    # qfrc_constraint and the gradient.
-    h_stream = side_stream(d.qacc.device)
+    # A plain H update can overlap qfrc_constraint and the gradient. The
+    # chunked deterministic update inserts a CUDA while node, which must use
+    # Warp's registered capture stream, not an event-forked side stream.
+    h_stream = side_stream(d.qacc.device) if ctx.jtdaj_chunk_pending is None else None
     if h_stream is not None:
       with wp.ScopedStream(h_stream):
         _update_h_incremental(m, d, ctx)

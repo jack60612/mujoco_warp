@@ -1954,6 +1954,31 @@ class SolverTest(parameterized.TestCase):
 
     _assert_eq(d.qacc.numpy(), qacc, "qacc")
 
+  @absltest.skipIf(not wp.get_device().is_cuda, "Graph conditionals require CUDA")
+  def test_sparse_incremental_newton_nested_capture(self):
+    mjm, mjd, m, eager = test_data.fixture(
+      "humanoid/humanoid.xml",
+      keyframe=0,
+      overrides={
+        "opt.cone": ConeType.PYRAMIDAL,
+        "opt.deterministic": types.DeterminismType.ALL,
+        "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE,
+        "opt.solver": SolverType.NEWTON,
+      },
+    )
+    self.assertTrue(m.opt.graph_conditional)
+    replay = mjw.put_data(mjm, mjd)
+    mjw.solve(m, eager)
+
+    with wp.ScopedCapture() as capture:
+      mjw.solve(m, replay)
+    wp.capture_launch(capture.graph)
+
+    self.assertGreater(int(eager.solver_niter.numpy()[0]), 0)
+    np.testing.assert_array_equal(replay.qacc.numpy(), eager.qacc.numpy())
+    np.testing.assert_array_equal(replay.qfrc_constraint.numpy(), eager.qfrc_constraint.numpy())
+    np.testing.assert_array_equal(replay.solver_niter.numpy(), eager.solver_niter.numpy())
+
   @parameterized.named_parameters(
     ("max3", (3,)),
     ("max4_mixed", (3, 4)),
