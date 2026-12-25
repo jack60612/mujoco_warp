@@ -3474,8 +3474,9 @@ def make_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
-    newton_row_capacity: Sparse Newton workspace rows per world; defaults to
-                         min(njmax, 2048) when nv > 0. Exceeding it sets NEWTON_ROWS.
+    newton_row_capacity: Sparse Newton workspace rows per world. By default,
+                         use min(njmax, 4096) rows and solve in DOF space if active rows exceed it.
+                         An explicit capacity instead reports NEWTON_ROWS when exceeded.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -3498,6 +3499,7 @@ def make_data(
 
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
+  newton_row_capacity_auto = newton_row_capacity is None
   if newton_row_capacity is None:
     newton_row_capacity = min(njmax, 4096) if mjm.nv else 0
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
@@ -3614,6 +3616,7 @@ def make_data(
     "naccdmax": naccdmax,
     "njmax": njmax,
     "newton_row_capacity": newton_row_capacity,
+    "newton_row_capacity_auto": newton_row_capacity_auto,
     "nvmax": nvmax,
     "nvmax_pad": sizes["nvmax_pad"],
     "njmax_pad": sizes["njmax_pad"],
@@ -3716,8 +3719,9 @@ def put_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
-    newton_row_capacity: Sparse Newton workspace rows per world; defaults to
-                         min(njmax, 2048) when nv > 0. Exceeding it sets NEWTON_ROWS.
+    newton_row_capacity: Sparse Newton workspace rows per world. By default,
+                         use min(njmax, 4096) rows and solve in DOF space if active rows exceed it.
+                         An explicit capacity instead reports NEWTON_ROWS when exceeded.
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -3743,6 +3747,7 @@ def put_data(
 
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
+  newton_row_capacity_auto = newton_row_capacity is None
   if newton_row_capacity is None:
     newton_row_capacity = min(njmax, 4096) if mjm.nv else 0
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
@@ -3955,6 +3960,7 @@ def put_data(
     "naccdmax": naccdmax,
     "njmax": njmax,
     "newton_row_capacity": newton_row_capacity,
+    "newton_row_capacity_auto": newton_row_capacity_auto,
     "nvmax": nvmax,
     "nvmax_pad": sizes["nvmax_pad"],
     "njmax_pad": sizes["njmax_pad"],

@@ -49,6 +49,49 @@ def _model(nv):
   )
 
 
+def _wide_contact_model():
+  # Two independent slide axes per body and 24 plane contacts per body:
+  # 9,216 elliptic rows over just 256 DOFs, with real normal and friction forces.
+  geom = ''.join(
+    f'<geom type="sphere" size=".025" pos="{.035 * (j % 6)} {.035 * (j // 6)} 0"/>'
+    for j in range(24)
+  )
+  bodies = ''.join(
+    f'<body pos="{0.4 * i} 0 .023">'
+    f'<joint name="x{i}" type="slide" axis="1 0 0" damping=".1"/>'
+    f'<joint name="z{i}" type="slide" axis="0 0 1" damping=".1"/>'
+    '<inertial pos="0 0 0" mass="1" diaginertia=".02 .02 .02"/>'
+    + geom + '</body>'
+    for i in range(128)
+  )
+  mjm = mujoco.MjModel.from_xml_string(
+    '<mujoco><option timestep=".002" integrator="discrete" solver="Newton" '
+    'cone="elliptic" jacobian="sparse" iterations="500" tolerance="1e-8"/>'
+    '<worldbody><geom type="plane" size="100 100 .1"/>' + bodies + '</worldbody>'
+    '<tendon><fixed damping=".4"><joint joint="z0" coef="1"/><joint joint="z1" coef="-.7"/></fixed></tendon>'
+    '</mujoco>'
+  )
+  return mjm
+
+
+def _wide_contact_state(mjm, high):
+  qpos = mjm.qpos0.astype(np.float32)
+  if not high:
+    qpos[5::2] = 0.15
+  qvel = np.zeros(mjm.nv, dtype=np.float32)
+  qvel[::2] = 0.2
+  return qpos, qvel
+
+
+def _wide_contact_data(mjm, *, nworld=1, newton_row_capacity=None):
+  nconmax = (mjm.ngeom - 1) + 16
+  njmax = 3 * nconmax
+  return mjw.make_data(
+    mjm, nworld=nworld, nconmax=nconmax, njmax=njmax,
+    njmax_nnz=2 * njmax, newton_row_capacity=newton_row_capacity,
+  )
+
+
 def _native_forward(mjm, qvel, qpos=None):
   data = mujoco.MjData(mjm)
   if qpos is not None:
@@ -167,6 +210,58 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
     over_4096 = _model(4100)
     default_limit = mjw.make_data(over_4096, nconmax=4, njmax=4100, njmax_nnz=128)
     assert default_limit.newton_row_capacity == 4096
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_automatic_row_capacity_switches_to_dof_space(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    mjm = _wide_contact_model()
+    model = mjw.put_model(mjm)
+    if device.startswith("cuda"):
+      model.opt.deterministic = types.DeterminismType.ALL
+    data = _wide_contact_data(mjm)
+    low = _wide_contact_data(mjm, newton_row_capacity=data.newton_row_capacity)
+    high = _wide_contact_data(mjm)
+
+    def set_state(d, deep):
+      qpos, qvel = _wide_contact_state(mjm, deep)
+      d.qpos.assign(qpos[None])
+      d.qvel.assign(qvel[None])
+      d.qacc_warmstart.zero_()
+      d.qacc_constraint.zero_()
+
+    set_state(low, False)
+    mjw.forward(model, low)
+    set_state(high, True)
+    with mock.patch.object(sparse_newton_cusolver, "use_row_newton", return_value=False):
+      mjw.forward(model, high)
+    assert 0 < low.nefc.numpy()[0] < data.newton_row_capacity
+    assert high.nefc.numpy()[0] == 9216
+    assert np.any(high.qfrc_constraint.numpy() != 0)
+    assert not np.any(high.overflow.numpy())
+
+    # Warm both domains before graph capture. Replay the same graph across the
+    # threshold in both directions, rather than re-capturing after a wake/contact.
+    for deep in (False, True):
+      set_state(data, deep)
+      mjw.forward(model, data)
+    if device.startswith("cuda"):
+      with wp.ScopedCapture() as capture:
+        mjw.forward(model, data)
+
+    for deep, reference in ((False, low), (True, high), (False, low)):
+      set_state(data, deep)
+      if device.startswith("cuda"):
+        wp.capture_launch(capture.graph)
+      else:
+        mjw.forward(model, data)
+      assert not np.any(data.overflow.numpy())
+      np.testing.assert_array_equal(data.nefc.numpy(), reference.nefc.numpy())
+      np.testing.assert_array_equal(data.qacc.numpy(), reference.qacc.numpy())
+      np.testing.assert_array_equal(data.qfrc_constraint.numpy(), reference.qfrc_constraint.numpy())
+      np.testing.assert_array_equal(data.solver_niter.numpy(), reference.solver_niter.numpy())
 
 
 

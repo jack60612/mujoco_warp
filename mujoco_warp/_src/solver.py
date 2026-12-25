@@ -109,7 +109,8 @@ def create_solver_context(
   njmax = d.njmax
 
   sparse_newton = sparse_newton_cusolver.use_row_newton(m, d)
-  alloc_h = m.opt.solver == types.SolverType.NEWTON and not sparse_newton
+  select_newton_space = sparse_newton and d.newton_row_capacity_auto and njmax > d.newton_row_capacity
+  alloc_h = m.opt.solver == types.SolverType.NEWTON and (not sparse_newton or select_newton_space)
   alloc_hfactor = alloc_h and nv > types.H_ONE_TILE_MAX
   alloc_sparse_tiles = alloc_h and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
   alloc_cg = m.opt.solver == types.SolverType.CG
@@ -131,16 +132,23 @@ def create_solver_context(
     and (m.nefmdof > 0 or (m.nflexrodedge > 0 and has_passive))
   )
 
-  h = wp.empty((nworld, nv_pad, nv_pad), dtype=float) if alloc_h else wp.empty((nworld, 0, 0), dtype=float)
+  # Non-incremental Newton rebuilds H every iteration, so the blocked solve can overwrite it.
+  alias_hfactor = alloc_hfactor and inplace_cholesky and not alloc_incremental
+  if alias_hfactor and not alloc_sparse_tiles and nv_pad <= nv and not (0 < d.nvmax < nv_pad):
+    raise ValueError(f"inplace_cholesky requires an augmented padding column (nv={nv}, nv_pad={nv_pad})")
+  h_key = (nworld, nv_pad, alias_hfactor) if select_newton_space else None
+  h_workspace = getattr(d, "_newton_dof_hessian_workspace", None) if select_newton_space else None
+  if h_workspace is not None and h_workspace[0] == h_key:
+    _, h, hfactor = h_workspace
+  else:
+    h_size = nv_pad if alloc_h else 0
+    h = wp.empty((nworld, h_size, h_size), dtype=float)
+    factor_size = nv_pad if alloc_hfactor else 0
+    hfactor = h if alias_hfactor else wp.empty((nworld, factor_size, factor_size), dtype=float)
+    if h_key is not None:
+      # Like the row matrices, these are reused by consecutive solves on one Data.
+      d._newton_dof_hessian_workspace = (h_key, h, hfactor)
   if alloc_hfactor:
-    # Non-incremental Newton rebuilds the upper triangle of h every iteration,
-    # and blocked Cholesky loads each upper-triangular tile before storing U.
-    if inplace_cholesky and not alloc_incremental:
-      if not alloc_sparse_tiles and nv_pad <= nv and not (0 < d.nvmax < nv_pad):
-        raise ValueError(f"inplace_cholesky requires an augmented padding column (nv={nv}, nv_pad={nv_pad})")
-      hfactor = h
-    else:
-      hfactor = wp.empty((nworld, nv_pad, nv_pad), dtype=float)
     ntiles = nv_pad // types.TILE_SIZE_JTDAJ_DENSE
     nwords = (ntiles + 63) // 64
     # H tiles follow from M (plus coupled discrete metric terms) and sparse J;
@@ -164,7 +172,6 @@ def create_solver_context(
     h_tile_is_diag = wp.empty((nworld, ntiles), dtype=int) if alloc_sparse_tiles else None
     h_rhs_work = wp.empty((nworld, nv_pad, 1), dtype=float) if alloc_sparse_tiles else None
   else:
-    hfactor = wp.empty((nworld, 0, 0), dtype=float)
     h_tile_nz = None
     h_row_mask = None
     h_col_mask = None
@@ -211,6 +218,8 @@ def create_solver_context(
     cone_weight=wp.empty((nworld, d.njmax_pad), dtype=float) if alloc_cone_rows else None,
     cone_base=wp.empty((nworld, njmax), dtype=int) if alloc_cone_rows else None,
     nsolving=wp.empty((1,), dtype=int),
+    newton_rows_fit=wp.empty((1,), dtype=int) if select_newton_space else None,
+    newton_nonempty_rows_fit=wp.empty((1,), dtype=int) if select_newton_space else None,
     qfrc_smooth_eff=wp.zeros((nworld, nv_pad), dtype=float) if m.opt.integrator == types.IntegratorType.DISCRETE else None,
     flex_scratch=(
       passive.flex_stretch_scratch(m, d)
@@ -3098,38 +3107,52 @@ def _update_qfrc_constraint(
   m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, stable_fast: bool = False, write_grad: bool = False
 ):
   """Update qfrc_constraint from the constraint forces, and ctx.grad if write_grad."""
-  # qfrc_constraint = efc_J.T @ efc_force. Fast-path worlds with no state flips
-  # skip the rebuild; the public value is recovered after the solve.
-  changed = ctx.state_changed_count if stable_fast else d.nefc
-  sc = _sparse_compact(ctx)
   if (
     isinstance(ctx, SolverContext)
-    and not sc
+    and not _sparse_compact(ctx)
     and not stable_fast
     and not write_grad
     and d.qacc.device.is_cuda
     and sparse_newton_cusolver.use_row_newton(m, d)
   ):
-    wp.launch(
-      _sparse_newton_qfrc_warp64,
-      dim=(d.nworld, m.nv, 32),
-      inputs=[
-        d.nefc,
-        ctx.sparse_count.shape[1],
-        ctx.done,
-        d.efc.J_rownnz,
-        d.efc.J_rowadr,
-        d.efc.J_colind,
-        d.efc.J,
-        d.efc.force,
-        ctx.sparse_csc_count,
-        ctx.sparse_csc_offset,
-        ctx.sparse_csc_entries,
-      ],
-      outputs=[ctx.sparse_qfrc64, d.qfrc_constraint],
-      block_dim=128,
-    )
-    return
+    def row_force():
+      wp.launch(
+        _sparse_newton_qfrc_warp64,
+        dim=(d.nworld, m.nv, 32),
+        inputs=[
+          d.nefc,
+          ctx.sparse_count.shape[1],
+          ctx.done,
+          d.efc.J_rownnz,
+          d.efc.J_rowadr,
+          d.efc.J_colind,
+          d.efc.J,
+          d.efc.force,
+          ctx.sparse_csc_count,
+          ctx.sparse_csc_offset,
+          ctx.sparse_csc_entries,
+        ],
+        outputs=[ctx.sparse_qfrc64, d.qfrc_constraint],
+        block_dim=128,
+      )
+
+    if ctx.newton_rows_fit is None:
+      row_force()
+    else:
+      wp.capture_if(
+        ctx.newton_rows_fit, on_true=row_force, on_false=lambda: _update_qfrc_constraint_dof(m, d, ctx, False, False)
+      )
+  else:
+    _update_qfrc_constraint_dof(m, d, ctx, stable_fast, write_grad)
+
+
+def _update_qfrc_constraint_dof(
+  m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, stable_fast: bool, write_grad: bool
+):
+  # qfrc_constraint = efc_J.T @ efc_force. Fast-path worlds with no state flips
+  # skip the rebuild; the public value is recovered after the solve.
+  changed = ctx.state_changed_count if stable_fast else d.nefc
+  sc = _sparse_compact(ctx)
   if m.is_sparse or sc:
     dj = ctx.compact_d_full if sc else d
     # Newton builds JTDAJ blocks for its Hessian; they cover every row but DOF friction
@@ -6674,10 +6697,19 @@ def _sparse_newton_prepare(m: types.Model, d: types.Data, ctx: SolverContext):
         outputs=[ctx.sparse_gram],
       )
 
-  if d.nworld == 1 and m.opt.graph_conditional:
+  if ctx.newton_nonempty_rows_fit is not None:
+    wp.capture_if(ctx.newton_nonempty_rows_fit, on_true=_prepare_body)
+  elif d.nworld == 1 and m.opt.graph_conditional:
     wp.capture_if(d.nefc, on_true=_prepare_body)
   else:
     _prepare_body()
+
+
+@wp.kernel
+def _select_newton_space(nefc: wp.array[int], capacity: int, fits: wp.array[int], nonempty_fits: wp.array[int]):
+  active = nefc[0]
+  fits[0] = int(active <= capacity)
+  nonempty_fits[0] = int(0 < active and active <= capacity)
 
 
 @wp.kernel
@@ -7199,6 +7231,26 @@ def _update_gradient(
   grad: bool = True,
   nsolving: wp.array | None = None,
 ):
+  if ctx.newton_rows_fit is None:
+    row_newton = not compact and sparse_newton_cusolver.use_row_newton(m, d)
+    _update_gradient_in_space(m, d, ctx, compact, grad, nsolving, row_newton)
+  else:
+    wp.capture_if(
+      ctx.newton_rows_fit,
+      on_true=lambda: _update_gradient_in_space(m, d, ctx, compact, grad, nsolving, True),
+      on_false=lambda: _update_gradient_in_space(m, d, ctx, compact, grad, nsolving, False),
+    )
+
+
+def _update_gradient_in_space(
+  m: types.Model,
+  d: types.Data,
+  ctx: SolverContext,
+  compact: bool,
+  grad: bool,
+  nsolving: wp.array | None,
+  row_newton: bool,
+):
   # grad = Ma - qfrc_smooth - qfrc_constraint (CG iterations set it in _update_qfrc_constraint)
   if m.opt.solver == types.SolverType.CG:
     if grad:
@@ -7216,7 +7268,7 @@ def _update_gradient(
       inputs=[d.nefc, ctx.ls_remaining, ctx.done],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
-    if not compact and d.qacc.device.is_cuda and sparse_newton_cusolver.use_row_newton(m, d):
+    if row_newton and d.qacc.device.is_cuda:
       enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
       derivative.eff_mul_m64(m, d, ctx.sparse_ma64, d.qacc, skip=ctx.done)
       wp.launch_tiled(
@@ -7264,7 +7316,7 @@ def _update_gradient(
       )
 
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
-  if not compact and sparse_newton_cusolver.use_row_newton(m, d):
+  if row_newton:
     if is_discrete and (m.opt.enableflags & types.EnableBit.SLEEP):
       wp.launch(
         derivative.zero_sleeping_dofs,
@@ -7840,6 +7892,11 @@ def init_context(
   _mul_m_compact_aware(m, d, ctx, d.efc.Ma, d.qacc, ctx.done)
 
   if isinstance(ctx, SolverContext) and not compact and sparse_newton_cusolver.use_row_newton(m, d):
+    if ctx.newton_rows_fit is not None:
+      wp.launch(
+        _select_newton_space, dim=1, inputs=[d.nefc, d.newton_row_capacity],
+        outputs=[ctx.newton_rows_fit, ctx.newton_nonempty_rows_fit],
+      )
     _sparse_newton_prepare(m, d, ctx)
   _update_constraint(m, d, ctx)
 
@@ -7957,7 +8014,7 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
     nsolving.fill_(d.nworld)
   else:
     nsolving = wp.full(shape=(1,), value=d.nworld, dtype=int)
-  if not compact and sparse_newton_cusolver.use_row_newton(m, d):
+  if ctx.newton_rows_fit is None and not compact and sparse_newton_cusolver.use_row_newton(m, d):
     wp.launch(
       _sparse_newton_overflow,
       dim=d.nworld,

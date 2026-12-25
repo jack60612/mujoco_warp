@@ -2797,6 +2797,7 @@ class Data:
     naccdmax: maximum number of contacts for CCD (all worlds)
     njmax: maximum number of constraints per world
     newton_row_capacity: sparse Newton workspace rows per world
+    newton_row_capacity_auto: permits DOF-space Newton above the default row workspace size
     nvmax: capacity for compacted active DOFs per world
     nvmax_pad: nvmax rounded up to the nearest multiple of TILE_SIZE_JTDAJ_DENSE
     njmax_pad: njmax rounded up to the nearest multiple of TILE_SIZE_JTDAJ
@@ -2992,6 +2993,7 @@ class Data:
   naccdmax: int
   njmax: int
   newton_row_capacity: int
+  newton_row_capacity_auto: bool
   nvmax: int
   nvmax_pad: int
   njmax_pad: int
@@ -3080,6 +3082,9 @@ class SolverContext:
   compact_m_full: Optional["Model"] = None
   compact_d_full: Optional["Data"] = None
   nsolving: Optional[wp.array] = None
+  # Single-world automatic row/DOF selection, set from the built constraints.
+  newton_rows_fit: Optional[wp.array] = None
+  newton_nonempty_rows_fit: Optional[wp.array] = None
   qfrc_smooth_eff: Optional[wp.array] = None
   # discrete integrator effective-metric scratch built before the solver loop, which may run
   # inside wp.capture_while where memory cannot be allocated (None otherwise)
