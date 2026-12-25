@@ -156,8 +156,15 @@ def _hfield_filter(
 
 @wp.func
 def _hfield_subgrid(
-  nrow: int, ncol: int, size: wp.vec4, xmin: float, xmax: float, ymin: float, ymax: float,
-  margin: float, gap: float,
+  nrow: int,
+  ncol: int,
+  size: wp.vec4,
+  xmin: float,
+  xmax: float,
+  ymin: float,
+  ymax: float,
+  margin: float,
+  gap: float,
 ) -> wp.vec4i:
   sx = 0.5 * float(ncol - 1) / size[0]
   sy = 0.5 * float(nrow - 1) / size[1]
@@ -210,8 +217,22 @@ def _find_hfield_candidate(
   world = collision_worldid[i]
   margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, collision_pairid[i][0], world)
   disjoint, xmin, xmax, ymin, ymax, zmin, _ = _hfield_filter(
-    geom_type, geom_dataid, geom_size, geom_rbound, mesh_vertadr, mesh_vertnum, mesh_graphadr,
-    mesh_vert, mesh_graph, hfield_size, geom_xpos, geom_xquat, world, g1, g2, margin + gap,
+    geom_type,
+    geom_dataid,
+    geom_size,
+    geom_rbound,
+    mesh_vertadr,
+    mesh_vertnum,
+    mesh_graphadr,
+    mesh_vert,
+    mesh_graph,
+    hfield_size,
+    geom_xpos,
+    geom_xquat,
+    world,
+    g1,
+    g2,
+    margin + gap,
   )
   if disjoint:
     return
@@ -266,21 +287,10 @@ def _hfield_contact_on_boundary(
 
   # Only witnesses on an edge can touch another prism. Avoid the neighborhood
   # search for the common case of a contact in the interior of a triangle.
-  if (
-    wp.abs(fx) > tx
-    and wp.abs(fx - 1.0) > tx
-    and wp.abs(fy) > ty
-    and wp.abs(fy - 1.0) > ty
-    and wp.abs(fx - fy) > tx + ty
-  ):
+  if wp.abs(fx) > tx and wp.abs(fx - 1.0) > tx and wp.abs(fy) > ty and wp.abs(fy - 1.0) > ty and wp.abs(fx - fy) > tx + ty:
     return True
 
-  inside_xy = (
-    point[0] > -size[0] + tol
-    and point[0] < size[0] - tol
-    and point[1] > -size[1] + tol
-    and point[1] < size[1] - tol
-  )
+  inside_xy = point[0] > -size[0] + tol and point[0] < size[0] - tol and point[1] > -size[1] + tol and point[1] < size[1] - tol
   # Examine every top triangle incident on the witness, including all faces
   # meeting at a vertex. A separating normal cannot point into an incident face.
   for rr in range(wp.max(0, row - 1), wp.min(nrow - 1, row + 2)):
@@ -302,9 +312,7 @@ def _hfield_contact_on_boundary(
       for tri in range(2):
         if (tri == 0 and u < v - tx - ty) or (tri == 1 and u > v + tx + ty):
           continue
-        h = wp.where(
-          tri == 0, h00 + u * (h10 - h00) + v * (h11 - h10), h00 + u * (h11 - h01) + v * (h01 - h00)
-        )
+        h = wp.where(tri == 0, h00 + u * (h10 - h00) + v * (h11 - h10), h00 + u * (h11 - h01) + v * (h01 - h00))
         # Interior vertical prism walls are buried in the union; its external
         # sides and bottom are still physical collision surfaces.
         if inside_xy and point[2] > -size[3] + tol and point[2] < h - tol:
@@ -320,6 +328,28 @@ def _hfield_contact_on_boundary(
           ):
             return False
   return True
+
+
+@wp.func
+def _hfield_surface_penetration(prism: mat63, geom: Geom, geomtype: int) -> Tuple[float, wp.vec3, wp.vec3, bool]:
+  """Penetration of a convex geom through the top face of a prism.
+
+  Returns the signed distance, outward normal, contact position, and whether the
+  deepest point projects onto the face.
+  """
+  a, b, c = prism[3], prism[4], prism[5]
+  normal = wp.normalize(wp.cross(b - a, c - a))
+  if normal[2] < 0.0:
+    normal = -normal
+  deepest = support(geom, geomtype, -normal).point
+  dist = wp.dot(deepest - a, normal)
+  surface = deepest - dist * normal
+  # Signed areas in the horizontal plane agree when the point is on the face.
+  ab = (b[0] - a[0]) * (surface[1] - a[1]) - (b[1] - a[1]) * (surface[0] - a[0])
+  bc = (c[0] - b[0]) * (surface[1] - b[1]) - (c[1] - b[1]) * (surface[0] - b[0])
+  ca = (a[0] - c[0]) * (surface[1] - c[1]) - (a[1] - c[1]) * (surface[0] - c[0])
+  on_face = (ab >= 0.0 and bc >= 0.0 and ca >= 0.0) or (ab <= 0.0 and bc <= 0.0 and ca <= 0.0)
+  return dist, normal, 0.5 * (deepest + surface), on_face
 
 
 @cache_kernel
@@ -428,9 +458,7 @@ def ccd_hfield_kernel_builder(
 
     worldid = collision_worldid_in[collisionid]
     collision_pairid = collision_pairid_in[collisionid]
-    margin, gap = contact_margin_gap(
-      geom_margin, geom_gap, pair_margin, pair_gap, geoms, collision_pairid[0], worldid
-    )
+    margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, collision_pairid[0], worldid)
 
     # Heightfield bounds must include the entire candidate envelope, including
     # an explicit pair's gap rather than only the geom margins.
@@ -555,6 +583,13 @@ def ccd_hfield_kernel_builder(
     min_pos = wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL)
     min_id = int(-1)
 
+    # surface contact of a geom whose every prism witness is an internal wall
+    buried = bool(False)
+    buried_on_face = bool(False)
+    buried_dist = float(-MJ_MAXVAL)
+    buried_normal = wp.vec3(0.0)
+    buried_pos = wp.vec3(0.0)
+
     # EPA memory
     epa_vert = epa_vert_in[ccdid]
     epa_vert_index = epa_vert_index_in[ccdid]
@@ -614,11 +649,7 @@ def ccd_hfield_kernel_builder(
           prism[5, 2] = z
 
           # prism height test
-          if (
-            prism[3, 2] < zmin - margin - gap
-            and prism[4, 2] < zmin - margin - gap
-            and prism[5, 2] < zmin - margin - gap
-          ):
+          if prism[3, 2] < zmin - margin - gap and prism[4, 2] < zmin - margin - gap and prism[5, 2] < zmin - margin - gap:
             continue
 
           geom1.polyvert = prism
@@ -666,9 +697,20 @@ def ccd_hfield_kernel_builder(
             if witness_length > tolerance:
               radius = geom_rbound[worldid % geom_rbound.shape[0], g2]
               direction = witness * (radius / witness_length)
-          if not _hfield_contact_on_boundary(
-            hfield_data, adr, nrow, ncol, size, tolerance, r, c - 1, w1, direction
-          ):
+          if not _hfield_contact_on_boundary(hfield_data, adr, nrow, ncol, size, tolerance, r, c - 1, w1, direction):
+            # The shortest way out of this prism leads into its neighbor. Keep the
+            # way out through the terrain surface: with no other witness the geom
+            # is buried, and dropping the pair would let it fall through.
+            if dist < 0.0 and count == 0:
+              top_dist, top_normal, top_pos, on_face = _hfield_surface_penetration(prism, geom2, geomtype2)
+              if top_dist < 0.0 and (
+                (on_face and not buried_on_face) or (on_face == buried_on_face and top_dist > buried_dist)
+              ):
+                buried = True
+                buried_on_face = on_face
+                buried_dist = top_dist
+                buried_normal = top_normal
+                buried_pos = top_pos
             continue
 
           # cache contact information
@@ -710,7 +752,11 @@ def ccd_hfield_kernel_builder(
 
     # skip write when no prisms collide
     if count == 0:
-      return
+      if not buried:
+        return
+      min_dist = buried_dist
+      min_pos = hf_mat @ buried_pos + hf_pos
+      min_normal = hf_mat @ buried_normal
 
     # contact 0: minimum distance
     write_contact(
@@ -1456,8 +1502,14 @@ def _convex_scratch_rows(m: Model, d: Data, collision_table: list[tuple[GeomType
       )
     else:
       kernel = ccd_kernel_builder(
-        pair[0].value, pair[1].value, m.opt.ccd_iterations, epa_iterations,
-        not bool(m.opt.disableflags & DisableBit.MULTICCD), geomgeomid, m.block_dim.convex_ccd, int(m.opt.warn_overflow),
+        pair[0].value,
+        pair[1].value,
+        m.opt.ccd_iterations,
+        epa_iterations,
+        not bool(m.opt.disableflags & DisableBit.MULTICCD),
+        geomgeomid,
+        m.block_dim.convex_ccd,
+        int(m.opt.warn_overflow),
       )
     rows = min(d.naconmax, max(d.naccdmax, 256), ccd_grid_size(kernel, d.naconmax, d.qpos.device))
     # Heightfield uses 256-thread CUDA blocks. Keep the actual launch width

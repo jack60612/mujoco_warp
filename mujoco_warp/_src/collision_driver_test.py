@@ -1373,8 +1373,20 @@ class CollisionTest(parameterized.TestCase):
     def contacts():
       count = min(int(d.nacon.numpy()[0]), d.naconmax)
       fields = (
-        "dist", "pos", "frame", "includemargin", "friction", "solref", "solreffriction",
-        "solimp", "dim", "geom", "worldid", "type", "geomcollisionid", "adhesion",
+        "dist",
+        "pos",
+        "frame",
+        "includemargin",
+        "friction",
+        "solref",
+        "solreffriction",
+        "solimp",
+        "dim",
+        "geom",
+        "worldid",
+        "type",
+        "geomcollisionid",
+        "adhesion",
       )
       values = {name: getattr(d.contact, name).numpy()[:count] for name in fields}
       pos, geom, world = values["pos"], values["geom"], values["worldid"]
@@ -1439,11 +1451,13 @@ class CollisionTest(parameterized.TestCase):
     def contacts():
       count = int(d.nacon.numpy()[0])
       order = np.argsort(d.contact.worldid.numpy()[:count])
-      return tuple(arr.numpy()[:count][order] for arr in (d.contact.geom, d.contact.worldid, d.contact.pos,
-                                                        d.contact.dist, d.contact.frame, d.contact.includemargin))
+      return tuple(
+        arr.numpy()[:count][order]
+        for arr in (d.contact.geom, d.contact.worldid, d.contact.pos, d.contact.dist, d.contact.frame, d.contact.includemargin)
+      )
 
-    for left, right, expected in ((1, 1, 0), (1, .145, 1), (.12, .075, 2), (1, 1, 0)):
-      pose[:, :3] = np.array([[.17, .19, left], [.17, .19, right]]) @ rotation.T
+    for left, right, expected in ((1, 1, 0), (1, 0.145, 1), (0.12, 0.075, 2), (1, 1, 0)):
+      pose[:, :3] = np.array([[0.17, 0.19, left], [0.17, 0.19, right]]) @ rotation.T
       d.qpos.assign(pose)
       mjw.kinematics(m, d)
       wp.capture_launch(capture.graph)
@@ -1467,9 +1481,7 @@ class CollisionTest(parameterized.TestCase):
     for speculative in (False, True):
       for tilt in (0.0, 0.3):
         quat = (np.cos(tilt / 2), np.sin(tilt / 2), 0.0, 0.0)
-        rotation = np.array(
-          [[1.0, 0.0, 0.0], [0.0, np.cos(tilt), -np.sin(tilt)], [0.0, np.sin(tilt), np.cos(tilt)]]
-        )
+        rotation = np.array([[1.0, 0.0, 0.0], [0.0, np.cos(tilt), -np.sin(tilt)], [0.0, np.sin(tilt), np.cos(tilt)]])
         origin = np.array([-0.016, 0.1406908, 0.0])
         flag = "enable" if speculative else "disable"
         xml = f"""
@@ -1479,8 +1491,8 @@ class CollisionTest(parameterized.TestCase):
           </option>
           <asset><hfield name="terrain" nrow="111" ncol="112" size="5.55 5.5 .0001 .0001"/></asset>
           <worldbody>
-            <geom type="hfield" hfield="terrain" pos="{' '.join(map(str, origin))}"
-                  quat="{' '.join(map(str, quat))}"/>
+            <geom type="hfield" hfield="terrain" pos="{" ".join(map(str, origin))}"
+                  quat="{" ".join(map(str, quat))}"/>
             <body pos="4 4 .0252676">
               <freejoint/><geom type="sphere" size="{radius}" gap=".01"/>
             </body>
@@ -1509,10 +1521,10 @@ class CollisionTest(parameterized.TestCase):
   def test_hfield_convex_ignores_internal_seams(self):
     """Other convex geoms must not receive impulses from internal cell edges either."""
     for geomtype, size, z in (
-      ("capsule", ".02 .01", .025),
-      ("box", ".02 .02 .02", .015),
-      ("cylinder", ".02 .01", .005),
-      ("ellipsoid", ".02 .02 .03", .025),
+      ("capsule", ".02 .01", 0.025),
+      ("box", ".02 .02 .02", 0.015),
+      ("cylinder", ".02 .01", 0.005),
+      ("ellipsoid", ".02 .02 .03", 0.025),
     ):
       with self.subTest(geomtype=geomtype):
         xml = f"""
@@ -1538,14 +1550,63 @@ class CollisionTest(parameterized.TestCase):
         np.testing.assert_allclose(active, np.tile([0, 0, 1], (len(active), 1)), atol=2e-3)
         np.testing.assert_allclose(distances.min(), mjd.contact.dist.min(), atol=2e-6)
 
+  def test_hfield_buried_convex_keeps_surface_contact(self):
+    """A geom whose shortest exits are all internal walls is pushed out through the surface."""
+    slope = " ".join(str(col / 10) for _ in range(11) for col in range(11))
+    cases = [("capsule", ".005 .12", tilt, depth, None, (0, 0, 1)) for tilt in (5, 20, 45, 80) for depth in (0.02, 0.05, 0.15)]
+    cases += [
+      ("box", ".02 .02 .02", 30, 0.06, None, (0, 0, 1)),
+      ("cylinder", ".02 .05", 30, 0.06, None, (0, 0, 1)),
+      ("ellipsoid", ".02 .02 .06", 30, 0.06, None, (0, 0, 1)),
+      ("sphere", ".02", 0, 0.09, None, (0, 0, 1)),
+      ("capsule", ".005 .12", 20, 0.05, slope, (-0.4472136, 0, 0.8944272)),
+    ]
+    for geomtype, size, tilt, depth, elevation, normal in cases:
+      with self.subTest(geomtype=geomtype, tilt=tilt, depth=depth, sloped=elevation is not None):
+        height = 0.5 if elevation else 0.0001
+        data = f'elevation="{elevation}"' if elevation else ""
+        xml = f"""
+        <mujoco>
+          <asset><hfield name="terrain" nrow="11" ncol="11" size=".5 .5 {height} 1" {data}/></asset>
+          <worldbody>
+            <geom type="hfield" hfield="terrain"/>
+            <body pos=".016 .023 0" euler="{tilt} 0 0"><freejoint/><geom type="{geomtype}" size="{size}"/></body>
+          </worldbody>
+        </mujoco>
+        """
+        mjm = mujoco.MjModel.from_xml_string(xml)
+        mjd = mujoco.MjData(mjm)
+        mujoco.mj_forward(mjm, mjd)
+        # Lower the geom until its support along the face normal is at the requested depth.
+        normal = np.asarray(normal)
+        local = mjd.geom_xmat[1].reshape(3, 3).T @ normal
+        r = mjm.geom_size[1]
+        extent = {
+          "sphere": lambda: r[0],
+          "capsule": lambda: r[0] + r[1] * abs(local[2]),
+          "box": lambda: np.abs(local) @ r,
+          "cylinder": lambda: r[0] * np.hypot(local[0], local[1]) + r[1] * abs(local[2]),
+          "ellipsoid": lambda: np.linalg.norm(local * r),
+        }[geomtype]()
+        plane = 0.25 * normal[2] if elevation else 0.0
+        mjd.qpos[2] = (plane + extent - depth - mjd.qpos[:2] @ normal[:2]) / normal[2]
+        mujoco.mj_forward(mjm, mjd)
+        m, d = mjw.put_model(mjm), mjw.put_data(mjm, mjd, nconmax=64, njmax=256)
+        mjw.collision(m, d)
+        n = int(d.nacon.numpy()[0])
+        self.assertGreater(n, 0)
+        deepest = int(np.argmin(d.contact.dist.numpy()[:n]))
+        np.testing.assert_allclose(d.contact.dist.numpy()[deepest], -depth, atol=2e-4)
+        np.testing.assert_allclose(d.contact.frame.numpy()[deepest, 0], normal, atol=2e-3)
+
   def test_hfield_capsule_preserves_real_features(self):
     """Rejecting buried prism contacts must preserve an actual valley, ridge and outer wall."""
     cases = (
-      ("1 0 1 1 0 1 1 0 1", (0, 0, .1), ((-.4472136, 0, .8944272), (.4472136, 0, .8944272))),
-      ("0 1 0 0 1 0 0 1 0", (0, 0, .6), ((0, 0, 1),)),
-      ("0 0 0 0 0 0 0 0 0", (1.08, .2, -.05), ((1, 0, 0),)),
-      ("0 0 0 0 0 0 0 0 0", (.99, .2, -.05), ((1, 0, 0),)),
-      ("0 0 0 0 0 0 0 0 0", (.2, .1, -.2), ((0, 0, -1),)),
+      ("1 0 1 1 0 1 1 0 1", (0, 0, 0.1), ((-0.4472136, 0, 0.8944272), (0.4472136, 0, 0.8944272))),
+      ("0 1 0 0 1 0 0 1 0", (0, 0, 0.6), ((0, 0, 1),)),
+      ("0 0 0 0 0 0 0 0 0", (1.08, 0.2, -0.05), ((1, 0, 0),)),
+      ("0 0 0 0 0 0 0 0 0", (0.99, 0.2, -0.05), ((1, 0, 0),)),
+      ("0 0 0 0 0 0 0 0 0", (0.2, 0.1, -0.2), ((0, 0, -1),)),
     )
     for elevation, pos, expected in cases:
       with self.subTest(elevation=elevation, pos=pos):
@@ -1555,7 +1616,7 @@ class CollisionTest(parameterized.TestCase):
           <asset><hfield name="terrain" nrow="3" ncol="3" size="1 1 .5 .1" elevation="{elevation}"/></asset>
           <worldbody>
             <geom type="hfield" hfield="terrain"/>
-            <body pos="{' '.join(map(str, pos))}"><freejoint/><geom type="capsule" size=".1 .02"/></body>
+            <body pos="{" ".join(map(str, pos))}"><freejoint/><geom type="capsule" size=".1 .02"/></body>
           </worldbody>
         </mujoco>
         """
@@ -1572,11 +1633,11 @@ class CollisionTest(parameterized.TestCase):
   def test_hfield_sphere_preserves_real_features(self):
     """Keep contacts on a valley, ridge, sloped face, external side and underside."""
     cases = (
-      ("1 0 1 1 0 1 1 0 1", (0, 0, .08), ((-.4472136, 0, .8944272), (.4472136, 0, .8944272))),
-      ("0 1 0 0 1 0 0 1 0", (0, 0, .58), ((0, 0, 1),)),
-      ("0 .5 1 0 .5 1 0 .5 1", (.2, .1, .39), ((-.2425356, 0, .9701425),)),
-      ("0 0 0 0 0 0 0 0 0", (1.08, .2, -.05), ((1, 0, 0),)),
-      ("0 0 0 0 0 0 0 0 0", (.2, .1, -.18), ((0, 0, -1),)),
+      ("1 0 1 1 0 1 1 0 1", (0, 0, 0.08), ((-0.4472136, 0, 0.8944272), (0.4472136, 0, 0.8944272))),
+      ("0 1 0 0 1 0 0 1 0", (0, 0, 0.58), ((0, 0, 1),)),
+      ("0 .5 1 0 .5 1 0 .5 1", (0.2, 0.1, 0.39), ((-0.2425356, 0, 0.9701425),)),
+      ("0 0 0 0 0 0 0 0 0", (1.08, 0.2, -0.05), ((1, 0, 0),)),
+      ("0 0 0 0 0 0 0 0 0", (0.2, 0.1, -0.18), ((0, 0, -1),)),
     )
     for elevation, pos, expected in cases:
       with self.subTest(elevation=elevation, pos=pos):
@@ -1586,7 +1647,7 @@ class CollisionTest(parameterized.TestCase):
           <asset><hfield name="terrain" nrow="3" ncol="3" size="1 1 .5 .1" elevation="{elevation}"/></asset>
           <worldbody>
             <geom type="hfield" hfield="terrain"/>
-            <body pos="{' '.join(map(str, pos))}"><freejoint/><geom type="sphere" size=".1"/></body>
+            <body pos="{" ".join(map(str, pos))}"><freejoint/><geom type="sphere" size=".1"/></body>
           </worldbody>
         </mujoco>
         """
@@ -1606,17 +1667,15 @@ class CollisionTest(parameterized.TestCase):
     for geomtype, size in (("sphere", ".02"), ("box", ".02 .02 .02"), ("capsule", ".02 .01")):
       for explicit in (False, True):
         for margin, z, active, present in (
-          (.003, .025, False, True),
-          (.01, .025, True, True),
-          (.01, .035, False, True),
-          (.003, .035, False, False),
+          (0.003, 0.025, False, True),
+          (0.01, 0.025, True, True),
+          (0.01, 0.035, False, True),
+          (0.003, 0.035, False, False),
         ):
           with self.subTest(geomtype=geomtype, explicit=explicit, margin=margin, z=z):
             attrs = 'margin="0" gap="0"' if explicit else f'margin="{margin}" gap=".01"'
-            pair = (
-              f'<contact><pair geom1="ground" geom2="object" margin="{margin}" gap=".01"/></contact>' if explicit else ""
-            )
-            body_z = z + (.01 if geomtype == "capsule" else 0)
+            pair = f'<contact><pair geom1="ground" geom2="object" margin="{margin}" gap=".01"/></contact>' if explicit else ""
+            body_z = z + (0.01 if geomtype == "capsule" else 0)
             xml = f"""
             <mujoco>
               <option><flag speculative="enable"/></option>
@@ -1676,8 +1735,8 @@ class CollisionTest(parameterized.TestCase):
     mjw.collision(m, d)
     self.assertEqual(mjd.ncon, 2)
     self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
-    actual = {tuple(sorted(pair)) for pair in d.contact.geom.numpy()[:mjd.ncon]}
-    expected = {tuple(sorted(pair)) for pair in mjd.contact.geom[:mjd.ncon]}
+    actual = {tuple(sorted(pair)) for pair in d.contact.geom.numpy()[: mjd.ncon]}
+    expected = {tuple(sorted(pair)) for pair in mjd.contact.geom[: mjd.ncon]}
     self.assertEqual(actual, expected)
     self.assertEqual(sum(m.geom_pair_type_count), 2)
 
@@ -4069,8 +4128,7 @@ class BoxBoxTest(parameterized.TestCase):
     mjd_large = mujoco.MjData(mjm_large)
     mujoco.mj_forward(mjm_large, mjd_large)
     g0, g1, g2, g3, g4, g5, g6 = (
-      mujoco.mj_name2id(mjm_large, mujoco.mjtObj.mjOBJ_GEOM, name)
-      for name in ("g0", "g1", "g2", "g3", "g4", "g5", "g6")
+      mujoco.mj_name2id(mjm_large, mujoco.mjtObj.mjOBJ_GEOM, name) for name in ("g0", "g1", "g2", "g3", "g4", "g5", "g6")
     )
     # Exclude (g0, g3) and (g2, g5); explicit <pair geom1="g2" geom2="g5"/> must still override.
     m_large = mjw.put_model(mjm_large, geom_exclude_pairs=np.array([[g0, g3], [g2, g5]], dtype=np.int32))
