@@ -21,6 +21,7 @@ import pytest
 import warp as wp
 
 import mujoco_warp as mjw
+from mujoco_warp._src import derivative
 from mujoco_warp._src import sleep
 from mujoco_warp._src import solver
 from mujoco_warp._src import sparse_newton_cusolver
@@ -377,6 +378,84 @@ def test_sparse_support_sums_duplicate_jacobian_columns(device):
     np.testing.assert_array_equal(values.numpy()[0, 0, :3], [2.0, 3.0, 5.0])
     np.testing.assert_array_equal(counts.numpy(), [[3]])
     assert not np.any(overflow.numpy())
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_sparse_column_gather_handles_descending_and_duplicate_columns(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    rows = [np.arange(65), np.arange(64, -1, -1), [64, 0, 32, 64], [63, 32, 32, 0], [0, 3, 2]]
+    lengths = list(map(len, rows))
+    nrows, nv = len(rows), 65
+    colind = np.concatenate(rows)
+    values = np.arange(1, len(colind) + 1, dtype=np.float32)
+    weights = np.array([1, -2, 4, 8, -16], dtype=np.float64)
+    expected = np.zeros(nv, dtype=np.float32)
+    np.add.at(expected, colind, values * np.repeat(weights, lengths))
+
+    nefc = wp.array([nrows], dtype=int)
+    arrays = [
+      nefc,
+      nrows,
+      wp.array([lengths], dtype=int),
+      wp.array([np.cumsum([0, *lengths[:-1]])], dtype=int),
+      wp.array([[colind]], dtype=int),
+    ]
+    counts = wp.zeros((1, nv), dtype=int)
+    offset = wp.empty_like(counts)
+    cursor = wp.zeros_like(counts)
+    entries = wp.empty((1, len(colind)), dtype=wp.vec2i)
+    if device.startswith("cuda"):
+      wp.launch(solver._sparse_newton_csc_count_rows_cuda, (1, 2, 32), [*arrays, 2], [counts], block_dim=32)
+    else:
+      wp.launch(solver._sparse_newton_csc_count_rows, (1, nrows), arrays, [counts])
+    wp.utils.array_scan(counts[0], offset[0], False)
+    if device.startswith("cuda"):
+      wp.launch(solver._sparse_newton_csc_scatter_cuda, (1, 2, 32), [*arrays, offset, 2], [cursor, entries], block_dim=32)
+      wp.launch(
+        solver._sparse_newton_csc_sort_cuda, (1, 2, 128), [nefc, nrows, counts, offset, nv, 2], [entries], block_dim=128
+      )
+    else:
+      wp.launch(solver._sparse_newton_csc_scatter, (1, nrows), [*arrays, offset], [cursor, entries])
+      wp.launch(solver._sparse_newton_csc_sort, (1, nv), [nefc, nrows, counts, offset], [entries])
+
+    out = wp.empty((1, nv), dtype=float)
+    wp.launch(
+      solver._sparse_newton_jtb,
+      (1, nv),
+      [
+        nefc, wp.zeros(1, dtype=bool), *arrays[2:], wp.array([[values]], dtype=float),
+        wp.array([weights], dtype=wp.float64), counts, offset, entries,
+      ],
+      [out],
+    )
+    np.testing.assert_array_equal(out.numpy()[0], expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_row_metric_keeps_tendon_coupling_to_an_awake_tree(device):
+  if device.startswith("cuda") and not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+  with wp.ScopedDevice(device):
+    # Tendon 0 is wholly asleep; tendon 1 shares an awake DOF and must
+    # include the sleeping DOF in its dot product.
+    inputs = [
+      wp.array([1, 2], dtype=int),
+      wp.array([0, 1], dtype=int),
+      wp.array([0, 1, 2], dtype=int),
+      wp.array([1, 2], dtype=int),
+      wp.array([(0, -1), (1, 2)], dtype=wp.vec2i),
+      wp.array([1], dtype=int),
+      wp.array([[0, 0, 1]], dtype=int),
+      wp.array([[1.0, 2.0, 4.0]], dtype=float),
+      wp.array([[2.0, 0.5]], dtype=float),
+      wp.array([[3.0, 5.0, 7.0]], dtype=float),
+      wp.zeros(1, dtype=bool),
+    ]
+    out = wp.zeros((1, 3), dtype=wp.float64)
+    wp.launch(derivative._eff_mul_add_tendon64(True, True), (1, 2), inputs, [out])
+    np.testing.assert_array_equal(out.numpy(), [[0.0, 38.0, 76.0]])
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])

@@ -5581,29 +5581,17 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
     wp.launch(mass64._demote(False), dim=d.qHLD.shape, inputs=[None, d.qHLD64], outputs=[d.qHLD])
     wp.launch(mass64._demote(False), dim=d.qHDiagInv.shape, inputs=[None, d.qHDiagInv64], outputs=[d.qHDiagInv])
   if m.efm_qH_coupled:
+    # Each CSR entry owns its accumulation. Share long rows across lanes
+    # without changing the tendon/actuator summation within an entry.
+    lanes = 8 if d.qacc.device.is_cuda and m.efm_qH_colind.size >= 8 * m.nv else 1
     wp.launch(
-      metric64.coupled,
-      dim=(d.nworld, m.nv),
+      metric64.coupled, dim=(d.nworld, m.nv, lanes),
       inputs=[
-        m.opt.enableflags,
-        m.dof_treeid,
-        d.tree_awake,
-        m.efm_qH_rownnz,
-        m.efm_qH_rowadr,
-        m.efm_qH_colind,
-        m.efm_qH_madr,
-        m.efm_qH_ten_adr,
-        m.efm_qH_ten_pair,
-        m.efm_qH_act_adr,
-        m.efm_qH_act_pair,
-        d.ten_J,
-        d.moment_rownnz,
-        d.moment_rowadr,
-        d.moment_colind,
-        d.actuator_moment,
-        qH_eff64,
-        d.efm_ts,
-        d.efm_as,
+        lanes, m.opt.enableflags, m.dof_treeid, d.tree_awake,
+        m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, m.efm_qH_madr,
+        m.efm_qH_ten_adr, m.efm_qH_ten_pair, m.efm_qH_act_adr, m.efm_qH_act_pair,
+        d.ten_J, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
+        d.actuator_moment, qH_eff64, d.efm_ts, d.efm_as,
       ],
       outputs=[d.efm_qH64],
     )
@@ -5699,12 +5687,16 @@ def _eff_mul_diag64(check_skip: bool):
 
 
 @cache_kernel
-def _eff_mul_add_tendon64(check_skip: bool):
+def _eff_mul_add_tendon64(check_skip: bool, enable_sleep: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
+    tendon_treenum: wp.array[int],
+    tendon_treeid: wp.array[wp.vec2i],
+    ntree_awake: wp.array[int],
+    tree_awake: wp.array2d[int],
     ten_J_in: wp.array2d[float],
     efm_ts_in: wp.array2d[float],
     vec_in: wp.array2d[float],
@@ -5718,6 +5710,18 @@ def _eff_mul_add_tendon64(check_skip: bool):
     s = wp.float64(efm_ts_in[worldid, t])
     if s == wp.float64(0.0):
       return
+    if wp.static(enable_sleep):
+      if ntree_awake[worldid] < tree_awake.shape[1]:
+        # The row-Newton gradient discards sleeping DOFs. If a tendon also
+        # reaches an awake tree, keep its entire dot product in the same order.
+        treenum = tendon_treenum[t]
+        if treenum == 1:
+          if tree_awake[worldid, tendon_treeid[t][0]] == 0:
+            return
+        elif treenum == 2:
+          ids = tendon_treeid[t]
+          if tree_awake[worldid, ids[0]] == 0 and tree_awake[worldid, ids[1]] == 0:
+            return
     rowadr = ten_J_rowadr[t]
     rownnz = ten_J_rownnz[t]
     dot = wp.float64(0.0)
@@ -5777,7 +5781,7 @@ def eff_mul_m64(
   vec: wp.array2d[float],
   skip: Optional[wp.array] = None,
 ):
-  """Double-precision M_hat @ vec for the row-Newton discrete path (nflex=0, nefmK=0)."""
+  """Double-precision M_hat @ vec on awake rows for discrete row-Newton (nflex=0, nefmK=0)."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   support.mul_m64(m, d, res64, vec, skip=skip, skip_sleeping=enable_sleep)
   check_skip = skip is not None
@@ -5790,9 +5794,12 @@ def eff_mul_m64(
   )
   if m.ntendon > 0:
     wp.launch(
-      _eff_mul_add_tendon64(check_skip),
+      _eff_mul_add_tendon64(check_skip, enable_sleep),
       dim=(d.nworld, m.ntendon),
-      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J, d.efm_ts, vec, skip_arr],
+      inputs=[
+        m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, m.tendon_treenum, m.tendon_treeid,
+        d.ntree_awake, d.tree_awake, d.ten_J, d.efm_ts, vec, skip_arr,
+      ],
       outputs=[res64],
     )
   if m.nactuator > 0:

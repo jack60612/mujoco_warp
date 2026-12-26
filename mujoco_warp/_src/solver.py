@@ -5486,66 +5486,54 @@ def _sparse_newton_inverse_mul(smem_cols: int, normal_only: bool = False, sleep:
     }}
     int nnz = wp::index(rownnz, world, row);
     int adr = wp::index(rowadr, world, row);
+    // Only lane zero builds the ordered closure. Publish it once, after all
+    // columns have been inserted, instead of synchronizing for every DOF.
     if (lane == 0) {{
-      sh_count = 0;
-      sh_err = 0;
-    }}
-    __syncwarp();
-    if (nnz > 0) {{
-      for (int jj = nnz - 1; jj >= 0; --jj) {{
+      int count = 0;
+      int err = 0;
+      for (int jj = nnz - 1; jj >= 0 && !err; --jj) {{
         int dof = wp::index(colind, world, 0, adr + jj);
         if ({int(normal_only and sleep)} && wp::index(awake, world, wp::index(treeid, dof)) == 0) continue;
-        if (lane == 0) {{
-          int count = sh_count;
-          int lo = 0, hi = count;
-          while (lo < hi) {{
-            int mid = (lo + hi) >> 1;
-            if (s_cols[mid] < dof) lo = mid + 1;
-            else hi = mid;
-          }}
-          if (lo >= count || s_cols[lo] != dof) {{
-            if (count == 0) {{
-              int start = wp::index(factor_adr, dof);
-              int fnz = wp::index(factor_nnz, dof);
-              if (fnz > max_cols) {{
-                sh_err = 1;
-              }} else {{
-                for (int p = 0; p < fnz; ++p) {{
-                  s_cols[p] = wp::index(factor_col, start + p);
-                }}
-                sh_count = fnz;
-              }}
-            }} else {{
-              int cur = dof;
-              while (cur >= 0) {{
-                int c_lo = 0, c_hi = count;
-                while (c_lo < c_hi) {{
-                  int mid = (c_lo + c_hi) >> 1;
-                  if (s_cols[mid] < cur) c_lo = mid + 1;
-                  else c_hi = mid;
-                }}
-                if (c_lo < count && s_cols[c_lo] == cur) break;
-                if (count >= max_cols) {{
-                  sh_err = 1;
-                  break;
-                }}
-                for (int k = count; k > c_lo; --k) {{
-                  s_cols[k] = s_cols[k - 1];
-                }}
-                s_cols[c_lo] = cur;
-                ++count;
-                int start = wp::index(factor_adr, cur);
-                int fnz = wp::index(factor_nnz, cur);
-                cur = (fnz > 1) ? wp::index(factor_col, start + fnz - 2) : -1;
-              }}
-              sh_count = count;
+        if (count == 0) {{
+          int start = wp::index(factor_adr, dof);
+          int fnz = wp::index(factor_nnz, dof);
+          if (fnz > max_cols) {{
+            err = 1;
+          }} else {{
+            for (int p = 0; p < fnz; ++p) {{
+              s_cols[p] = wp::index(factor_col, start + p);
             }}
+            count = fnz;
+          }}
+        }} else {{
+          int cur = dof;
+          while (cur >= 0) {{
+            int lo = 0, hi = count;
+            while (lo < hi) {{
+              int mid = (lo + hi) >> 1;
+              if (s_cols[mid] < cur) lo = mid + 1;
+              else hi = mid;
+            }}
+            if (lo < count && s_cols[lo] == cur) break;
+            if (count >= max_cols) {{
+              err = 1;
+              break;
+            }}
+            for (int k = count; k > lo; --k) {{
+              s_cols[k] = s_cols[k - 1];
+            }}
+            s_cols[lo] = cur;
+            ++count;
+            int start = wp::index(factor_adr, cur);
+            int fnz = wp::index(factor_nnz, cur);
+            cur = (fnz > 1) ? wp::index(factor_col, start + fnz - 2) : -1;
           }}
         }}
-        __syncwarp();
-        if (sh_err) break;
       }}
+      sh_count = count;
+      sh_err = err;
     }}
+    __syncwarp();
     if (sh_err) {{
       if (lane == 0) {{
         printf("Sparse Newton forward support exceeds its model-derived bound in world %d row %d\\n", world, row);
@@ -5583,8 +5571,8 @@ def _sparse_newton_inverse_mul(smem_cols: int, normal_only: bool = False, sleep:
             s_vals[lo] += jac_val * wp::index(inverse, world, start + p);
           }}
         }}
+        __syncwarp();
       }}
-      __syncwarp();
     }}
     if (lane == 0) {{
       wp::index(counts, world, row) = count;
@@ -6216,9 +6204,13 @@ def _sparse_newton_csc_count_rows(
         s_col[p] = wp::index(colind, world, 0, adr + p);
       }
       __syncwarp();
+      // Rigid contact Jacobians are emitted in descending DOF order.
+      // Both strict orders imply unique columns; equality rows can repeat DOFs
+      // and still require the original general scan below.
+      const bool ascending = s_col[0] < s_col[nnz - 1];
       int bad = 0;
       for (int p = lane; p < nnz; p += 32) {
-        if (p > 0 && s_col[p] <= s_col[p - 1]) bad = 1;
+        if (p > 0 && (ascending ? s_col[p] <= s_col[p - 1] : s_col[p] >= s_col[p - 1])) bad = 1;
       }
       int not_sorted = __any_sync(0xffffffffu, bad);
       if (!not_sorted) {
@@ -6321,9 +6313,13 @@ def _sparse_newton_csc_scatter(
         s_col[p] = wp::index(colind, world, 0, adr + p);
       }
       __syncwarp();
+      // Rigid contact Jacobians are emitted in descending DOF order.
+      // Both strict orders imply unique columns; equality rows can repeat DOFs
+      // and still require the original general scan below.
+      const bool ascending = s_col[0] < s_col[nnz - 1];
       int bad = 0;
       for (int p = lane; p < nnz; p += 32) {
-        if (p > 0 && s_col[p] <= s_col[p - 1]) bad = 1;
+        if (p > 0 && (ascending ? s_col[p] <= s_col[p - 1] : s_col[p] >= s_col[p - 1])) bad = 1;
       }
       int not_sorted = __any_sync(0xffffffffu, bad);
       if (!not_sorted) {

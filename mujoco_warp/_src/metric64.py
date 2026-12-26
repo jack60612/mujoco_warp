@@ -166,7 +166,7 @@ def _coupling(
 
 @wp.kernel
 def coupled(
-  enableflags: int, treeid: wp.array[int], awake: wp.array2d[int],
+  lanes: int, enableflags: int, treeid: wp.array[int], awake: wp.array2d[int],
   rownnz: wp.array[int], rowadr: wp.array[int], colind: wp.array[int], madr: wp.array[int],
   ten_adr: wp.array[int], ten_pair: wp.array[wp.vec3i],
   act_adr: wp.array[int], act_pair: wp.array[wp.vec3i], ten_J: wp.array2d[float],
@@ -174,10 +174,13 @@ def coupled(
   moment: wp.array2d[float], backbone: wp.array2d[wp.float64], ts: wp.array2d[float],
   acts: wp.array2d[float], out: wp.array2d[wp.float64],
 ):
-  w, i = wp.tid()
-  for adr in range(rowadr[i], rowadr[i] + rownnz[i]):
+  w, i, lane = wp.tid()
+  enable_sleep = bool(enableflags & EnableBit.SLEEP)
+  asleep = enable_sleep and awake[w, treeid[i]] == 0
+  start = rowadr[i]
+  for adr in range(start + lane, start + rownnz[i], lanes):
     j = colind[adr]
-    if (enableflags & EnableBit.SLEEP) and (awake[w, treeid[i]] == 0 or awake[w, treeid[j]] == 0):
+    if asleep or (enable_sleep and awake[w, treeid[j]] == 0):
       out[w, adr] = wp.float64(1.0) if i == j else wp.float64(0.0)
       continue
     value = wp.float64(0.0)

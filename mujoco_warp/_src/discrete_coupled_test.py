@@ -351,6 +351,26 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(expected[0], expected[1]))
 
+  def test_assembled_metric_long_chain_tail_matches_matrix_free(self):
+    """Rows longer than a lane group retain their trailing entries and couplings."""
+    n = 19
+    chain = "".join(
+      f'<body pos=".2 0 0"><joint name="j{i}" axis="0 1 0"/><geom/>' for i in range(n)
+    ) + "</body>" * n
+    xml = f"""
+    <mujoco>
+      <option integrator="discrete" solver="Newton" cone="elliptic" jacobian="sparse" timestep=".002"/>
+      <default><geom size=".02" pos=".1 0 0" mass=".2" contype="0" conaffinity="0"/></default>
+      <worldbody>{chain}</worldbody>
+      <tendon><fixed damping=".4"><joint joint="j1" coef="1"/><joint joint="j{n - 1}" coef="-2"/></fixed></tendon>
+    </mujoco>
+    """
+    _, _, m, d = test_data.fixture(xml=xml, nworld=2)
+    d.qpos.assign(np.linspace(-.2, .3, n * 2, dtype=np.float32).reshape(2, n))
+    mjw.forward(m, d)
+    expected = _matrix_free_metric(m, d)
+    np.testing.assert_allclose(_assembled_metric(m, d), expected, rtol=1e-5, atol=1e-6 * np.max(np.abs(expected)))
+
   def test_deterministic_atomics(self):
     """Deterministic atomics assemble, factor and solve the same metric, bitwise run to run."""
     _, _, m, d = test_data.fixture(xml=_xml(False), keyframe=0)
@@ -687,6 +707,8 @@ class SparseNewtonTest(parameterized.TestCase):
     )
     self.assertTrue(m.is_sparse)
     self.assertTrue(m.efm_qH_coupled)
+    # Capacity variations in these tests are explicit limits, not automatic workspaces.
+    d.newton_row_capacity_auto = False
     # Generate the actual contact Jacobian, constraint groups and coupled metric factor.
     with mock.patch.object(sparse_newton_cusolver, "use_row_newton", return_value=False):
       mjw.forward(m, d)
@@ -812,6 +834,7 @@ class SparseNewtonTest(parameterized.TestCase):
       },
     )
     self.assertGreater(int(d.nefc.numpy()[0]), m.nv)
+    d.newton_row_capacity_auto = False
     with mock.patch.object(sparse_newton_cusolver, "use_row_newton", return_value=False):
       mjw.forward(m, d)
     reference = d.qacc.numpy().copy()
