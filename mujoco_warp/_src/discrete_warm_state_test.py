@@ -93,6 +93,37 @@ class GeneralizedAlphaSpringTest(absltest.TestCase):
         self.assertAlmostEqual(self._energy_ratio(spring, True, omega, zeta, steps) / expected, 1.0, delta=0.05)
         self.assertLess(self._energy_ratio(spring, False, omega, zeta, steps), 0.5 * expected)
 
+  def test_unresolved_springs_never_return_more_speed(self):
+    # A cable that goes slack, or a contact that opens, keeps whatever speed the spring returned.
+    joint = '<joint name="j" type="slide" axis="1 0 0"{spring}/>'
+    cable = (
+      """<tendon><spatial stiffness="{k}" springlength="0 1"><site site="anchor"/><site site="ball"/></spatial></tendon>"""
+    )
+    for name, spring, extra in (("joint", ' stiffness="{k}"', ""), ("cable", "", cable)):
+      for k in (1e4, 1e6, 1e9):
+        with self.subTest(spring=name, stiffness=k):
+          xml = f"""
+          <mujoco>
+            <option timestep="0.002" integrator="discrete" gravity="0 0 0"/>
+            <worldbody>
+              <site name="anchor" pos="-1 0 0"/>
+              <body>{joint.format(spring=spring.format(k=k))}<geom type="sphere" size=".1" mass="1"/><site name="ball"/></body>
+            </worldbody>
+            {extra.format(k=k)}
+          </mujoco>
+          """
+          mjm = mujoco.MjModel.from_xml_string(xml)
+          for start in (-1e-3, -1e-4, 0.0):
+            mjd = mujoco.MjData(mjm)
+            mjd.qpos[0], mjd.qvel[0] = start, 1.0
+            if name == "joint":
+              mjd.qpos[0] = 0.0
+            m, d = mjw.put_model(mjm), mjw.put_data(mjm, mjd)
+            m.opt.generalized_alpha_springs = True
+            for _ in range(30):
+              mjw.step(m, d)
+              self.assertLessEqual(abs(float(d.qvel.numpy()[0, 0])), 1.005)
+
   def test_controlled_actuators_keep_backward_euler(self):
     self.assertEqual(self._energy_ratio("servo", True, 100.0, 0.1, 50), self._energy_ratio("servo", False, 100.0, 0.1, 50))
 

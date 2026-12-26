@@ -2552,11 +2552,13 @@ def _eff_twist_solve(has_tw_diag: bool):
 
 # Generalized-alpha weights of h^2 K on the current and previous acceleration:
 #   (M + h D + _ALPHA_NOW h^2 K) a = f(q, v) - _ALPHA_PREV h^2 K a_prev,  v1 = v + h a,  q1 = q + h v1
-# For K >> M / h^2 the step map is _ALPHA_NOW z^3 + (1 - 2 _ALPHA_NOW + _ALPHA_PREV) z^2
-#   + (_ALPHA_NOW - 2 _ALPHA_PREV) z + _ALPHA_PREV, and only these weights give it one triple root, z = -1/2.
-# Resolved modes gain a numerical damping ratio of just (omega h)^3 / 54.
-_ALPHA_NOW = 8.0 / 27.0
-_ALPHA_PREV = 1.0 / 27.0
+# Every positive _ALPHA_PREV < 1/2 is stable with positive semidefinite M, D and K. A spring too stiff for the
+# step returns an impulse at (1 + _ALPHA_PREV) / _ALPHA_NOW - 1 times its speed, so _ALPHA_NOW = (1 + _ALPHA_PREV) / 2
+# is the smallest weight that never returns more than it received; contacts would keep any excess as energy.
+# _ALPHA_PREV = 1/4 then damps unresolved modes the fastest, by 0.79 per step.
+# Resolved modes gain a numerical damping ratio of just (omega h)^3 / 8.
+_ALPHA_NOW = 5.0 / 8.0
+_ALPHA_PREV = 1.0 / 4.0
 
 
 @wp.kernel
@@ -2708,8 +2710,10 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
       if not dsbl_damper:
         b = wp.max(0.0, util_misc._poly_force_deriv(damping, dpoly, v, 1))
 
+    # A tendon with a slack range switches off within a step and would keep the overshoot of the second-order rule.
+    second_order = opt_generalized_alpha_springs and lower == upper
     ts = h * h * k + h * b
-    if opt_generalized_alpha_springs:
+    if second_order:
       ts = _ALPHA_NOW * h * h * k + h * b
     efm_ts_out[worldid, tenid] = ts
 
@@ -2717,7 +2721,7 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
       rowadr = ten_J_rowadr[tenid]
       rownnz = ten_J_rownnz[tenid]
       ckv = h * k * ten_velocity_in[worldid, tenid]
-      if opt_generalized_alpha_springs:
+      if second_order:
         previous = float(0.0)
         for j in range(rownnz):
           previous += ten_J_in[worldid, rowadr + j] * qacc_warmstart_in[worldid, ten_J_colind[rowadr + j]]
@@ -5585,13 +5589,29 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
     # without changing the tendon/actuator summation within an entry.
     lanes = 8 if d.qacc.device.is_cuda and m.efm_qH_colind.size >= 8 * m.nv else 1
     wp.launch(
-      metric64.coupled, dim=(d.nworld, m.nv, lanes),
+      metric64.coupled,
+      dim=(d.nworld, m.nv, lanes),
       inputs=[
-        lanes, m.opt.enableflags, m.dof_treeid, d.tree_awake,
-        m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, m.efm_qH_madr,
-        m.efm_qH_ten_adr, m.efm_qH_ten_pair, m.efm_qH_act_adr, m.efm_qH_act_pair,
-        d.ten_J, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
-        d.actuator_moment, qH_eff64, d.efm_ts, d.efm_as,
+        lanes,
+        m.opt.enableflags,
+        m.dof_treeid,
+        d.tree_awake,
+        m.efm_qH_rownnz,
+        m.efm_qH_rowadr,
+        m.efm_qH_colind,
+        m.efm_qH_madr,
+        m.efm_qH_ten_adr,
+        m.efm_qH_ten_pair,
+        m.efm_qH_act_adr,
+        m.efm_qH_act_pair,
+        d.ten_J,
+        d.moment_rownnz,
+        d.moment_rowadr,
+        d.moment_colind,
+        d.actuator_moment,
+        qH_eff64,
+        d.efm_ts,
+        d.efm_as,
       ],
       outputs=[d.efm_qH64],
     )
@@ -5797,8 +5817,17 @@ def eff_mul_m64(
       _eff_mul_add_tendon64(check_skip, enable_sleep),
       dim=(d.nworld, m.ntendon),
       inputs=[
-        m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, m.tendon_treenum, m.tendon_treeid,
-        d.ntree_awake, d.tree_awake, d.ten_J, d.efm_ts, vec, skip_arr,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
+        m.tendon_treenum,
+        m.tendon_treeid,
+        d.ntree_awake,
+        d.tree_awake,
+        d.ten_J,
+        d.efm_ts,
+        vec,
+        skip_arr,
       ],
       outputs=[res64],
     )

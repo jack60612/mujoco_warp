@@ -1110,7 +1110,7 @@ class Option:
     deterministic: determinism bitmask (DeterminismType)
     generalized_alpha_springs: if True, the discrete integrator advances passive joint, tendon and
       zero-gain actuator springs with a second-order generalized-alpha rule instead of backward Euler:
-      resolved modes keep their authored damping and unresolved ones halve every step; controlled
+      resolved modes keep their authored damping and unresolved ones still decay; slack-range tendons and controlled
       actuators keep backward Euler
   """
 
