@@ -41,6 +41,22 @@ def _create_newton_decrement_func(matrix_size_static: int, vector_size_static: i
   return newton_decrement_func
 
 
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _rhs_sync(): ...
+
+
+@wp.func
+def _global_rhs_newton_decrement(rhs: wp.array2d[float], b: wp.array2d[float], search: wp.array2d[float]):
+  """Write the search direction and reduce its two dot products in bounded tiles."""
+  sums = wp.vec2(0.0)
+  for i in range(0, search.shape[0], 128):
+    grad = wp.tile_load(b, shape=(128, 1), offset=(i, 0))
+    solution = wp.tile_load(rhs, shape=(128, 1), offset=(i, 0))
+    wp.tile_store(search, wp.tile_map(wp.mul, solution, -1.0), offset=(i, 0))
+    sums += wp.tile_reduce(wp.add, wp.tile_map(solve_search_sums, grad, solution))[0]
+  return sums
+
+
 @lru_cache(maxsize=None)
 def create_blocked_cholesky_factorize_solve_func(block_size: int, matrix_size_static: int, vector_size_static: int = 0):
   HAS_VECTOR_SIZE = vector_size_static > 0
@@ -331,9 +347,10 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   matrix_size_static: int,
   with_newton_decrement: bool,
   vector_size_static: int,
+  global_rhs: bool = False,
 ):
   WITH_NEWTON_DECREMENT = with_newton_decrement
-  nwords_static = (matrix_size_static // block_size + 63) // 64
+  GLOBAL_RHS = global_rhs
 
   @wp.func
   def blocked_cholesky_sparse_tiles_factorize_solve_func(
@@ -350,13 +367,17 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
     result_out: wp.array2d[float],
   ):
     """Reverse block Cholesky factorization and solve skipping zero and diagonal tiles."""
-    rhs_tile = wp.tile_load(
-      rhs_work,
-      shape=(matrix_size_static, 1),
-      offset=(0, 0),
-      storage="shared",
-      bounds_check=False,
-    )
+    if wp.static(not GLOBAL_RHS):
+      rhs_tile = wp.tile_load(
+        rhs_work,
+        shape=(matrix_size_static, 1),
+        offset=(0, 0),
+        storage="shared",
+        bounds_check=False,
+      )
+    # Static nested mask loops instantiate a tile for every pair of words.
+    # Runtime bounds keep the workspace and generated code independent of the mask width.
+    nwords = row_mask.shape[1]
     ntiles = matrix_size // block_size
 
     # Reverse elimination (tk = ntiles - 1 down to 0): factor A = R R^T where R is
@@ -365,7 +386,10 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
     for tk in range(ntiles - 1, -1, -1):
       if tile_is_diag[tk] == 0:
         k = tk * block_size
-        rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
+        if wp.static(GLOBAL_RHS):
+          rhs_view = wp.tile_load(rhs_work, shape=(block_size, 1), offset=(k, 0), storage="shared", bounds_check=False)
+        else:
+          rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
 
         A_kk_tile = wp.tile_load(
           A,
@@ -376,7 +400,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
           aligned=True,
         )
 
-        for w in range(wp.static(nwords_static)):
+        for w in range(nwords):
           m = row_mask[tk, w]
           while m != wp.uint64(0):
             tj = w * 64 + ctz64(m)
@@ -392,15 +416,21 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
             )
             wp.tile_matmul(R_kj_tile, wp.tile_transpose(R_kj_tile), A_kk_tile, alpha=-1.0)
 
-            y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
+            if wp.static(GLOBAL_RHS):
+              y_block = wp.tile_load(rhs_work, shape=(block_size, 1), offset=(j, 0), storage="shared", bounds_check=False)
+            else:
+              y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
             wp.tile_matmul(R_kj_tile, y_block, rhs_view, alpha=-1.0)
 
         wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper")
         wp.tile_store(U_out, A_kk_tile, offset=(k, k), bounds_check=False, aligned=True)
 
         wp.tile_lower_solve_inplace(wp.tile_transpose(A_kk_tile), rhs_view)
+        if wp.static(GLOBAL_RHS):
+          wp.tile_store(rhs_work, rhs_view, offset=(k, 0), bounds_check=False)
+          _rhs_sync()
 
-        for w_i in range(wp.static(nwords_static)):
+        for w_i in range(nwords):
           cmask = col_mask[tk, w_i]
           while cmask != wp.uint64(0):
             ti = w_i * 64 + ctz64(cmask)
@@ -415,7 +445,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
               aligned=True,
             )
 
-            for w_j in range(wp.static(nwords_static)):
+            for w_j in range(nwords):
               m_ik = row_mask[tk, w_j] & row_mask[ti, w_j]
               while m_ik != wp.uint64(0):
                 tj = w_j * 64 + ctz64(m_ik)
@@ -457,8 +487,11 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
     for ti in range(ntiles):
       if tile_is_diag[ti] == 0:
         i = ti * block_size
-        tmp_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(i, 0))
-        for w in range(wp.static(nwords_static)):
+        if wp.static(GLOBAL_RHS):
+          tmp_tile = wp.tile_load(rhs_work, shape=(block_size, 1), offset=(i, 0), storage="shared", bounds_check=False)
+        else:
+          tmp_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(i, 0))
+        for w in range(nwords):
           cmask = col_mask[ti, w]
           while cmask != wp.uint64(0):
             tk = w * 64 + ctz64(cmask)
@@ -472,7 +505,10 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
               bounds_check=False,
               aligned=True,
             )
-            x_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
+            if wp.static(GLOBAL_RHS):
+              x_tile = wp.tile_load(rhs_work, shape=(block_size, 1), offset=(k, 0), storage="shared", bounds_check=False)
+            else:
+              x_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
             wp.tile_matmul(wp.tile_transpose(R_ki_tile), x_tile, tmp_tile, alpha=-1.0)
 
         U_tile = wp.tile_load(
@@ -484,9 +520,14 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
           aligned=True,
         )
         wp.tile_upper_solve_inplace(U_tile, tmp_tile)
+        if wp.static(GLOBAL_RHS):
+          wp.tile_store(rhs_work, tmp_tile, offset=(i, 0), bounds_check=False)
+          _rhs_sync()
 
     sums = wp.vec2(0.0)
-    if wp.static(WITH_NEWTON_DECREMENT):
+    if wp.static(GLOBAL_RHS):
+      sums = _global_rhs_newton_decrement(rhs_work, b, result_out)
+    elif wp.static(WITH_NEWTON_DECREMENT):
       sums = wp.static(_create_newton_decrement_func(matrix_size_static, vector_size_static))(rhs_tile, b, result_out)
     else:
       active_solution = wp.tile_view(rhs_tile, shape=(vector_size_static, 1), offset=(0, 0))
@@ -503,9 +544,11 @@ def create_blocked_cholesky_sparse_tiles_factorize_solve_func(
 
 
 def create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(
-  block_size: int, matrix_size_static: int, vector_size_static: int
+  block_size: int, matrix_size_static: int, vector_size_static: int, global_rhs: bool = False
 ):
-  return _create_blocked_cholesky_sparse_tiles_factorize_solve_func(block_size, matrix_size_static, True, vector_size_static)
+  return _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
+    block_size, matrix_size_static, True, vector_size_static, global_rhs
+  )
 
 
 @lru_cache(maxsize=None)
@@ -513,8 +556,9 @@ def create_blocked_cholesky_sparse_tiles_solve_newton_func(
   block_size: int,
   matrix_size_static: int,
   vector_size_static: int,
+  global_rhs: bool = False,
 ):
-  nwords_static = (matrix_size_static // block_size + 63) // 64
+  GLOBAL_RHS = global_rhs
 
   @wp.func
   def blocked_cholesky_sparse_tiles_solve_func(
@@ -530,21 +574,26 @@ def create_blocked_cholesky_sparse_tiles_solve_newton_func(
     result_out: wp.array2d[float],
   ):
     """Reverse block Cholesky solve skipping zero and diagonal tiles."""
-    rhs_tile = wp.tile_load(
-      rhs_work,
-      shape=(matrix_size_static, 1),
-      offset=(0, 0),
-      storage="shared",
-      bounds_check=False,
-    )
+    if wp.static(not GLOBAL_RHS):
+      rhs_tile = wp.tile_load(
+        rhs_work,
+        shape=(matrix_size_static, 1),
+        offset=(0, 0),
+        storage="shared",
+        bounds_check=False,
+      )
+    nwords = row_mask.shape[1]
     ntiles = matrix_size // block_size
 
     # First substitution (tk = ntiles - 1 down to 0): solve R y = b
     for tk in range(ntiles - 1, -1, -1):
       if tile_is_diag[tk] == 0:
         k = tk * block_size
-        rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
-        for w in range(wp.static(nwords_static)):
+        if wp.static(GLOBAL_RHS):
+          rhs_view = wp.tile_load(rhs_work, shape=(block_size, 1), offset=(k, 0), storage="shared", bounds_check=False)
+        else:
+          rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
+        for w in range(nwords):
           rmask = row_mask[tk, w]
           while rmask != wp.uint64(0):
             tj = w * 64 + ctz64(rmask)
@@ -558,7 +607,10 @@ def create_blocked_cholesky_sparse_tiles_solve_newton_func(
               bounds_check=False,
               aligned=True,
             )
-            y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
+            if wp.static(GLOBAL_RHS):
+              y_block = wp.tile_load(rhs_work, shape=(block_size, 1), offset=(j, 0), storage="shared", bounds_check=False)
+            else:
+              y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
             wp.tile_matmul(R_kj_tile, y_block, rhs_view, alpha=-1.0)
 
         U_tile = wp.tile_load(
@@ -570,13 +622,19 @@ def create_blocked_cholesky_sparse_tiles_solve_newton_func(
           aligned=True,
         )
         wp.tile_lower_solve_inplace(wp.tile_transpose(U_tile), rhs_view)
+        if wp.static(GLOBAL_RHS):
+          wp.tile_store(rhs_work, rhs_view, offset=(k, 0), bounds_check=False)
+          _rhs_sync()
 
     # Second substitution (ti = 0 to ntiles - 1): solve R^T x = y
     for ti in range(ntiles):
       if tile_is_diag[ti] == 0:
         i = ti * block_size
-        tmp_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(i, 0))
-        for w in range(wp.static(nwords_static)):
+        if wp.static(GLOBAL_RHS):
+          tmp_tile = wp.tile_load(rhs_work, shape=(block_size, 1), offset=(i, 0), storage="shared", bounds_check=False)
+        else:
+          tmp_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(i, 0))
+        for w in range(nwords):
           cmask = col_mask[ti, w]
           while cmask != wp.uint64(0):
             tk = w * 64 + ctz64(cmask)
@@ -590,7 +648,10 @@ def create_blocked_cholesky_sparse_tiles_solve_newton_func(
               bounds_check=False,
               aligned=True,
             )
-            x_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
+            if wp.static(GLOBAL_RHS):
+              x_tile = wp.tile_load(rhs_work, shape=(block_size, 1), offset=(k, 0), storage="shared", bounds_check=False)
+            else:
+              x_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
             wp.tile_matmul(wp.tile_transpose(R_ki_tile), x_tile, tmp_tile, alpha=-1.0)
         U_tile = wp.tile_load(
           U,
@@ -601,7 +662,13 @@ def create_blocked_cholesky_sparse_tiles_solve_newton_func(
           aligned=True,
         )
         wp.tile_upper_solve_inplace(U_tile, tmp_tile)
+        if wp.static(GLOBAL_RHS):
+          wp.tile_store(rhs_work, tmp_tile, offset=(i, 0), bounds_check=False)
+          _rhs_sync()
 
-    return wp.static(_create_newton_decrement_func(matrix_size_static, vector_size_static))(rhs_tile, b, result_out)
+    if wp.static(GLOBAL_RHS):
+      return _global_rhs_newton_decrement(rhs_work, b, result_out)
+    else:
+      return wp.static(_create_newton_decrement_func(matrix_size_static, vector_size_static))(rhs_tile, b, result_out)
 
   return blocked_cholesky_sparse_tiles_solve_func

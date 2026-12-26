@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+from math import isqrt
 from unittest import mock
 
 import mujoco
@@ -50,27 +51,31 @@ def _model(nv):
   )
 
 
-def _wide_contact_model():
+def _wide_contact_model(nv=256):
   # Two independent slide axes per body and 24 plane contacts per body:
   # 9,216 elliptic rows over just 256 DOFs, with real normal and friction forces.
-  geom = ''.join(
-    f'<geom type="sphere" size=".025" pos="{.035 * (j % 6)} {.035 * (j // 6)} 0"/>'
-    for j in range(24)
-  )
-  bodies = ''.join(
+  geom = "".join(f'<geom type="sphere" size=".025" pos="{0.035 * (j % 6)} {0.035 * (j // 6)} 0"/>' for j in range(24))
+  bodies = "".join(
     f'<body pos="{0.4 * i} 0 .023">'
     f'<joint name="x{i}" type="slide" axis="1 0 0" damping=".1"/>'
     f'<joint name="z{i}" type="slide" axis="0 0 1" damping=".1"/>'
-    '<inertial pos="0 0 0" mass="1" diaginertia=".02 .02 .02"/>'
-    + geom + '</body>'
+    '<inertial pos="0 0 0" mass="1" diaginertia=".02 .02 .02"/>' + geom + "</body>"
     for i in range(128)
   )
+  padding = "".join(
+    f'<body><inertial pos="0 0 0" mass="1" diaginertia=".02 .02 .02"/><joint name="pad{i}" type="slide" axis="1 0 0"/></body>'
+    for i in range(256, nv)
+  )
+  # For a large model, exercise an off-diagonal tile in the last mask word,
+  # not just dofs with scalar diagonal blocks in the rest of the model.
+  coupled = f'<joint joint="pad{nv - 1}" coef="1"/>' if padding else ""
   mjm = mujoco.MjModel.from_xml_string(
     '<mujoco><option timestep=".002" integrator="discrete" solver="Newton" '
     'cone="elliptic" jacobian="sparse" iterations="500" tolerance="1e-8"/>'
-    '<worldbody><geom type="plane" size="100 100 .1"/>' + bodies + '</worldbody>'
-    '<tendon><fixed damping=".4"><joint joint="z0" coef="1"/><joint joint="z1" coef="-.7"/></fixed></tendon>'
-    '</mujoco>'
+    '<worldbody><geom type="plane" size="100 100 .1"/>' + bodies + padding + "</worldbody>"
+    '<tendon><fixed damping=".4"><joint joint="z0" coef="1"/><joint joint="z1" coef="-.7"/>'
+    + coupled
+    + "</fixed></tendon></mujoco>"
   )
   return mjm
 
@@ -211,6 +216,34 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
     over_4096 = _model(4100)
     default_limit = mjw.make_data(over_4096, nconmax=4, njmax=4100, njmax_nnz=128)
     assert default_limit.newton_row_capacity == 4096
+
+
+def test_captured_large_dof_newton_above_shared_memory_limit():
+  if not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+
+  with wp.ScopedDevice("cuda:0"):
+    device = wp.get_device()
+    tile = types.TILE_SIZE_JTDAJ_DENSE
+    # The old unrolled inner tile loops reserved two full matrix tiles for
+    # every pair of 64-bit mask words, even before counting RHS and scratch.
+    words = isqrt(device.max_shared_memory_per_block // (2 * 4 * tile**2)) + 1
+    mjm = _wide_contact_model(nv=words * 64 * tile - 1)
+    model = mjw.put_model(mjm)
+    data = _wide_contact_data(mjm)
+    qpos, qvel = _wide_contact_state(mjm, True)
+    native = _native_forward(mjm, qvel, qpos)
+    data.qpos.assign(qpos[None])
+    data.qvel.assign(qvel[None])
+    with wp.ScopedCapture() as capture:
+      mjw.forward(model, data)
+
+    wp.capture_launch(capture.graph)
+    assert data.nefc.numpy()[0] == native.nefc == 9216 > data.newton_row_capacity
+    assert 0 < data.solver_niter.numpy()[0] < model.opt.iterations
+    assert not np.any(data.overflow.numpy())
+    np.testing.assert_allclose(data.qacc.numpy()[0], native.qacc, atol=3e-3, rtol=3e-3)
+    np.testing.assert_allclose(data.qfrc_constraint.numpy()[0], native.qfrc_constraint, atol=3e-3, rtol=3e-3)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])

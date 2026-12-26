@@ -26,6 +26,7 @@ import warp as wp
 from mujoco_warp._src import history
 from mujoco_warp._src import math
 from mujoco_warp._src import sleep
+from mujoco_warp._src import solver
 from mujoco_warp._src import sparse_newton_cusolver
 from mujoco_warp._src import support
 from mujoco_warp._src import types
@@ -2729,6 +2730,7 @@ def put_model(
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
   warp_util.mark_batched(m)
+  m.newton_cholesky_global_rhs = solver.use_global_cholesky_rhs(m, wp.get_device())
   return m
 
 

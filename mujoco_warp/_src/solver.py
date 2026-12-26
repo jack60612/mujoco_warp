@@ -112,10 +112,12 @@ def create_solver_context(
   select_newton_space = sparse_newton and d.newton_row_capacity_auto and njmax > d.newton_row_capacity
   alloc_h = m.opt.solver == types.SolverType.NEWTON and (not sparse_newton or select_newton_space)
   alloc_hfactor = alloc_h and nv > types.H_ONE_TILE_MAX
-  alloc_sparse_tiles = alloc_h and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
+  alloc_incremental = _use_incremental(m)
+  alloc_sparse_tiles = alloc_hfactor and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
+  global_rhs = alloc_hfactor and m.newton_cholesky_global_rhs
+  alloc_sparse_tiles |= global_rhs
   alloc_cg = m.opt.solver == types.SolverType.CG
   alloc_mgrad = alloc_cg or sparse_newton
-  alloc_incremental = _use_incremental(m)
   alloc_jtdaj_chunks = (
     m.opt.solver == types.SolverType.NEWTON
     and (m.is_sparse or not dense_hessian)
@@ -4380,7 +4382,9 @@ def _prepare_h_rhs_work(
 
 
 @cache_kernel
-def _update_gradient_cholesky_blocked_sparse_tiles(tile_size: int, matrix_size: int, vector_size: int):
+def _update_gradient_cholesky_blocked_sparse_tiles(
+  tile_size: int, matrix_size: int, vector_size: int, global_rhs: bool = False
+):
   @wp.kernel(
     module="unique",
     enable_backward=False,
@@ -4408,7 +4412,9 @@ def _update_gradient_cholesky_blocked_sparse_tiles(tile_size: int, matrix_size: 
     if ctx_done_in[worldid]:
       return
 
-    sums = wp.static(create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
+    sums = wp.static(
+      create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size, global_rhs)
+    )(
       ctx_h_in[worldid],
       ctx_grad_in[worldid],
       ctx_rhs_work_in[worldid],
@@ -4431,6 +4437,7 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
   matrix_size: int,
   vector_size: int,
   skip_noflip: bool = False,
+  global_rhs: bool = False,
 ):
   """Blocked sparse-tile Cholesky that skips factorization when no constraints changed."""
   SKIP_NOFLIP = skip_noflip
@@ -4469,7 +4476,9 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
         return
 
     if quad_changed_count_in[worldid] > 0:
-      sums = wp.static(create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
+      sums = wp.static(
+        create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size, global_rhs)
+      )(
         ctx_h_in[worldid],
         ctx_grad_in[worldid],
         ctx_rhs_work_in[worldid],
@@ -4481,7 +4490,7 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
         ctx_search_out[worldid],
       )
     else:
-      sums = wp.static(create_blocked_cholesky_sparse_tiles_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
+      sums = wp.static(create_blocked_cholesky_sparse_tiles_solve_newton_func(TILE_SIZE, matrix_size, vector_size, global_rhs))(
         ctx_hfactor[worldid],
         ctx_grad_in[worldid],
         ctx_rhs_work_in[worldid],
@@ -4632,6 +4641,44 @@ def _update_gradient_cholesky_blocked_skip_unchanged(
   return kernel
 
 
+def use_global_cholesky_rhs(m: types.Model, device: wp.Device, compact: bool = False) -> bool:
+  """Choose blocked Newton's workspace layout before building the solver graph."""
+  if not device.is_cuda or m.opt.solver != types.SolverType.NEWTON or m.nv <= types.H_ONE_TILE_MAX:
+    return False
+
+  # Warp reserves scratch for each tile expression, including both branches
+  # of the incremental kernel. Reserve 16 KiB for the eleven 16x16 matrix tiles
+  # and the smaller vector tiles, reductions, and block bookkeeping.
+  # Only the full-width RHS tile(s) scale with nv.
+  incremental = _use_incremental(m)
+  rhs_bytes = 4 * m.nv_pad * (2 if incremental else 1)
+  limit = device.max_shared_memory_per_block
+  tile = types.TILE_SIZE_JTDAJ_DENSE
+  scratch_bytes = 16 * 1024
+  if m.nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full:
+    # Leave the RHS in device memory for models that could not launch the
+    # former unrolled kernel (at least two 16x16 loads per mask-word pair).
+    # The bounded kernel then loads only the RHS slices it actually needs.
+    words = (m.nv_pad // tile + 63) // 64
+    scratch_bytes = max(scratch_bytes, 2 * 4 * tile**2 * words**2)
+    return rhs_bytes + scratch_bytes > limit
+  if rhs_bytes + scratch_bytes <= limit:
+    return False
+  if rhs_bytes >= limit:
+    return True
+
+  # Dense models near the boundary retain the existing augmented factorization
+  # if it fits. Inspect the compiled kernels without launching either variant.
+  kernels = [_update_gradient_cholesky_blocked(tile, m.nv_pad, m.nv, compact)]
+  if incremental:
+    kernels.append(_update_gradient_cholesky_blocked_skip_unchanged(tile, m.nv_pad, m.nv, True, compact))
+  for kernel in kernels:
+    module = kernel.module.load(device, m.block_dim.update_gradient_cholesky_blocked)
+    if module.get_kernel_hooks(kernel).forward_smem_shortfall is not None:
+      return True
+  return False
+
+
 def _prepare_cholesky_sparse_tiles(
   m: types.Model,
   d: types.Data,
@@ -4729,7 +4776,7 @@ def _cholesky_factorize_solve(
       outputs=[ctx.search, ctx.search_dot, ctx.newton_decrement],
       block_dim=m.block_dim.update_gradient_cholesky,
     )
-  elif m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full:
+  elif ctx.h_row_mask is None:
     if skip_unchanged:
       if ctx.hfactor.ptr == ctx.h.ptr:
         raise ValueError("skip_unchanged requires separate h and hfactor buffers")
@@ -4789,7 +4836,9 @@ def _cholesky_factorize_solve(
       if ctx.hfactor.ptr == ctx.h.ptr:
         raise ValueError("skip_unchanged requires separate h and hfactor buffers")
       wp.launch_tiled(
-        _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(tile_size, m.nv_pad, m.nv, skip_noflip),
+        _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
+          tile_size, m.nv_pad, m.nv, skip_noflip, m.newton_cholesky_global_rhs
+        ),
         dim=d.nworld,
         inputs=[
           ctx.done,
@@ -4817,7 +4866,7 @@ def _cholesky_factorize_solve(
         else m.block_dim.update_gradient_cholesky_blocked
       )
       wp.launch_tiled(
-        _update_gradient_cholesky_blocked_sparse_tiles(tile_size, m.nv_pad, m.nv),
+        _update_gradient_cholesky_blocked_sparse_tiles(tile_size, m.nv_pad, m.nv, m.newton_cholesky_global_rhs),
         dim=d.nworld,
         inputs=[
           ctx.done,
@@ -8317,6 +8366,7 @@ def solve_compact(m: types.Model, d: types.Data):
     is_sparse=False,
     M_tile_full=False,  # describes the uncompacted M
   )
+  m2.newton_cholesky_global_rhs = use_global_cholesky_rhs(m2, d.qacc.device, compact=True)
   efc2 = dataclasses.replace(d.efc, J=d.cJ, Ma=d.cMa)
   d2 = dataclasses.replace(
     d,
