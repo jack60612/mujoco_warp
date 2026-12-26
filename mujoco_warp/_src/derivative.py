@@ -753,8 +753,19 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, has_m_elemid: bo
 
     v = ten_velocity_in[worldid, tenid]
     deriv = util_misc.tendon_damping_deriv(
-      tendon_type, tendon_plasticadr, tendon_lengthspring, tendon_stiffness, tendon_stiffnesspoly,
-      plastic_in, ten_length_in, v, damping, dpoly, bool(opt_disableflags & DisableBit.SPRING), worldid, tenid,
+      tendon_type,
+      tendon_plasticadr,
+      tendon_lengthspring,
+      tendon_stiffness,
+      tendon_stiffnesspoly,
+      plastic_in,
+      ten_length_in,
+      v,
+      damping,
+      dpoly,
+      bool(opt_disableflags & DisableBit.SPRING),
+      worldid,
+      tenid,
     )
     scale = opt_timestep[worldid % opt_timestep.shape[0]] * deriv
     if scale == 0.0:
@@ -1832,9 +1843,19 @@ def _free_body_block(
     if damping == 0.0 and dpoly[0] == 0.0 and dpoly[1] == 0.0:
       continue
     deriv = timestep * util_misc.tendon_damping_deriv(
-      tendon_type, tendon_plasticadr, tendon_lengthspring, tendon_stiffness, tendon_stiffnesspoly,
-      plastic_in, ten_length_in, ten_velocity_in[worldid, tenid], damping, dpoly,
-      bool(opt_disableflags & DisableBit.SPRING), worldid, tenid,
+      tendon_type,
+      tendon_plasticadr,
+      tendon_lengthspring,
+      tendon_stiffness,
+      tendon_stiffnesspoly,
+      plastic_in,
+      ten_length_in,
+      ten_velocity_in[worldid, tenid],
+      damping,
+      dpoly,
+      bool(opt_disableflags & DisableBit.SPRING),
+      worldid,
+      tenid,
     )
     if deriv == 0.0:
       continue
@@ -2529,11 +2550,21 @@ def _eff_twist_solve(has_tw_diag: bool):
   return kernel
 
 
+# Generalized-alpha weights of h^2 K on the current and previous acceleration:
+#   (M + h D + _ALPHA_NOW h^2 K) a = f(q, v) - _ALPHA_PREV h^2 K a_prev,  v1 = v + h a,  q1 = q + h v1
+# For K >> M / h^2 the step map is _ALPHA_NOW z^3 + (1 - 2 _ALPHA_NOW + _ALPHA_PREV) z^2
+#   + (_ALPHA_NOW - 2 _ALPHA_PREV) z + _ALPHA_PREV, and only these weights give it one triple root, z = -1/2.
+# Resolved modes gain a numerical damping ratio of just (omega h)^3 / 54.
+_ALPHA_NOW = 8.0 / 27.0
+_ALPHA_PREV = 1.0 / 27.0
+
+
 @wp.kernel
 def _eff_diag_damp_shift(
   # Model:
   opt_timestep: wp.array[float],
   opt_disableflags: int,
+  opt_generalized_alpha_springs: bool,
   jnt_actuatorid: wp.array[int],
   dof_jntid: wp.array[int],
   dof_damping: wp.array2d[float],
@@ -2545,6 +2576,7 @@ def _eff_diag_damp_shift(
   actuator_gear: wp.array2d[wp.spatial_vector],
   # Data in:
   qvel_in: wp.array2d[float],
+  qacc_warmstart_in: wp.array2d[float],
   # Data out:
   efm_c_out: wp.array2d[float],
   efm_diag_out: wp.array2d[float],
@@ -2571,6 +2603,10 @@ def _eff_diag_damp_shift(
     damp_deriv = wp.max(0.0, util_misc._poly_force_deriv(damping, dpoly, v, 1))
 
   ck = efm_diag_out[worldid, dofid]
+  if opt_generalized_alpha_springs:
+    efm_diag_out[worldid, dofid] = h * damp_deriv + _ALPHA_NOW * h * ck
+    efm_c_out[worldid, dofid] = -_ALPHA_PREV * h * ck * qacc_warmstart_in[worldid, dofid]
+    return
   efm_diag_out[worldid, dofid] = h * damp_deriv + h * ck
   efm_c_out[worldid, dofid] = -ck * qvel_in[worldid, dofid]
 
@@ -2587,6 +2623,7 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
     # Model:
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    opt_generalized_alpha_springs: bool,
     tendon_type: wp.array[int],
     tendon_actuatorid: wp.array[int],
     tendon_plasticadr: wp.array[int],
@@ -2604,6 +2641,7 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_gear: wp.array2d[wp.spatial_vector],
     # Data in:
+    qacc_warmstart_in: wp.array2d[float],
     plastic_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
@@ -2671,13 +2709,19 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
         b = wp.max(0.0, util_misc._poly_force_deriv(damping, dpoly, v, 1))
 
     ts = h * h * k + h * b
-    tk = h * k
+    if opt_generalized_alpha_springs:
+      ts = _ALPHA_NOW * h * h * k + h * b
     efm_ts_out[worldid, tenid] = ts
 
     if k > 0.0:
-      ckv = tk * ten_velocity_in[worldid, tenid]
       rowadr = ten_J_rowadr[tenid]
       rownnz = ten_J_rownnz[tenid]
+      ckv = h * k * ten_velocity_in[worldid, tenid]
+      if opt_generalized_alpha_springs:
+        previous = float(0.0)
+        for j in range(rownnz):
+          previous += ten_J_in[worldid, rowadr + j] * qacc_warmstart_in[worldid, ten_J_colind[rowadr + j]]
+        ckv = _ALPHA_PREV * h * h * k * previous
       for j in range(rownnz):
         sparseid = rowadr + j
         col = ten_J_colind[sparseid]
@@ -2699,6 +2743,7 @@ def _eff_actuator_actuation(max_records: int, deterministic: bool = False):
     # Model:
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    opt_generalized_alpha_springs: bool,
     tendon_actfrclimited: wp.array[bool],
     tendon_actfrcrange: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
@@ -2734,6 +2779,7 @@ def _eff_actuator_actuation(max_records: int, deterministic: bool = False):
     actuator_moment_in: wp.array2d[float],
     actuator_velocity_in: wp.array2d[float],
     actuator_force_in: wp.array2d[float],
+    qacc_warmstart_in: wp.array2d[float],
     # Data out:
     efm_ca_out: wp.array2d[float],
     efm_as_out: wp.array2d[float],
@@ -2936,14 +2982,26 @@ def _eff_actuator_actuation(max_records: int, deterministic: bool = False):
     # Keep the discrete implicit drive terms when the combined joint force is clamped.
     # Dropping them makes a saturated stiff drive explicit and can cause a limit cycle.
 
+    # A zero-gain affine actuator ignores its control: it is a passive spring-damper.
+    passive_spring = (
+      opt_generalized_alpha_springs and gaintype == GainType.FIXED and biastype == BiasType.AFFINE and gainprm[0] == 0.0
+    )
     as_val = h * h * gp + h * gv
-    ak_val = h * gp
+    if passive_spring:
+      as_val = _ALPHA_NOW * h * h * gp + h * gv
     efm_as_out[worldid, actid] = as_val
 
     if gp > 0.0:
-      ckv = ak_val * actuator_velocity_in[worldid, actid]
       rowadr = moment_rowadr_in[worldid, actid]
       rownnz = moment_rownnz_in[worldid, actid]
+      ckv = h * gp * actuator_velocity_in[worldid, actid]
+      if passive_spring:
+        previous = float(0.0)
+        for j in range(rownnz):
+          previous += (
+            actuator_moment_in[worldid, rowadr + j] * qacc_warmstart_in[worldid, moment_colind_in[worldid, rowadr + j]]
+          )
+        ckv = _ALPHA_PREV * h * h * gp * previous
       for j in range(rownnz):
         sparseid = rowadr + j
         col = moment_colind_in[worldid, sparseid]
@@ -5106,6 +5164,7 @@ def eff_shift(m: Model, d: Data):
     inputs=[
       m.opt.timestep,
       m.opt.disableflags,
+      m.opt.generalized_alpha_springs,
       m.jnt_actuatorid,
       m.dof_jntid,
       m.dof_damping,
@@ -5116,6 +5175,7 @@ def eff_shift(m: Model, d: Data):
       m.actuator_dampingpoly,
       m.actuator_gear,
       d.qvel,
+      d.qacc_warmstart,
     ],
     outputs=[d.efm_c, d.efm_diag],
   )
@@ -5127,6 +5187,7 @@ def eff_shift(m: Model, d: Data):
     inputs=[
       m.opt.timestep,
       m.opt.disableflags,
+      m.opt.generalized_alpha_springs,
       m.tendon_type,
       m.tendon_actuatorid,
       m.tendon_plasticadr,
@@ -5143,6 +5204,7 @@ def eff_shift(m: Model, d: Data):
       m.actuator_damping,
       m.actuator_dampingpoly,
       m.actuator_gear,
+      d.qacc_warmstart,
       d.plastic,
       d.ten_J,
       d.ten_length,
@@ -5297,6 +5359,7 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
     inputs=[
       m.opt.timestep,
       m.opt.disableflags,
+      m.opt.generalized_alpha_springs,
       m.tendon_actfrclimited,
       m.tendon_actfrcrange,
       m.actuator_trntype,
@@ -5331,6 +5394,7 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
       d.actuator_moment,
       d.actuator_velocity,
       d.actuator_force,
+      d.qacc_warmstart,
     ],
     outputs=[d.efm_ca, d.efm_as],
   )
@@ -5406,8 +5470,7 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
     )
 
   wp.copy(d.qH64, d.M64)
-  wp.launch(metric64.add_diagonal, dim=(d.nworld, m.nv),
-            inputs=[m.M_rownnz, m.M_rowadr, d.efm_diag], outputs=[d.qH64])
+  wp.launch(metric64.add_diagonal, dim=(d.nworld, m.nv), inputs=[m.M_rownnz, m.M_rowadr, d.efm_diag], outputs=[d.qH64])
   owned = (
     det_atomics
     or wp.config.deterministic != wp.DeterministicMode.NOT_GUARANTEED
@@ -5422,18 +5485,30 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
   wp.launch(
     metric64.add_actuator_owned if owned else metric64.add_actuator,
     dim=(d.nworld, m.nv if owned else m.nactuator),
-    inputs=[m.M_rownnz, m.M_rowadr, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
-            d.actuator_moment, d.efm_as],
+    inputs=[m.M_rownnz, m.M_rowadr, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, d.efm_as],
     outputs=[d.qH64],
   )
   if m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
     wp.launch(metric64.add_fluid, dim=(d.nworld, m.nC), inputs=[d.efm_fluid], outputs=[d.qH64])
   if m.nflexrodedge > 0 and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
     wp.launch(
-      metric64.add_rod_twist, dim=(d.nworld, m.nflex),
-      inputs=[m.opt.timestep, m.opt.disableflags, m.jnt_dofadr, m.flex_bendingadr, m.flex_bending,
-              m.flex_damping, m.flex_rigid, m.M_rownnz, m.M_rowadr, m.flex_rod_has_twist,
-              m.flex_rod_edgeadr, m.flex_rod_edgenum, m.flex_rodedge_jnt],
+      metric64.add_rod_twist,
+      dim=(d.nworld, m.nflex),
+      inputs=[
+        m.opt.timestep,
+        m.opt.disableflags,
+        m.jnt_dofadr,
+        m.flex_bendingadr,
+        m.flex_bending,
+        m.flex_damping,
+        m.flex_rigid,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.flex_rod_has_twist,
+        m.flex_rod_edgeadr,
+        m.flex_rod_edgenum,
+        m.flex_rodedge_jnt,
+      ],
       outputs=[d.qH64],
     )
 
@@ -5507,13 +5582,28 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
     wp.launch(mass64._demote(False), dim=d.qHDiagInv.shape, inputs=[None, d.qHDiagInv64], outputs=[d.qHDiagInv])
   if m.efm_qH_coupled:
     wp.launch(
-      metric64.coupled, dim=(d.nworld, m.nv),
+      metric64.coupled,
+      dim=(d.nworld, m.nv),
       inputs=[
-        m.opt.enableflags, m.dof_treeid, d.tree_awake,
-        m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind, m.efm_qH_madr,
-        m.efm_qH_ten_adr, m.efm_qH_ten_pair, m.efm_qH_act_adr, m.efm_qH_act_pair,
-        d.ten_J, d.moment_rownnz, d.moment_rowadr, d.moment_colind,
-        d.actuator_moment, qH_eff64, d.efm_ts, d.efm_as,
+        m.opt.enableflags,
+        m.dof_treeid,
+        d.tree_awake,
+        m.efm_qH_rownnz,
+        m.efm_qH_rowadr,
+        m.efm_qH_colind,
+        m.efm_qH_madr,
+        m.efm_qH_ten_adr,
+        m.efm_qH_ten_pair,
+        m.efm_qH_act_adr,
+        m.efm_qH_act_pair,
+        d.ten_J,
+        d.moment_rownnz,
+        d.moment_rowadr,
+        d.moment_colind,
+        d.actuator_moment,
+        qH_eff64,
+        d.efm_ts,
+        d.efm_as,
       ],
       outputs=[d.efm_qH64],
     )
@@ -5523,9 +5613,7 @@ def _eff_actuation_impl(m: Model, d: Data, ctrl: wp.array2d[float]):
       and d.efm_inverse64.device.is_cuda
       and d.efm_inverse64.shape[1]
     )
-    inverse_ready = mass64.factor_effective(
-      m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64, build_factor=not defer_factor
-    )
+    inverse_ready = mass64.factor_effective(m, d, d.efm_qH64, d.efm_qHLD64, d.efm_qHDiagInv64, build_factor=not defer_factor)
     if not inverse_ready and d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1]:
       mass64.factor_inverse(m, d)
 
@@ -5550,8 +5638,12 @@ def eff_actuation(m: Model, d: Data):
 
 
 def eff_solve_qH(
-  m: Model, d: Data, res: wp.array2d[float], vec: wp.array2d[float],
-  done: Optional[wp.array] = None, tree_active: Optional[wp.array] = None,
+  m: Model,
+  d: Data,
+  res: wp.array2d[float],
+  vec: wp.array2d[float],
+  done: Optional[wp.array] = None,
+  tree_active: Optional[wp.array] = None,
   sparse_active: Optional[wp.array] = None,
 ):
   """Solve the factored effective metric, preserving done worlds and sleeping trees."""
@@ -5559,11 +5651,22 @@ def eff_solve_qH(
     if tree_active is None and d.nworld == 1 and d.efm_inverse64.device.is_cuda and d.efm_inverse64.shape[1]:
       mass64.solve_inverse(m, d, res, vec, done=done, sparse_active=sparse_active)
       return
-    mass64.solve_general(m, d, d.efm_qHLD64, d.efm_qHDiagInv64, res, vec, "efm_qH_",
-                         done=done, tree_active=tree_active, sparse_active=sparse_active)
+    mass64.solve_general(
+      m,
+      d,
+      d.efm_qHLD64,
+      d.efm_qHDiagInv64,
+      res,
+      vec,
+      "efm_qH_",
+      done=done,
+      tree_active=tree_active,
+      sparse_active=sparse_active,
+    )
   else:
-    mass64.solve_native(m, d, d.qHLD64, d.qHDiagInv64, res, vec,
-                        done=done, tree_active=tree_active, sparse_active=sparse_active)
+    mass64.solve_native(
+      m, d, d.qHLD64, d.qHDiagInv64, res, vec, done=done, tree_active=tree_active, sparse_active=sparse_active
+    )
 
 
 def eff_mul_m_scratch(m: Model, d: Data) -> tuple[Optional[tuple], Optional[tuple]]:
@@ -5654,11 +5757,15 @@ def _eff_mul_add_actuator64(check_skip: bool):
     dot = wp.float64(0.0)
     for j in range(rownnz):
       sparseid = rowadr + j
-      dot += wp.float64(actuator_moment_in[worldid, sparseid]) * wp.float64(vec_in[worldid, moment_colind_in[worldid, sparseid]])
+      dot += wp.float64(actuator_moment_in[worldid, sparseid]) * wp.float64(
+        vec_in[worldid, moment_colind_in[worldid, sparseid]]
+      )
     dot *= s
     for j in range(rownnz):
       sparseid = rowadr + j
-      wp.atomic_add(res_out, worldid, moment_colind_in[worldid, sparseid], dot * wp.float64(actuator_moment_in[worldid, sparseid]))
+      wp.atomic_add(
+        res_out, worldid, moment_colind_in[worldid, sparseid], dot * wp.float64(actuator_moment_in[worldid, sparseid])
+      )
 
   return kernel
 

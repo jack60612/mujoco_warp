@@ -66,6 +66,8 @@ wp.set_module_options({"enable_backward": False})
 
 def check_discrete(m: Model):
   """Validate model configuration for discrete integrator."""
+  if m.opt.generalized_alpha_springs and (m.opt.integrator != IntegratorType.DISCRETE or m.nflex > 0):
+    raise NotImplementedError("generalized_alpha_springs requires the discrete integrator and a model without flexes")
   if m.opt.integrator != IntegratorType.DISCRETE:
     if m.has_flex_snh:
       raise ValueError("stable Neo-Hookean elasticity requires integrator='discrete'")
@@ -3126,6 +3128,7 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
   ``fwd_position``. Keep it false when equality waking may have changed the active trees.
   """
+
   def _run_velocity():
     wp.launch(
       _actuator_velocity,

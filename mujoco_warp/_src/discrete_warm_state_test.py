@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import mujoco
 import numpy as np
 import warp as wp
 from absl.testing import absltest
@@ -32,6 +33,75 @@ _XML = """
   </worldbody>
 </mujoco>
 """
+
+
+class GeneralizedAlphaSpringTest(absltest.TestCase):
+  """Passive springs of the discrete integrator without numerical damping."""
+
+  _SPRINGS = {
+    "joint": ('<joint name="j" type="slide" axis="1 0 0" stiffness="{k}" damping="{b}"/>', ""),
+    "tendon": (
+      '<joint name="j" type="slide" axis="1 0 0"/>',
+      '<tendon><fixed stiffness="{k}" damping="{b}"><joint joint="j" coef="1"/></fixed></tendon>',
+    ),
+    "passive_actuator": (
+      '<joint name="j" type="slide" axis="1 0 0"/>',
+      '<actuator><general joint="j" gainprm="0" biastype="affine" biasprm="0 -{k} -{b}"/></actuator>',
+    ),
+    "servo": (
+      '<joint name="j" type="slide" axis="1 0 0"/>',
+      '<actuator><general joint="j" gainprm="{k}" biastype="affine" biasprm="0 -{k} -{b}"/></actuator>',
+    ),
+  }
+
+  def _energy_ratio(self, spring: str, alpha: bool, omega: float, zeta: float, steps: int) -> float:
+    joint, extra = (text.format(k=omega**2, b=2 * zeta * omega) for text in self._SPRINGS[spring])
+    xml = f"""
+    <mujoco>
+      <option timestep="0.002" integrator="discrete" gravity="0 0 0"/>
+      <worldbody><body>{joint}<geom type="sphere" size=".1" mass="1"/></body></worldbody>
+      {extra}
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    mjd.qpos[0] = 0.01
+    m, d = mjw.put_model(mjm), mjw.put_data(mjm, mjd)
+    m.opt.generalized_alpha_springs = alpha
+    position, velocity = [], []
+    for _ in range(steps):
+      mjw.step(m, d)
+      position.append(float(d.qpos.numpy()[0, 0]))
+      velocity.append(float(d.qvel.numpy()[0, 0]))
+    q, v = np.asarray(position), np.asarray(velocity)
+    # Velocities sit half a step before positions.
+    middle = q - 0.5 * 0.002 * v
+    energy = 0.5 * v**2 + 0.5 * omega**2 * middle**2
+    return float(energy[-1] / energy[0])
+
+  def test_resolved_springs_conserve_energy_and_unresolved_ones_settle(self):
+    for spring in ("joint", "tendon", "passive_actuator"):
+      with self.subTest(spring=spring):
+        self.assertAlmostEqual(self._energy_ratio(spring, True, 10.0, 0.0, 1000), 1.0, delta=2e-3)
+        self.assertLess(self._energy_ratio(spring, True, 1e4, 0.0, 50), 1e-6)
+
+  def test_authored_damping_is_recovered(self):
+    omega, zeta, steps = 15.0, 0.013, 2000
+    expected = np.exp(-2 * zeta * omega * 0.002 * (steps - 1))
+    for spring in ("joint", "tendon", "passive_actuator"):
+      with self.subTest(spring=spring):
+        self.assertAlmostEqual(self._energy_ratio(spring, True, omega, zeta, steps) / expected, 1.0, delta=0.05)
+        self.assertLess(self._energy_ratio(spring, False, omega, zeta, steps), 0.5 * expected)
+
+  def test_controlled_actuators_keep_backward_euler(self):
+    self.assertEqual(self._energy_ratio("servo", True, 100.0, 0.1, 50), self._energy_ratio("servo", False, 100.0, 0.1, 50))
+
+  def test_other_integrators_are_rejected(self):
+    mjm = mujoco.MjModel.from_xml_string("<mujoco><worldbody><body><freejoint/><geom size='.1'/></body></worldbody></mujoco>")
+    m, d = mjw.put_model(mjm), mjw.make_data(mjm)
+    m.opt.generalized_alpha_springs = True
+    with self.assertRaises(NotImplementedError):
+      mjw.step(m, d)
 
 
 class DiscreteWarmStateTest(absltest.TestCase):

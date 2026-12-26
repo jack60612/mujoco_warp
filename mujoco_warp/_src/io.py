@@ -655,8 +655,24 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
   }
 
 
-_EFM_BIAS = {int(x) for x in (mujoco.mjtBias.mjBIAS_AFFINE, mujoco.mjtBias.mjBIAS_SO3, mujoco.mjtBias.mjBIAS_DCMOTOR, mujoco.mjtBias.mjBIAS_MUSCLE)}
-_EFM_GAIN = {int(x) for x in (mujoco.mjtGain.mjGAIN_AFFINE, mujoco.mjtGain.mjGAIN_SO3, mujoco.mjtGain.mjGAIN_DCMOTOR, mujoco.mjtGain.mjGAIN_MUSCLE)}
+_EFM_BIAS = {
+  int(x)
+  for x in (
+    mujoco.mjtBias.mjBIAS_AFFINE,
+    mujoco.mjtBias.mjBIAS_SO3,
+    mujoco.mjtBias.mjBIAS_DCMOTOR,
+    mujoco.mjtBias.mjBIAS_MUSCLE,
+  )
+}
+_EFM_GAIN = {
+  int(x)
+  for x in (
+    mujoco.mjtGain.mjGAIN_AFFINE,
+    mujoco.mjtGain.mjGAIN_SO3,
+    mujoco.mjtGain.mjGAIN_DCMOTOR,
+    mujoco.mjtGain.mjGAIN_MUSCLE,
+  )
+}
 
 
 def _unary_chain_levels(
@@ -929,11 +945,23 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
   act_adr, act_pair = pairs(actuator_sources)
   # Sentinel end address for the last destination's term range.
   groups.append(np.array([[-1, len(terms)]], dtype=np.int32))
-  return dict(active=active, rownnz=rownnz, rowadr=rowadr, colind=colind, madr=madr,
-              ten_adr=ten_adr, ten_pair=ten_pair, act_adr=act_adr, act_pair=act_pair,
-              all_updates=updates, level_offsets=level_offsets,
-              factor_terms=terms, factor_group_terms=group_terms,
-              factor_groups=np.concatenate(groups), factor_offsets=factor_offsets)
+  return dict(
+    active=active,
+    rownnz=rownnz,
+    rowadr=rowadr,
+    colind=colind,
+    madr=madr,
+    ten_adr=ten_adr,
+    ten_pair=ten_pair,
+    act_adr=act_adr,
+    act_pair=act_pair,
+    all_updates=updates,
+    level_offsets=level_offsets,
+    factor_terms=terms,
+    factor_group_terms=group_terms,
+    factor_groups=np.concatenate(groups),
+    factor_offsets=factor_offsets,
+  )
 
 
 def _efm_maxrow(mjm: mujoco.MjModel, efm: dict) -> int:
@@ -972,8 +1000,10 @@ def _efm_inverse_parents(efm: dict) -> Optional[np.ndarray]:
       return None
     if len(row) > 1:
       parent = row[-2]
-      if parent >= i or rownnz[parent] != len(row) - 1 or not np.array_equal(
-        colind[rowadr[parent] : rowadr[parent] + rownnz[parent]], row[:-1]
+      if (
+        parent >= i
+        or rownnz[parent] != len(row) - 1
+        or not np.array_equal(colind[rowadr[parent] : rowadr[parent] + rownnz[parent]], row[:-1])
       ):
         return None
       parents[i] = parent
@@ -1249,6 +1279,7 @@ def put_model(
   opt.run_collision_detection = True
   opt.warn_overflow = int(types.OverflowType.ALL)
   opt.deterministic = int(types.DeterminismType.NONE)
+  opt.generalized_alpha_springs = False
   opt.run_rne_postconstraint = False
   opt.run_qacc_smooth = True
   contact_sensor_maxmatch_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_NUMERIC, "contact_sensor_maxmatch")
@@ -1965,8 +1996,20 @@ def put_model(
   efm = _efm_layout(mjm)
   m.efm_qH_coupled = efm["active"]
   for name in (
-    "rownnz", "rowadr", "colind", "madr", "ten_adr", "ten_pair", "act_adr", "act_pair",
-    "all_updates", "level_offsets", "factor_terms", "factor_group_terms", "factor_groups", "factor_offsets",
+    "rownnz",
+    "rowadr",
+    "colind",
+    "madr",
+    "ten_adr",
+    "ten_pair",
+    "act_adr",
+    "act_pair",
+    "all_updates",
+    "level_offsets",
+    "factor_terms",
+    "factor_group_terms",
+    "factor_groups",
+    "factor_offsets",
   ):
     setattr(m, "efm_qH_" + name, efm[name])
   m.efm_qH_level_offsets_host = tuple(int(x) for x in efm["level_offsets"])
@@ -1996,7 +2039,7 @@ def put_model(
     order = np.argsort(group_depth, kind="stable")
     m.efm_inverse_groups = np.full((len(groups), 3), -1, dtype=np.int32)
     for j, group in enumerate(order):
-      m.efm_inverse_groups[j, :len(groups[group])] = groups[group]
+      m.efm_inverse_groups[j, : len(groups[group])] = groups[group]
     m.efm_inverse_offsets_host = tuple(int(x) for x in np.r_[0, np.cumsum(np.bincount(group_depth))])
     m.efm_inverse_perm = np.argsort(colind, kind="stable").astype(np.int32)
     rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), rownnz)
@@ -2119,6 +2162,7 @@ def put_model(
       out_idx = np.flatnonzero(valid)[hit]
       out.ravel()[out_idx] = vp[hit].astype(np.int32)
     return out
+
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
   # Include every tendon irrespective of its current or per-world armature value.
@@ -3505,7 +3549,6 @@ def make_data(
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
     raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
 
-
   if nvmax < 0 or nvmax > mjm.nv:
     raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
 
@@ -3752,7 +3795,6 @@ def put_data(
     newton_row_capacity = min(njmax, 4096) if mjm.nv else 0
   if not (1 if njmax and mjm.nv else 0) <= newton_row_capacity <= (njmax if mjm.nv else 0):
     raise ValueError("newton_row_capacity must be positive and <= njmax for models with DOFs")
-
 
   if nvmax < 0 or nvmax > mjm.nv:
     raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")

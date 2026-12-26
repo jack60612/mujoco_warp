@@ -231,10 +231,11 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     if not wp.is_cuda_available():
       self.skipTest("CUDA inverse solve")
     with wp.ScopedDevice("cuda:0"):
-      lower = np.array([[1, 0, 0, 0], [.2, 1, 0, 0], [-.3, .4, 1, 0], [.1, -.2, .3, 1]], dtype=np.float64)
-      diag = np.array([2., 3., 4., 5.], dtype=np.float64)
+      lower = np.array([[1, 0, 0, 0], [0.2, 1, 0, 0], [-0.3, 0.4, 1, 0], [0.1, -0.2, 0.3, 1]], dtype=np.float64)
+      diag = np.array([2.0, 3.0, 4.0, 5.0], dtype=np.float64)
       rows, cols = np.tril_indices(4)
       colperm = np.argsort(cols, kind="stable")
+
       def arr(a):
         return wp.array(np.asarray(a, dtype=np.int32), dtype=int)
 
@@ -256,7 +257,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
       d.efm_inverse64 = wp.empty((1, 10), dtype=wp.float64)
       d.tree_awake = wp.ones((1, 1), dtype=int)
       d.solve_m64_rhs = wp.empty((1, 4), dtype=wp.float64)
-      y = wp.array(np.array([[2., -1., 3., .5]], dtype=np.float32), dtype=float)
+      y = wp.array(np.array([[2.0, -1.0, 3.0, 0.5]], dtype=np.float32), dtype=float)
       out = wp.empty((1, 4), dtype=float)
       done = wp.array([False], dtype=bool)
       active = wp.array([1], dtype=int)
@@ -264,8 +265,9 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
         mass64.factor_inverse(m, d)
         mass64.solve_inverse(m, d, out, y, done, active)
       wp.capture_launch(capture.graph)
-      np.testing.assert_allclose(out.numpy()[0], np.linalg.solve(lower.T @ np.diag(diag) @ lower, y.numpy()[0]),
-                                 rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(
+        out.numpy()[0], np.linalg.solve(lower.T @ np.diag(diag) @ lower, y.numpy()[0]), rtol=1e-6, atol=1e-6
+      )
       active.assign(np.array([0], dtype=np.int32))
       wp.capture_launch(capture.graph)
       np.testing.assert_array_equal(out.numpy(), np.zeros((1, 4)))
@@ -423,10 +425,9 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
       diagonal = np.empty(m.nv)
       for i in range(m.nv):
         start, end = rowadr[i], rowadr[i] + rownnz[i]
-        lower[i, colind[start:end - 1]] = factor[start:end - 1]
+        lower[i, colind[start : end - 1]] = factor[start : end - 1]
         diagonal[i] = factor[end - 1]
-      np.testing.assert_allclose(lower.T @ np.diag(diagonal) @ lower, _assembled_metric(m, d)[0],
-                                 rtol=1e-8, atol=1e-10)
+      np.testing.assert_allclose(lower.T @ np.diag(diagonal) @ lower, _assembled_metric(m, d)[0], rtol=1e-8, atol=1e-10)
       self.assertLess(_metric_residual(m, d), 1e-5)
 
   def test_layout(self):
@@ -450,7 +451,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
       pattern[i, cols] = pattern[cols, i] = True
     for t in range(mjm.ntendon):
       start = mjm.ten_J_rowadr[t]
-      dofs = mjm.ten_J_colind[start:start + mjm.ten_J_rownnz[t]]
+      dofs = mjm.ten_J_colind[start : start + mjm.ten_J_rownnz[t]]
       pattern[np.ix_(dofs, dofs)] = True
     for k in reversed(range(mjm.nv)):
       lower = np.flatnonzero(pattern[k, :k])
@@ -458,11 +459,11 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
 
     rownnz, rowadr, colind = (a.numpy() for a in (m.efm_qH_rownnz, m.efm_qH_rowadr, m.efm_qH_colind))
     for i in range(mjm.nv):
-      np.testing.assert_array_equal(colind[rowadr[i]:rowadr[i] + rownnz[i]], np.flatnonzero(pattern[i, :i + 1]))
+      np.testing.assert_array_equal(colind[rowadr[i] : rowadr[i] + rownnz[i]], np.flatnonzero(pattern[i, : i + 1]))
     layout = io._efm_layout(mjm)
     self.assertIsNone(io._efm_inverse_parents(layout))
     self.assertEqual(len(colind), len(layout["colind"]))
-    self.assertEqual(set(colind[rowadr[-1]:rowadr[-1] + rownnz[-1]]), set(range(12, 24)))
+    self.assertEqual(set(colind[rowadr[-1] : rowadr[-1] + rownnz[-1]]), set(range(12, 24)))
 
     # the exact layout solves the same metric: MuJoCo's qacc_smooth, and a zero residual
     mjw.forward(m, d)
@@ -582,7 +583,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
       """
     )
     layout = io._efm_layout(mjm)
-    pairs = layout["act_pair"][:layout["act_adr"][-1]]
+    pairs = layout["act_pair"][: layout["act_adr"][-1]]
     ball = pairs[pairs[:, 0] == 0, 1:]
     free = pairs[pairs[:, 0] == 1, 1:]
     self.assertEqual(set(ball.flat), {0, 1, 2})
@@ -673,7 +674,11 @@ class SparseNewtonTest(parameterized.TestCase):
 
   def _contexts(self):
     _, _, m, d = test_data.fixture(
-      xml=_xml(False, floor=True), keyframe=0, nworld=1, nconmax=64, njmax=128,
+      xml=_xml(False, floor=True),
+      keyframe=0,
+      nworld=1,
+      nconmax=64,
+      njmax=128,
       overrides={
         "opt.solver": types.SolverType.NEWTON,
         "opt.cone": types.ConeType.ELLIPTIC,
@@ -729,9 +734,7 @@ class SparseNewtonTest(parameterized.TestCase):
     np.testing.assert_allclose(sparse.newton_decrement.numpy(), dense.newton_decrement.numpy(), rtol=3e-3, atol=3e-4)
     np.testing.assert_allclose(sparse.search_dot.numpy(), dense.search_dot.numpy(), rtol=5e-3, atol=3e-4)
 
-  @parameterized.parameters(
-    types.ConstraintState.CONE, types.ConstraintState.QUADRATIC, types.ConstraintState.SATISFIED
-  )
+  @parameterized.parameters(types.ConstraintState.CONE, types.ConstraintState.QUADRATIC, types.ConstraintState.SATISFIED)
   def test_contact_curvature_matches_dense(self, state):
     m, d, dense, sparse, _ = self._contexts()
     self._set_contact_state(d, dense, sparse, state)
@@ -772,6 +775,7 @@ class SparseNewtonTest(parameterized.TestCase):
   def test_row_capacity_overflow_flags_world(self):
     m, d, _, _, n = self._contexts()
     d.newton_row_capacity = max(1, n - 1)
+    d.newton_row_capacity_auto = False
     self.assertLess(d.newton_row_capacity, n)
     with mock.patch.object(sparse_newton_cusolver, "use_row_newton", return_value=True):
       mjw.forward(m, d)
@@ -782,6 +786,7 @@ class SparseNewtonTest(parameterized.TestCase):
       self.skipTest("CUDA graph capture needs a CUDA device")
     m, d, _, _, n = self._contexts()
     d.newton_row_capacity = n - 1
+    d.newton_row_capacity_auto = False
     with mock.patch.object(sparse_newton_cusolver, "use_row_newton", return_value=True):
       mjw.forward(m, d)
       self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
@@ -792,10 +797,14 @@ class SparseNewtonTest(parameterized.TestCase):
     self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
 
   def test_more_rows_than_dofs_use_row_capacity_or_overflow(self):
-    equalities = '<equality>' + '<joint joint1="root"/>' * 24 + '</equality>'
+    equalities = "<equality>" + '<joint joint1="root"/>' * 24 + "</equality>"
     xml = _xml(False, floor=True).replace("  <actuator>", equalities + "\n  <actuator>")
     _, _, m, d = test_data.fixture(
-      xml=xml, keyframe=0, nworld=1, nconmax=64, njmax=128,
+      xml=xml,
+      keyframe=0,
+      nworld=1,
+      nconmax=64,
+      njmax=128,
       overrides={
         "opt.solver": types.SolverType.NEWTON,
         "opt.cone": types.ConeType.ELLIPTIC,
@@ -809,6 +818,7 @@ class SparseNewtonTest(parameterized.TestCase):
 
     with mock.patch.object(sparse_newton_cusolver, "use_row_newton", return_value=True):
       d.newton_row_capacity = m.nv
+      d.newton_row_capacity_auto = False
       mjw.forward(m, d)
       self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.NEWTON_ROWS))
 
@@ -828,7 +838,11 @@ class SparseNewtonTest(parameterized.TestCase):
     results = []
     for sparse in (False, True):
       _, _, m, d = test_data.fixture(
-        xml=_xml(False, floor=True), keyframe=0, nworld=1, nconmax=64, njmax=128,
+        xml=_xml(False, floor=True),
+        keyframe=0,
+        nworld=1,
+        nconmax=64,
+        njmax=128,
         overrides={
           "opt.solver": types.SolverType.NEWTON,
           "opt.cone": types.ConeType.ELLIPTIC,
@@ -860,9 +874,7 @@ class SparseNewtonTest(parameterized.TestCase):
         solver._update_gradient(m, d, dense)
       wp.capture_launch(capture.graph)
       np.testing.assert_allclose(sparse.search.numpy(), dense.search.numpy(), rtol=3e-3, atol=3e-4)
-      np.testing.assert_allclose(
-        sparse.newton_decrement.numpy(), dense.newton_decrement.numpy(), rtol=3e-3, atol=3e-4
-      )
+      np.testing.assert_allclose(sparse.newton_decrement.numpy(), dense.newton_decrement.numpy(), rtol=3e-3, atol=3e-4)
 
   def test_capture_rebuilds_cache_after_jacobian_changes(self):
     if not wp.get_device().is_cuda:
@@ -882,15 +894,17 @@ class SparseNewtonTest(parameterized.TestCase):
       wp.capture_launch(capture.graph)
       np.testing.assert_allclose(sparse.search.numpy(), dense.search.numpy(), rtol=3e-3, atol=3e-4)
 
-
-
   def test_two_solves_in_graph_match_eager(self):
     if not wp.get_device().is_cuda:
       self.skipTest("CUDA graph capture needs a CUDA device")
 
     def run(graph):
       _, _, m, d = test_data.fixture(
-        xml=_xml(False, floor=True), keyframe=0, nworld=1, nconmax=64, njmax=128,
+        xml=_xml(False, floor=True),
+        keyframe=0,
+        nworld=1,
+        nconmax=64,
+        njmax=128,
         overrides={
           "opt.solver": types.SolverType.NEWTON,
           "opt.cone": types.ConeType.ELLIPTIC,
@@ -919,7 +933,11 @@ class SparseNewtonTest(parameterized.TestCase):
 
     def make():
       _, _, m, d = test_data.fixture(
-        xml=_xml(False, floor=True), keyframe=0, nworld=1, nconmax=64, njmax=128,
+        xml=_xml(False, floor=True),
+        keyframe=0,
+        nworld=1,
+        nconmax=64,
+        njmax=128,
         overrides={
           "opt.solver": types.SolverType.NEWTON,
           "opt.cone": types.ConeType.ELLIPTIC,
@@ -947,11 +965,10 @@ class SparseNewtonTest(parameterized.TestCase):
               mjw.step(reference_model, reference)
             wp.synchronize()
             for name in ("qpos", "qvel", "qacc"):
-              np.testing.assert_allclose(getattr(captured, name).numpy(), getattr(reference, name).numpy(),
-                                         rtol=1e-6, atol=1e-7)
+              np.testing.assert_allclose(
+                getattr(captured, name).numpy(), getattr(reference, name).numpy(), rtol=1e-6, atol=1e-7
+              )
         self.assertEqual(int(captured.overflow.numpy()[0]), 0)
-
-
 
   @parameterized.parameters(False, True)
   def test_more_constraints_than_dofs_matches_dense(self, graph):
@@ -962,7 +979,11 @@ class SparseNewtonTest(parameterized.TestCase):
     results = []
     for sparse in (False, True):
       _, _, m, d = test_data.fixture(
-        xml=xml, keyframe=0, nworld=1, nconmax=64, njmax=128,
+        xml=xml,
+        keyframe=0,
+        nworld=1,
+        nconmax=64,
+        njmax=128,
         overrides={
           "opt.solver": types.SolverType.NEWTON,
           "opt.cone": types.ConeType.ELLIPTIC,

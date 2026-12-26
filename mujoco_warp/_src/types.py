@@ -1108,6 +1108,10 @@ class Option:
                              contacts matched after this value is exceded will be ignored
     warn_overflow: overflow warning bitmask (OverflowType)
     deterministic: determinism bitmask (DeterminismType)
+    generalized_alpha_springs: if True, the discrete integrator advances passive joint, tendon and
+      zero-gain actuator springs with a second-order generalized-alpha rule instead of backward Euler:
+      resolved modes keep their authored damping and unresolved ones halve every step; controlled
+      actuators keep backward Euler
   """
 
   timestep: array("*", float)
@@ -1141,6 +1145,7 @@ class Option:
   run_rne_postconstraint: bool
   run_qacc_smooth: bool
   contact_sensor_maxmatch: int
+  generalized_alpha_springs: bool
   warn_overflow: int
   deterministic: int
 

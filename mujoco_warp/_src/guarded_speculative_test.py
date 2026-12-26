@@ -113,8 +113,8 @@ class GuardedSpeculativeTest(parameterized.TestCase):
       self.assertLess(peak, 0.04)
       self.assertEqual(int(wd.overflow.numpy()[0]), 0)
 
-  @parameterized.parameters("cpu", "cuda:0")
-  def test_zero_gravity_spring_recontact_settles(self, device):
+  @parameterized.product(device=("cpu", "cuda:0"), generalized_alpha_springs=(False, True))
+  def test_zero_gravity_spring_recontact_settles(self, device, generalized_alpha_springs):
     if device == "cuda:0" and not wp.is_cuda_available():
       self.skipTest("CUDA device required")
     fixture = Path(__file__).parents[1] / "test_data" / "discrete_recontact_zero_gravity.xml"
@@ -123,16 +123,19 @@ class GuardedSpeculativeTest(parameterized.TestCase):
     dof = int(m.joint("twig").dofadr[0])
     with wp.ScopedDevice(device):
       wm, wd = _data(m, d)
+      wm.opt.generalized_alpha_springs = generalized_alpha_springs
       if device == "cuda:0":
         with wp.ScopedCapture(force_module_load=True) as cap:
           mjw.step(wm, wd)
       peak = 0.0
-      for i in range(250):
+      # Without backward Euler's damping the twig rings down physically, as at a 0.1 ms step.
+      settle, steps = (400, 500) if generalized_alpha_springs else (150, 250)
+      for i in range(steps):
         if device == "cuda:0":
           wp.capture_launch(cap.graph)
         else:
           mjw.step(wm, wd)
-        if i >= 150:
+        if i >= settle:
           peak = max(peak, float(abs(wd.qvel.numpy()[0, dof])) * 0.115)
       # Without a separated guard the tip keeps moving at 20 mm/s at 83 Hz.
       # The resting fixture may still have an ordinary compressed contact.

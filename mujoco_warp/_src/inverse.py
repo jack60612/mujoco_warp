@@ -250,6 +250,8 @@ def inv_constraint(m: Model, d: Data):
 def inverse(m: Model, d: Data):
   """Inverse dynamics."""
   forward.check_discrete(m)
+  if m.opt.generalized_alpha_springs:
+    raise NotImplementedError("inverse dynamics needs the previous step's acceleration with generalized_alpha_springs")
   forward.fwd_position(m, d)
   sensor.sensor_pos(m, d)
   forward.fwd_velocity(m, d, skip_com_vel=forward.needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
