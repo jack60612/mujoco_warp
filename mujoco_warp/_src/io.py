@@ -2108,13 +2108,31 @@ def put_model(
   mean_width = max(1, (pair_count + nlevel - 1) // nlevel)
   m.block_dim.factor_LD_sparse_fused = max(64, min(512, 1 << (mean_width - 1).bit_length()))
 
-  # Each sparse row's off-diagonal columns are its DOF ancestors. Stable
-  # grouping by destination level retains ascending source row within a level.
-  ldlt_entries = sparse_dof[m_rows] & (m_rows != m_cols)
-  update_cols = m_cols[ldlt_entries]
-  levels = row_width[update_cols] - 1
-  order = np.argsort(levels, kind="stable")
-  updates = np.column_stack((update_cols, m_rows[ldlt_entries], m_adrs[ldlt_entries]))[order]
+  # Walk the actual kinematic parent chains, including any ancestors omitted
+  # from compressed mass rows. Group updates stably to retain source order.
+  ancestor_count = np.zeros(mjm.nv + 1, dtype=np.int32)
+  dof_depth = np.zeros(mjm.nv + 1, dtype=np.int32)
+  for k, parent in enumerate(dof_parent):
+    ancestor_count[k] = ancestor_count[parent] + (parent >= 0)
+    if row_width[k] != 1:
+      dof_depth[k] = dof_depth[parent] + 1
+  source = np.flatnonzero(sparse_dof & (row_width > 1) & (dof_parent >= 0))
+  count = ancestor_count[source]
+  end = np.cumsum(count)
+  offset = end - count
+  updates = np.empty((int(end[-1]) if end.size else 0, 3), dtype=np.int32)
+  parent = dof_parent[source]
+  adr = mjm.M_rowadr[source] + row_width[source] - 2
+  while source.size:
+    updates[offset, 0] = parent
+    updates[offset, 1] = source
+    updates[offset, 2] = adr
+    parent = dof_parent[parent]
+    alive = parent >= 0
+    source, parent = source[alive], parent[alive]
+    offset, adr = offset[alive] + 1, adr[alive] - 1
+  levels = dof_depth[updates[:, 0]]
+  updates = updates[np.argsort(levels, kind="stable")]
   level_widths = np.bincount(levels)
   level_offsets = np.r_[0, np.cumsum(level_widths[level_widths != 0])]
   m.qLD_updates = tuple(
@@ -3286,7 +3304,7 @@ def _init_free_tree_workspace(mjm: mujoco.MjModel, d: types.Data):
   d._free_tree_workspace = free_tree.Workspace(d, count) if count else None
 
 
-def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
+def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data, efm: dict):
   # A cuSOLVER handle and its private stream must be created before graph capture.
   d._tree_mass_workspace = None
   if (
@@ -3303,7 +3321,7 @@ def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data):
     if d.efm_inverse64.shape[1]:
       from mujoco_warp._src import tree_mass
 
-      d._tree_mass_workspace = tree_mass.create(mjm, d)
+      d._tree_mass_workspace = tree_mass.create(mjm, d, efm)
 
 
 def _allocate_island_arrays(
@@ -3730,7 +3748,7 @@ def make_data(
   d.dof_cdof.fill_(-1)
   d.cdof_dof.fill_(-1)
 
-  _init_sparse_newton_backend(mjm, d)
+  _init_sparse_newton_backend(mjm, d, efm)
   _init_kinematics_workspace(mjm, d)
   _init_free_tree_workspace(mjm, d)
   _init_speculative_workspace(mjm, d)
@@ -4135,7 +4153,7 @@ def put_data(
   d.cdof_dof.fill_(-1)
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
-  _init_sparse_newton_backend(mjm, d)
+  _init_sparse_newton_backend(mjm, d, efm)
   _init_kinematics_workspace(mjm, d)
   _init_free_tree_workspace(mjm, d)
   _init_speculative_workspace(mjm, d)

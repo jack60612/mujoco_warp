@@ -176,8 +176,8 @@ def _actuator_dofs(mjm, actuator):
   return None
 
 
-def create(mjm, d):
-  """Allocate a model-specific, graph-safe workspace for the eligible sparse path."""
+def create(mjm, d, layout):
+  """Allocate a graph-safe workspace from the symbolic rows used to size the data."""
   from mujoco_warp._src import io
 
   if (
@@ -192,8 +192,7 @@ def create(mjm, d):
     return None
   if mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0:
     return None
-  layout = io._efm_layout(mjm)
-  if not layout["active"] or io._efm_inverse_parents(layout) is None:
+  if not layout["size"] or io._efm_inverse_parents(layout) is None:
     return None
 
   # v4 may omit simple-DOF ancestors from M; use its actual indexed rows,
