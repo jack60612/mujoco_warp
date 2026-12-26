@@ -3267,22 +3267,25 @@ def rne_postconstraint(m: Model, d: Data):
     outputs=[d.cfrc_ext],
   )
 
-  # Equality constraint forces - only if model has equality constraints
-  if m.neq > 0:
+  # Only connect and weld equalities produce body wrenches. Their rows
+  # precede the other equality types in the constraint buffer.
+  nconnect = m.eq_connect_adr.size
+  nweld = m.eq_wld_adr.size
+  if nconnect or nweld:
     # Allocate inline counters and count from efc data
     ne_connect = wp.zeros((d.nworld,), dtype=int)
     ne_weld = wp.zeros((d.nworld,), dtype=int)
 
     wp.launch(
       _count_equality_constraints,
-      dim=(d.nworld, d.njmax),  # TODO(team): launch over max equality constraints
+      dim=(d.nworld, min(d.njmax, 3 * nconnect + 6 * nweld)),
       inputs=[m.eq_type, d.ne, d.efc.type, d.efc.id],
       outputs=[ne_connect, ne_weld],
     )
 
     wp.launch(
       _cfrc_ext_equality(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-      dim=(d.nworld, m.neq),
+      dim=(d.nworld, nconnect + nweld),
       inputs=[
         m.body_rootid,
         m.site_bodyid,
@@ -3304,27 +3307,33 @@ def rne_postconstraint(m: Model, d: Data):
     )
 
   # cfrc_ext += contacts
-  wp.launch(
-    _cfrc_ext_contact(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-    dim=(d.naconmax,),
-    inputs=[
-      m.opt.cone,
-      m.body_rootid,
-      m.geom_bodyid,
-      d.subtree_com,
-      d.contact.pos,
-      d.contact.frame,
-      d.contact.friction,
-      d.contact.dim,
-      d.contact.geom,
-      d.contact.efc_address,
-      d.contact.worldid,
-      d.contact.adhesion,
-      d.efc.force,
-      d.nacon,
-    ],
-    outputs=[d.cfrc_ext],
-  )
+  def _contact_forces():
+    wp.launch(
+      _cfrc_ext_contact(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+      dim=(d.naconmax,),
+      inputs=[
+        m.opt.cone,
+        m.body_rootid,
+        m.geom_bodyid,
+        d.subtree_com,
+        d.contact.pos,
+        d.contact.frame,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.geom,
+        d.contact.efc_address,
+        d.contact.worldid,
+        d.contact.adhesion,
+        d.efc.force,
+        d.nacon,
+      ],
+      outputs=[d.cfrc_ext],
+    )
+
+  if m.opt.graph_conditional and d.nacon.device.is_capturing:
+    wp.capture_if(d.nacon, on_true=_contact_forces)
+  else:
+    _contact_forces()
 
   # cfrc_ext += spatial tendons
   if m.ntendon > 0:

@@ -132,26 +132,23 @@ def _hfield_filter(
   geom2.pos = pos
   geom2.rot = mat1T @ geom2.rot
 
-  # use support functions for tight AABB bounds
-  xmax = support(geom2, geomtype2, wp.vec3(1.0, 0.0, 0.0)).point[0]
-  xmin = support(geom2, geomtype2, wp.vec3(-1.0, 0.0, 0.0)).point[0]
-  ymax = support(geom2, geomtype2, wp.vec3(0.0, 1.0, 0.0)).point[1]
-  ymin = support(geom2, geomtype2, wp.vec3(0.0, -1.0, 0.0)).point[1]
-  zmax = support(geom2, geomtype2, wp.vec3(0.0, 0.0, 1.0)).point[2]
+  # Try vertical separation first so geoms above the terrain need no XY supports.
   zmin = support(geom2, geomtype2, wp.vec3(0.0, 0.0, -1.0)).point[2]
-
-  # box-box test
-  if (
-    (xmin - margin > size1[0])
-    or (xmax + margin < -size1[0])
-    or (ymin - margin > size1[1])
-    or (ymax + margin < -size1[1])
-    or (zmin - margin > size1[2])
-    or (zmax + margin < -size1[3])
-  ):
+  if zmin - margin > size1[2]:
     return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
-  else:
-    return False, xmin, xmax, ymin, ymax, zmin, zmax
+  zmax = support(geom2, geomtype2, wp.vec3(0.0, 0.0, 1.0)).point[2]
+  if zmax + margin < -size1[3]:
+    return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
+
+  xmin = support(geom2, geomtype2, wp.vec3(-1.0, 0.0, 0.0)).point[0]
+  xmax = support(geom2, geomtype2, wp.vec3(1.0, 0.0, 0.0)).point[0]
+  if xmin - margin > size1[0] or xmax + margin < -size1[0]:
+    return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
+  ymin = support(geom2, geomtype2, wp.vec3(0.0, -1.0, 0.0)).point[1]
+  ymax = support(geom2, geomtype2, wp.vec3(0.0, 1.0, 0.0)).point[1]
+  if ymin - margin > size1[1] or ymax + margin < -size1[1]:
+    return True, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL
+  return False, xmin, xmax, ymin, ymax, zmin, zmax
 
 
 @wp.func
