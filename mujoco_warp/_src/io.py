@@ -3338,6 +3338,9 @@ def _init_free_tree_workspace(mjm: mujoco.MjModel, d: types.Data):
 
 
 def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data, efm: dict):
+  from mujoco_warp._src import leaf_mass
+
+  d._leaf_mass_workspace = leaf_mass.create(mjm, d, efm)
   # A cuSOLVER handle and its private stream must be created before graph capture.
   d._tree_mass_workspace = None
   if (
@@ -3351,7 +3354,7 @@ def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data, efm: dict):
     and is_sparse(mjm)
   ):
     d._sparse_newton_backend = sparse_newton_cusolver.Backend()
-    if d.efm_inverse64.shape[1]:
+    if d.efm_inverse64.shape[1] and d._leaf_mass_workspace is None:
       from mujoco_warp._src import tree_mass
 
       d._tree_mass_workspace = tree_mass.create(mjm, d, efm)

@@ -17,10 +17,10 @@
 
 import warp as wp
 
-from mujoco_warp._src.types import DeterminismType
-from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import Q_LD_BLOCK_COMPACT
 from mujoco_warp._src.types import Q_LD_BLOCK_SPARSE
+from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.warp_util import cache_kernel
 
 
@@ -275,6 +275,12 @@ def factor_general(m, d, matrix, factor, diag, prefix):
 def factor_effective(m, d, matrix, factor, diag, build_factor: bool = True):
   """Factor the coupled metric and report whether its inverse was also built."""
   from mujoco_warp._src import sparse_newton_cusolver
+
+  if getattr(d, "_leaf_mass_workspace", None) is not None:
+    from mujoco_warp._src import leaf_mass
+
+    leaf_mass.factor(m, d, matrix, factor, diag)
+    return False  # The normal inverse build back-substitutes the eliminated leaf rows.
 
   if (
     getattr(d, "_tree_mass_workspace", None) is not None
