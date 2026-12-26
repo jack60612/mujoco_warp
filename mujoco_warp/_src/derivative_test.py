@@ -2984,10 +2984,10 @@ class DerivativeTest(parameterized.TestCase):
 
     if nworld == 2:
       # A detached site's coefficients change only in the released world.
-      before = d.qacc_smooth.numpy()
+      before = d.qacc_smooth.numpy().copy()
       probe = wp.ones_like(res_wp)
       derivative.eff_mul_m(m, d, res_wp, probe)
-      attached_product = res_wp.numpy()
+      attached_product = res_wp.numpy().copy()
       a = mjm.actuator("world_ref").id
       mjm.actuator_biasprm[a, 2] = 0.0
       local_bias = np.broadcast_to(m.actuator_biasprm.numpy(), (nworld, mjm.nactuator, 10)).copy()

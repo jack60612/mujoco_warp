@@ -181,6 +181,15 @@ class LeafMassTest(parameterized.TestCase):
       mass64.factor_general(m, d, d.efm_qH64, reference, diagonal, "efm_qH_")
       np.testing.assert_array_equal(d.efm_qHLD64.numpy(), reference.numpy())
       np.testing.assert_array_equal(d.efm_qHDiagInv64.numpy(), diagonal.numpy())
+      # Unrelated models retain the original accumulation order even if several
+      # actuators share site endpoints.
+      rhs = wp.array(np.random.default_rng(31).standard_normal((1, m.nv)).astype(np.float32), dtype=float)
+      product = wp.empty((1, m.nv), dtype=wp.float64)
+      derivative.eff_mul_m64(m, d, product, rhs)
+      actual = product.numpy().copy()
+      m.actuator_metric_blocks = wp.empty(0, dtype=wp.vec4i)
+      derivative.eff_mul_m64(m, d, product, rhs)
+      np.testing.assert_array_equal(product.numpy(), actual)
 
 
 if __name__ == "__main__":

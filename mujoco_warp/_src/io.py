@@ -1325,18 +1325,6 @@ def put_model(
         raise ValueError(f"mjwarp_refsite_transport must name site-pair actuators; got {name!r}")
       m.actuator_refsite_transport[i] = True
 
-  site_pairs: dict[tuple[int, ...], list[int]] = {}
-  if mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE:
-    for a, ((site, refsite), transmission) in enumerate(zip(mjm.actuator_trnid, mjm.actuator_trntype, strict=True)):
-      key = (int(site), int(refsite)) if transmission == mujoco.mjtTrn.mjTRN_SITE and refsite >= 0 else (a,)
-      site_pairs.setdefault(key, []).append(a)
-  blocks = []
-  if any(len(rows) > 1 for rows in site_pairs.values()):
-    for rows in site_pairs.values():
-      for start in range(0, len(rows), 4):
-        block = rows[start : start + 4]
-        blocks.append(block + [-1] * (4 - len(block)))
-  m.actuator_metric_blocks = np.asarray(blocks, dtype=np.int32).reshape(-1, 4)
   # TODO(team): remove once mujoco >= 4.0.2 is required. Checks the field rather than the version,
   # since releases up to 4.0.1 and 4.0.2.dev builds before flex_cellempty was added lack it.
   if not hasattr(mjm, "flex_celladr"):
@@ -2034,6 +2022,23 @@ def put_model(
 
   efm = _efm_layout(mjm)
   m.efm_qH_coupled = efm["active"]
+  site_pairs: dict[tuple[int, ...], list[int]] = {}
+  if efm["active"]:
+    for a, ((site, refsite), transmission) in enumerate(zip(mjm.actuator_trnid, mjm.actuator_trntype, strict=True)):
+      key = (int(site), int(refsite)) if transmission == types.TrnType.SITE and refsite >= 0 else (a,)
+      site_pairs.setdefault(key, []).append(a)
+  blocks = []
+  if any(len(rows) > 1 for rows in site_pairs.values()):
+    from mujoco_warp._src import leaf_mass
+
+    # Grouping changes dot-product order. Leave the original matvec in place
+    # for models that have no pendant single-host free body.
+    if leaf_mass._leaf_starts(mjm, efm):
+      for rows in site_pairs.values():
+        for start in range(0, len(rows), 4):
+          block = rows[start : start + 4]
+          blocks.append(block + [-1] * (4 - len(block)))
+  m.actuator_metric_blocks = np.asarray(blocks, dtype=np.int32).reshape(-1, 4)
   for name in (
     "rownnz",
     "rowadr",
