@@ -146,10 +146,19 @@ def add_rod_twist(
 
 @wp.func
 def _coupling(
-  w: int, adr: int, ten_adr: wp.array[int], ten_pair: wp.array[wp.vec3i],
-  act_adr: wp.array[int], act_pair: wp.array[wp.vec3i], ten_J: wp.array2d[float],
-  moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], moment_col: wp.array2d[int],
-  moment: wp.array2d[float], ts: wp.array2d[float], acts: wp.array2d[float],
+  w: int,
+  adr: int,
+  ten_adr: wp.array[int],
+  ten_pair: wp.array[wp.vec3i],
+  act_adr: wp.array[int],
+  act_pair: wp.array[wp.vec3i],
+  ten_J: wp.array2d[float],
+  moment_nnz: wp.array2d[int],
+  moment_adr: wp.array2d[int],
+  moment_col: wp.array2d[int],
+  moment: wp.array2d[float],
+  ts: wp.array2d[float],
+  acts: wp.array2d[float],
 ) -> wp.float64:
   value = wp.float64(0.0)
   for p in range(ten_adr[adr], ten_adr[adr + 1]):
@@ -157,10 +166,20 @@ def _coupling(
     value += wp.float64(ts[w, pair[0]]) * wp.float64(ten_J[w, pair[1]]) * wp.float64(ten_J[w, pair[2]])
   for p in range(act_adr[adr], act_adr[adr + 1]):
     pair = act_pair[p]
-    row = _find(moment_adr[w, pair[0]], moment_nnz[w, pair[0]], pair[1], moment_col[w])
-    col = _find(moment_adr[w, pair[0]], moment_nnz[w, pair[0]], pair[2], moment_col[w])
+    a = pair[0]
+    scale = acts[w, a]
+    if scale == 0.0:
+      continue
+    base = moment_adr[w, a]
+    if pair[1] < 0:
+      row = base - pair[1] - 1
+      col = base - pair[2] - 1
+    else:
+      nnz = moment_nnz[w, a]
+      row = _find(base, nnz, pair[1], moment_col[w])
+      col = _find(base, nnz, pair[2], moment_col[w])
     if row >= 0 and col >= 0:
-      value += wp.float64(acts[w, pair[0]]) * wp.float64(moment[w, row]) * wp.float64(moment[w, col])
+      value += wp.float64(scale) * wp.float64(moment[w, row]) * wp.float64(moment[w, col])
   return value
 
 

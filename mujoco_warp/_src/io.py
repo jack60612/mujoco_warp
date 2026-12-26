@@ -815,6 +815,14 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
       elif trn == int(mujoco.mjtTrn.mjTRN_TENDON):
         adr, nnz = ten_rowadr[id0], ten_rownnz[id0]
         dofs = np.unique(mjm.ten_J_colind[adr : adr + nnz])
+      elif trn == int(mujoco.mjtTrn.mjTRN_SITE) and id1 >= 0:
+        # Refsite transmission emits its exact, sorted non-common DOF chains
+        # even for zero-valued entries. Encode row-local moment slots directly.
+        first = _body_dof_chain(mjm, int(mjm.site_bodyid[id0]))
+        second = _body_dof_chain(mjm, int(mjm.site_bodyid[id1]))
+        dofs = np.setxor1d(first, second).astype(np.int32, copy=False)
+        actuator_sources.append((a, dofs, -1 - np.arange(len(dofs), dtype=np.int32)))
+        continue
       elif trn in (int(mujoco.mjtTrn.mjTRN_SITE), int(mujoco.mjtTrn.mjTRN_SLIDERCRANK)):
         dofs = np.unique(
           _body_dof_chain(mjm, int(mjm.site_bodyid[id0]))
@@ -1316,6 +1324,19 @@ def put_model(
       if i < 0 or mjm.actuator_trntype[i] != types.TrnType.SITE or mjm.actuator_trnid[i, 1] < 0:
         raise ValueError(f"mjwarp_refsite_transport must name site-pair actuators; got {name!r}")
       m.actuator_refsite_transport[i] = True
+
+  site_pairs: dict[tuple[int, ...], list[int]] = {}
+  if mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE:
+    for a, ((site, refsite), transmission) in enumerate(zip(mjm.actuator_trnid, mjm.actuator_trntype, strict=True)):
+      key = (int(site), int(refsite)) if transmission == mujoco.mjtTrn.mjTRN_SITE and refsite >= 0 else (a,)
+      site_pairs.setdefault(key, []).append(a)
+  blocks = []
+  if any(len(rows) > 1 for rows in site_pairs.values()):
+    for rows in site_pairs.values():
+      for start in range(0, len(rows), 4):
+        block = rows[start : start + 4]
+        blocks.append(block + [-1] * (4 - len(block)))
+  m.actuator_metric_blocks = np.asarray(blocks, dtype=np.int32).reshape(-1, 4)
   # TODO(team): remove once mujoco >= 4.0.2 is required. Checks the field rather than the version,
   # since releases up to 4.0.1 and 4.0.2.dev builds before flex_cellempty was added lack it.
   if not hasattr(mjm, "flex_celladr"):
@@ -2636,6 +2657,7 @@ def put_model(
       "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
       "ngeom_exclude": len(m.geom_exclude_signature),
       "nactuator_refsite_transport": len(m.actuator_refsite_transport),
+      "nactuator_metric_blocks": len(m.actuator_metric_blocks),
       "nM_elemid": m.M_elemid.shape[0],
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),

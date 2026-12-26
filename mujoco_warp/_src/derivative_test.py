@@ -2916,6 +2916,12 @@ class DerivativeTest(parameterized.TestCase):
           <motor name="inactive" joint="j0"/>
           <dcmotor joint="j1" motorconst="1.5" resistance="0.8"/>
           <muscle tendon="t0" lengthrange="0.1 0.6"/>
+          <general name="world_ref" site="s2" refsite="s0" gear="0 0 1 0 0 0"
+                   gainprm="0" biastype="affine" biasprm="0 0 -1.5"/>
+          <general name="world_ref_aux" site="s2" refsite="s0" gear="0 0 -0.5 0 0 0"
+                   gainprm="0" biastype="affine" biasprm="0 0 -2"/>
+          <general name="parent_ref" site="s2" refsite="s1" gear="0 0 1 0 0 0"
+                   gainprm="0" biastype="affine" biasprm="0 0 -0.3"/>
         </actuator>
       </mujoco>
       """,
@@ -2952,6 +2958,8 @@ class DerivativeTest(parameterized.TestCase):
       self.assertEqual(mjd_ref.efm_tid[0], 1)
       self.assertIn(0, mjd_ref.efm_aid[: mjd_ref.nefmA])
       self.assertIn(2, mjd_ref.efm_aid[: mjd_ref.nefmA])
+      self.assertIn(mjm.actuator("world_ref").id, mjd_ref.efm_aid[: mjd_ref.nefmA])
+      self.assertIn(mjm.actuator("parent_ref").id, mjd_ref.efm_aid[: mjd_ref.nefmA])
       self.assertNotIn(1, mjd_ref.efm_aid[: mjd_ref.nefmA])
       # MuJoCo packs active values; MJWarp indexes them by tendon/actuator ID.
       # Poison unused CPU tails so accidental full-array comparisons always fail.
@@ -2973,6 +2981,29 @@ class DerivativeTest(parameterized.TestCase):
     derivative.eff_mul_m(m, d, res_wp, d.qacc_smooth)
     expected_rhs = mjd.qfrc_smooth + mjd.efm_c + mjd.efm_ca
     _assert_eq(res_wp.numpy()[0], expected_rhs, "eff_mul_m")
+
+    if nworld == 2:
+      # A detached site's coefficients change only in the released world.
+      before = d.qacc_smooth.numpy()
+      probe = wp.ones_like(res_wp)
+      derivative.eff_mul_m(m, d, res_wp, probe)
+      attached_product = res_wp.numpy()
+      a = mjm.actuator("world_ref").id
+      mjm.actuator_biasprm[a, 2] = 0.0
+      local_bias = np.broadcast_to(m.actuator_biasprm.numpy(), (nworld, mjm.nactuator, 10)).copy()
+      local_bias[0, a, 2] = 0.0
+      m.actuator_biasprm = wp.array(local_bias, dtype=m.actuator_biasprm.dtype)
+      mujoco.mj_forward(mjm, mjd)
+      mjw.forward(m, d)
+      detached = d.qacc_smooth.numpy()
+      _assert_eq(detached[0], mjd.qacc_smooth, "detached site qacc_smooth")
+      _assert_eq(detached[1], before[1], "attached world qacc_smooth")
+      derivative.eff_mul_m(m, d, res_wp, probe)
+      detached_product = res_wp.numpy()
+      self.assertFalse(np.allclose(detached_product[0], attached_product[0]))
+      _assert_eq(detached_product[1], attached_product[1], "attached world eff_mul_m")
+      derivative.eff_mul_m(m, d, res_wp, d.qacc_smooth)
+      _assert_eq(res_wp.numpy()[0], mjd.qfrc_smooth + mjd.efm_c + mjd.efm_ca, "detached site eff_mul_m")
 
   @parameterized.product(
     scenario=("basic", "inertia_box"),

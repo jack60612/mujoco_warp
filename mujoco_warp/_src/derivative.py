@@ -3296,6 +3296,95 @@ def _eff_mul_add_actuator(check_skip: bool, max_records: int, deterministic: boo
   return kernel
 
 
+@cache_kernel
+def _eff_mul_actuator_blocks(check_skip: bool, double: bool, width: int):
+  scalar = wp.float64 if double else wp.float32
+  vec4 = wp.vec4d if double else wp.vec4
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    blocks: wp.array[wp.vec4i],
+    moment_nnz: wp.array2d[int],
+    moment_adr: wp.array2d[int],
+    moment_col: wp.array2d[int],
+    moment: wp.array2d[float],
+    scale: wp.array2d[float],
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    res: wp.array2d[scalar],
+  ):
+    w, row, lane = wp.tid()
+    if wp.static(check_skip):
+      if skip[w]:
+        return
+
+    rows = blocks[row]
+    starts = wp.vec4i(0)
+    weights = vec4(0.0)
+    enabled = bool(False)
+    for k in range(4):
+      a = rows[k]
+      if a >= 0:
+        starts[k] = moment_adr[w, a]
+        weights[k] = scalar(scale[w, a])
+        enabled = enabled or weights[k] != scalar(0.0)
+    if not enabled:
+      return
+
+    n = moment_nnz[w, rows[0]]
+    dots = vec4(0.0)
+    for i in range(lane, n, wp.static(width)):
+      v = scalar(vec[w, moment_col[w, starts[0] + i]])
+      for k in range(4):
+        if weights[k] != scalar(0.0):
+          dots[k] += scalar(moment[w, starts[k] + i]) * v
+    if wp.static(width > 1):
+      for k in range(4):
+        dots[k] = wp.tile_sum(wp.tile(dots[k]))[0]
+    dots = wp.cw_mul(dots, weights)
+    for i in range(lane, n, wp.static(width)):
+      value = scalar(0.0)
+      for k in range(4):
+        if weights[k] != scalar(0.0):
+          value += scalar(moment[w, starts[k] + i]) * dots[k]
+      wp.atomic_add(res, w, moment_col[w, starts[0] + i], value)
+
+  return kernel
+
+
+def _add_metric_actuators(m, d, vec, skip, res, check_skip, double=False, deterministic=False):
+  if m.actuator_metric_blocks.size and not deterministic and wp.config.deterministic == wp.DeterministicMode.NOT_GUARANTEED:
+    width = 32 if vec.device.is_cuda else 1
+    wp.launch(
+      _eff_mul_actuator_blocks(check_skip, double, width),
+      dim=(d.nworld, m.actuator_metric_blocks.size, width),
+      inputs=[
+        m.actuator_metric_blocks,
+        d.moment_rownnz,
+        d.moment_rowadr,
+        d.moment_colind,
+        d.actuator_moment,
+        d.efm_as,
+        vec,
+        skip,
+      ],
+      outputs=[res],
+      block_dim=width,
+    )
+  elif m.nactuator:
+    kernel = (
+      _eff_mul_add_actuator64(check_skip)
+      if double
+      else _eff_mul_add_actuator(check_skip, actuator_moment_records(m, d) if deterministic else 0, deterministic)
+    )
+    wp.launch(
+      kernel,
+      dim=(d.nworld, m.nactuator),
+      inputs=[d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, d.efm_as, vec, skip],
+      outputs=[res],
+    )
+
+
 @wp.kernel
 def _eff_rhs(
   # Model:
@@ -5834,13 +5923,9 @@ def eff_mul_m64(
       ],
       outputs=[res64],
     )
-  if m.nactuator > 0:
-    wp.launch(
-      _eff_mul_add_actuator64(check_skip),
-      dim=(d.nworld, m.nactuator),
-      inputs=[d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, d.efm_as, vec, skip_arr],
-      outputs=[res64],
-    )
+  _add_metric_actuators(
+    m, d, vec, skip_arr, res64, check_skip, double=True, deterministic=bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  )
 
 
 @event_scope
@@ -5900,20 +5985,7 @@ def eff_mul_m(
       ],
       outputs=[res],
     )
-    wp.launch(
-      _eff_mul_add_actuator(check_skip, actuator_moment_records(m, d) if det_atomics else 0, det_atomics),
-      dim=(d.nworld, m.nactuator),
-      inputs=[
-        d.moment_rownnz,
-        d.moment_rowadr,
-        d.moment_colind,
-        d.actuator_moment,
-        d.efm_as,
-        vec,
-        skip_arr,
-      ],
-      outputs=[res],
-    )
+    _add_metric_actuators(m, d, vec, skip_arr, res, check_skip, deterministic=det_atomics)
     if m.nflexrodedge > 0 and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
       wp.launch(
         _eff_mul_add_rod_twist(check_skip),

@@ -1599,6 +1599,7 @@ class Model:
     actuator_actnum: number of activation variables          (nactuator,)
     actuator_trnid: transmission id: joint, tendon, site     (nactuator, 2)
     actuator_refsite_transport: use driven point for reference linear velocity (empty or nactuator)
+    actuator_metric_blocks: groups of actuator rows sharing the same moment support, padded with -1
     actuator_cranklength: crank length for slider-crank      (*, nactuator)
     actuator_dynprm: dynamics parameters                     (*, nactuator, mjNDYN)
     actuator_gainprm: gain parameters                        (*, nactuator, mjNGAIN)
@@ -2230,6 +2231,7 @@ class Model:
   actuator_actnum: array("nactuator", int)
   actuator_trnid: array("nactuator", wp.vec2i)
   actuator_refsite_transport: array("nactuator_refsite_transport", bool)
+  actuator_metric_blocks: array("nactuator_metric_blocks", wp.vec4i)
   actuator_cranklength: array("*", "nactuator", float)
   actuator_dynprm: array("*", "nactuator", vec10)
   actuator_gainprm: array("*", "nactuator", vec10)
