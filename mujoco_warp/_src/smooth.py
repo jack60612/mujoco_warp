@@ -372,10 +372,7 @@ def _snapshot_kinematics(
     mp = mocap_pos[world, mocap]
     mq = mocap_quat[world, mocap]
     if compare and not changed:
-      changed = (
-        not _same_vec3_bits(mp, mocap_pos_out[world, mocap])
-        or not _same_quat_bits(mq, mocap_quat_out[world, mocap])
-      )
+      changed = not _same_vec3_bits(mp, mocap_pos_out[world, mocap]) or not _same_quat_bits(mq, mocap_quat_out[world, mocap])
     mocap_pos_out[world, mocap] = mp
     mocap_quat_out[world, mocap] = mq
   first = body_jntadr[body]
@@ -406,9 +403,8 @@ def _snapshot_kinematics(
       v = qpos[world, q]
       v0 = qpos0[world % qpos0.shape[0], q]
       if compare and not changed:
-        if (
-          wp.cast(v, wp.int32) != wp.cast(qpos_out[world, q], wp.int32)
-          or wp.cast(v0, wp.int32) != wp.cast(qpos0_out[world, q], wp.int32)
+        if wp.cast(v, wp.int32) != wp.cast(qpos_out[world, q], wp.int32) or wp.cast(v0, wp.int32) != wp.cast(
+          qpos0_out[world, q], wp.int32
         ):
           changed = True
       qpos_out[world, q] = v
@@ -728,15 +724,45 @@ def kinematics1(m: Model, d: Data):
         _snapshot_kinematics,
         dim=(d.nworld, m.nbody),
         inputs=[
-          m.body_treeid, m.body_mocapid, m.body_jntadr, m.body_jntnum, m.jnt_type, m.jnt_qposadr,
-          d.tree_awake, cache.valid, d.mocap_pos, d.mocap_quat, d.qpos, m.qpos0,
-          m.body_pos, m.body_quat, m.jnt_pos, m.jnt_axis,
-          d.xpos, d.xquat, d.xpos64, d.xanchor, d.xaxis, d.xanchor64,
+          m.body_treeid,
+          m.body_mocapid,
+          m.body_jntadr,
+          m.body_jntnum,
+          m.jnt_type,
+          m.jnt_qposadr,
+          d.tree_awake,
+          cache.valid,
+          d.mocap_pos,
+          d.mocap_quat,
+          d.qpos,
+          m.qpos0,
+          m.body_pos,
+          m.body_quat,
+          m.jnt_pos,
+          m.jnt_axis,
+          d.xpos,
+          d.xquat,
+          d.xpos64,
+          d.xanchor,
+          d.xaxis,
+          d.xanchor64,
         ],
         outputs=[
-          cache.dirty, cache.mocap_pos, cache.mocap_quat, cache.qpos, cache.qpos0,
-          cache.body_pos, cache.body_quat, cache.jnt_pos, cache.jnt_axis,
-          cache.xpos, cache.xquat, cache.xpos64, cache.xanchor, cache.xaxis, cache.xanchor64,
+          cache.dirty,
+          cache.mocap_pos,
+          cache.mocap_quat,
+          cache.qpos,
+          cache.qpos0,
+          cache.body_pos,
+          cache.body_quat,
+          cache.jnt_pos,
+          cache.jnt_axis,
+          cache.xpos,
+          cache.xquat,
+          cache.xpos64,
+          cache.xanchor,
+          cache.xaxis,
+          cache.xanchor64,
         ],
       )
     wp.launch(
@@ -2290,8 +2316,6 @@ def _factor_i_sparse(m: Model, d: Data, M: wp.array2d[float], L: wp.array2d[floa
   )
 
 
-
-
 @cache_kernel
 def _small_cholesky_factorize_block(block_size: int, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
@@ -2614,11 +2638,27 @@ def _cfrc_world_tiled(
     cfrc_int_out[worldid, 0] = frc
 
 
-def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array2d[wp.spatial_vector]] = None, enable_sleep: bool = False):
+def _rne_cfrc(
+  m: Model,
+  d: Data,
+  flg_cfrc_ext: bool = False,
+  cfrc_body: Optional[wp.array2d[wp.spatial_vector]] = None,
+  enable_sleep: bool = False,
+):
   """Computes cfrc_int: each body's force plus the forces of its subtree."""
   cfrc_body = cfrc_body if cfrc_body is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
-  wp.launch(_cfrc(enable_sleep), dim=[d.nworld, m.nbody], inputs=[m.body_treeid, d.cinert, d.cvel, d.cacc, d.cfrc_ext, d.tree_awake, flg_cfrc_ext], outputs=[cfrc_body])
-  wp.launch(_cfrc_subtree(enable_sleep), dim=(d.nworld, m.nbody), inputs=[m.body_treeid, m.body_subtreenum, cfrc_body, d.tree_awake], outputs=[d.cfrc_int])
+  wp.launch(
+    _cfrc(enable_sleep),
+    dim=[d.nworld, m.nbody],
+    inputs=[m.body_treeid, d.cinert, d.cvel, d.cacc, d.cfrc_ext, d.tree_awake, flg_cfrc_ext],
+    outputs=[cfrc_body],
+  )
+  wp.launch(
+    _cfrc_subtree(enable_sleep),
+    dim=(d.nworld, m.nbody),
+    inputs=[m.body_treeid, m.body_subtreenum, cfrc_body, d.tree_awake],
+    outputs=[d.cfrc_int],
+  )
   if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
     wp.launch_tiled(
       _cfrc_world_tiled, dim=d.nworld, inputs=[d.cfrc_int, m.body_tree[1]], outputs=[d.cfrc_int], block_dim=WORLD_SUM_BLOCK
@@ -2671,7 +2711,12 @@ def rne(m: Model, d: Data, flg_acc: bool = False, cfrc_int_in: Optional[wp.array
     _rne_cacc_world(m, d)
     _rne_cacc_forward(m, d, flg_acc=flg_acc)
     _rne_cfrc(m, d, cfrc_body=cfrc_body, enable_sleep=enable_sleep)
-    wp.launch(_qfrc_bias(enable_sleep), dim=[d.nworld, m.nv], inputs=[m.dof_bodyid, m.dof_treeid, d.cdof, d.cfrc_int, d.tree_awake], outputs=[d.qfrc_bias])
+    wp.launch(
+      _qfrc_bias(enable_sleep),
+      dim=[d.nworld, m.nv],
+      inputs=[m.dof_bodyid, m.dof_treeid, d.cdof, d.cfrc_int, d.tree_awake],
+      outputs=[d.qfrc_bias],
+    )
 
   if enable_sleep and d.nworld == 1 and m.opt.graph_conditional:
     wp.capture_if(d.ntree_awake, on_true=_run)
@@ -3920,7 +3965,7 @@ def com_vel(m: Model, d: Data):
 
 
 @cache_kernel
-def _transmission(deterministic: bool = False):
+def _transmission(deterministic: bool = False, has_refsite_transport: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3945,6 +3990,7 @@ def _transmission(deterministic: bool = False):
     ten_J_colind: wp.array[int],
     actuator_trntype: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
+    actuator_refsite_transport: wp.array[bool],
     actuator_cranklength: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
     body_isdofancestor: wp.array2d[int],
@@ -4263,6 +4309,12 @@ def _transmission(deterministic: bool = False):
 
         site_xpos = site_xpos_in[worldid, siteid]
         ref_xpos = site_xpos_in[worldid, refid]
+        ref_jacobian_point = ref_xpos
+        if wp.static(has_refsite_transport):
+          if actuator_refsite_transport[actid]:
+            # Use both bodies' velocities at the driven point. The equivalent
+            # pair of linear forces then acts at one point and has no net couple.
+            ref_jacobian_point = site_xpos
         ref_xquat = site_xquat_in[worldid, refid]
         ref_xmat = math.quat_to_mat(ref_xquat)
 
@@ -4338,7 +4390,7 @@ def _transmission(deterministic: bool = False):
             body_isdofancestor,
             subtree_com_in,
             cdof_in,
-            ref_xpos,
+            ref_jacobian_point,
             site_bodyid[refid],
             da,
             worldid,
@@ -4551,9 +4603,7 @@ def _transmission_body_moment_scale(
 
 
 @event_scope
-def transmission(
-  m: Model, d: Data, moment_nnz: Optional[wp.array] = None, ncon: Optional[wp.array] = None
-):
+def transmission(m: Model, d: Data, moment_nnz: Optional[wp.array] = None, ncon: Optional[wp.array] = None):
   """Computes actuator/transmission lengths and moments.
 
   Updates the actuator length and moments for all actuators in the model, including joint
@@ -4566,7 +4616,7 @@ def transmission(
     moment_nnz.zero_()
 
   wp.launch(
-    _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+    _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS), bool(m.actuator_refsite_transport.size)),
     dim=(d.nworld, m.nactuator),
     inputs=[
       m.nv,
@@ -4586,6 +4636,7 @@ def transmission(
       m.ten_J_colind,
       m.actuator_trntype,
       m.actuator_trnid,
+      m.actuator_refsite_transport,
       m.actuator_cranklength,
       m.actuator_gear,
       m.body_isdofancestor,

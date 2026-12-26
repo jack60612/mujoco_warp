@@ -1598,6 +1598,7 @@ class Model:
     actuator_actadr: first activation address; -1: stateless (nactuator,)
     actuator_actnum: number of activation variables          (nactuator,)
     actuator_trnid: transmission id: joint, tendon, site     (nactuator, 2)
+    actuator_refsite_transport: use driven point for reference linear velocity (empty or nactuator)
     actuator_cranklength: crank length for slider-crank      (*, nactuator)
     actuator_dynprm: dynamics parameters                     (*, nactuator, mjNDYN)
     actuator_gainprm: gain parameters                        (*, nactuator, mjNGAIN)
@@ -1746,7 +1747,7 @@ class Model:
                   -2 if skipped
                 collision id, else -1
     nxn_pairid_filtered: active subset of nxn_pairid
-    geom_exclude_signature: sorted unordered (g1 << 32) | g2 geom pairs excluded from automatic contacts
+    geom_exclude_signature: sorted (g1 << 32) | g2 unordered pairs excluded from automatic contacts
     pair_signature: sorted unordered (g1 << 32) | g2 keys for explicit contact pairs
     pair_signature_id: pair index in [0, npair) matching pair_signature
     geom_pair_type_count: count of max number of each
@@ -1817,7 +1818,7 @@ class Model:
     ten_J_pair_madr: native mass addresses with tendon products
     ten_J_pair_adr: offsets of tendon products for each mass address
     ten_J_pair: (tendon, row Jacobian address, column Jacobian address) triples
-    M_elemid: (row, col) -> CSR mass addresses, or -1 for absent entries; empty for large sparse models
+    M_elemid: (row, col) -> CSR mass address, or -1 if absent; empty for large sparse models
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
@@ -2228,6 +2229,7 @@ class Model:
   actuator_actadr: array("nactuator", int)
   actuator_actnum: array("nactuator", int)
   actuator_trnid: array("nactuator", wp.vec2i)
+  actuator_refsite_transport: array("nactuator_refsite_transport", bool)
   actuator_cranklength: array("*", "nactuator", float)
   actuator_dynprm: array("*", "nactuator", vec10)
   actuator_gainprm: array("*", "nactuator", vec10)

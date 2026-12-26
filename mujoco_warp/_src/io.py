@@ -1304,6 +1304,18 @@ def put_model(
 
   # create model
   m = types.Model(**{f.name: getattr(mjm, f.name, None) for f in dataclasses.fields(types.Model)})
+  # Optional balanced site pairs. Stock refsite actuators keep their original Jacobian.
+  m.actuator_refsite_transport = np.empty(0, dtype=bool)
+  text_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TEXT, "mjwarp_refsite_transport")
+  if text_id >= 0:
+    start = mjm.text_adr[text_id]
+    end = start + mjm.text_size[text_id] - 1
+    m.actuator_refsite_transport = np.zeros(mjm.nactuator, dtype=bool)
+    for name in bytes(mjm.text_data[start:end]).decode().split():
+      i = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
+      if i < 0 or mjm.actuator_trntype[i] != types.TrnType.SITE or mjm.actuator_trnid[i, 1] < 0:
+        raise ValueError(f"mjwarp_refsite_transport must name site-pair actuators; got {name!r}")
+      m.actuator_refsite_transport[i] = True
   # TODO(team): remove once mujoco >= 4.0.2 is required. Checks the field rather than the version,
   # since releases up to 4.0.1 and 4.0.2.dev builds before flex_cellempty was added lack it.
   if not hasattr(mjm, "flex_celladr"):
@@ -2135,9 +2147,7 @@ def put_model(
   updates = updates[np.argsort(levels, kind="stable")]
   level_widths = np.bincount(levels)
   level_offsets = np.r_[0, np.cumsum(level_widths[level_widths != 0])]
-  m.qLD_updates = tuple(
-    wp.array(updates[a:b], dtype=wp.vec3i) for a, b in zip(level_offsets[:-1], level_offsets[1:])
-  )
+  m.qLD_updates = tuple(wp.array(updates[a:b], dtype=wp.vec3i) for a, b in zip(level_offsets[:-1], level_offsets[1:]))
   m.qLD_all_updates = updates if len(updates) else np.zeros((1, 3), dtype=np.int32)
   m.qLD_level_offsets = level_offsets
   nv_int = int(mjm.nv)
@@ -2625,6 +2635,7 @@ def put_model(
       "nM_elemid": m.M_elemid.shape[0],
       "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
       "ngeom_exclude": len(m.geom_exclude_signature),
+      "nactuator_refsite_transport": len(m.actuator_refsite_transport),
       "nM_elemid": m.M_elemid.shape[0],
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),

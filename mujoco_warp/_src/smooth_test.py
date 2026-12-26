@@ -321,7 +321,9 @@ class SmoothTest(parameterized.TestCase):
       self.skipTest("CUDA captured sleeping kinematics")
     with wp.ScopedDevice("cuda:0"):
       xml = _TREE_XML.format(offset=150.0).replace(
-        "<mujoco>", '<mujoco><option><flag sleep="enable"/></option>', 1,
+        "<mujoco>",
+        '<mujoco><option><flag sleep="enable"/></option>',
+        1,
       )
       mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
       reference = mjw.make_data(mjm, nworld=2)
@@ -378,16 +380,22 @@ class SmoothTest(parameterized.TestCase):
     if not wp.is_cuda_available():
       self.skipTest("CUDA captured sleeping kinematics")
     with wp.ScopedDevice("cuda:0"):
-      xml = _TREE_XML.format(offset=150.0).replace(
-        "<mujoco>", '<mujoco><option><flag sleep="enable"/></option>', 1,
-      ).replace(
-        "</worldbody>",
-        '''<body name="mocap_root" mocap="true">
+      xml = (
+        _TREE_XML.format(offset=150.0)
+        .replace(
+          "<mujoco>",
+          '<mujoco><option><flag sleep="enable"/></option>',
+          1,
+        )
+        .replace(
+          "</worldbody>",
+          """<body name="mocap_root" mocap="true">
              <body name="mocap_child" pos="1 0 0">
                <joint type="hinge"/><geom size=".05"/>
              </body>
-           </body></worldbody>''',
-        1,
+           </body></worldbody>""",
+          1,
+        )
       )
       mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
       reference = mjw.make_data(mjm, nworld=2)
@@ -696,7 +704,7 @@ class SmoothTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(xml=xml)
     mjw.crb(m, d)
     mjw.factor_m(m, d)
-    values = np.array([[1., 2., 3., 4., 5., 6.]])
+    values = np.array([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]])
     rhs = wp.array(values.astype(np.float32), dtype=float)
     result = wp.zeros_like(rhs)
     mjw.solve_m(m, d, result, rhs)
@@ -1562,6 +1570,42 @@ class SmoothTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(d.actuator_length.numpy()[0], d.actuator_length.numpy()[1]))
+
+  def test_refsite_transport_balances_translational_damping(self):
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <option gravity="0 0 0" integrator="discrete"/>
+        <custom><text name="mjwarp_refsite_transport" data="balanced"/></custom>
+        <default><geom size=".1" contype="0" conaffinity="0"/><general gainprm="0" biastype="affine"/></default>
+        <worldbody>
+          <body><freejoint/><geom/><site name="reference"/></body>
+          <body pos="0 1 0"><freejoint/><geom/><site name="driven"/></body>
+        </worldbody>
+        <actuator>
+          <general name="balanced" site="driven" refsite="reference" gear="1 0 0 0 0 0" biasprm="0 0 -2"/>
+          <general name="stock" site="driven" refsite="reference" gear="1 0 0 0 0 0"/>
+        </actuator>
+      </mujoco>
+    """)
+    with wp.ScopedDevice("cpu"):
+      m, d = mjw.put_model(mjm), mjw.make_data(mjm)
+      velocity = np.zeros((1, mjm.nv), dtype=np.float32)
+      # Common world-space rotation has no relative linear velocity at the driven point.
+      velocity[0, [5, 6, 11]] = (1, -1, 1)
+      d.qvel.assign(velocity)
+      mjw.forward(m, d)
+      np.testing.assert_allclose(d.actuator_velocity.numpy()[0], (0, -1), atol=1e-6)
+
+      # When the fruit translates relative to its support, the equal and opposite
+      # forces and their transported moment leave both total P and L unchanged.
+      velocity.fill(0)
+      velocity[0, 6] = 1
+      d.qvel.assign(velocity)
+      mjw.forward(m, d)
+      force = d.qfrc_actuator.numpy()[0]
+      np.testing.assert_allclose(force[[0, 5, 6]], (2, -2, -2), atol=1e-6)
+      np.testing.assert_allclose(force[:3] + force[6:9], 0, atol=1e-6)
+      np.testing.assert_allclose(force[3:6] + force[9:] + np.cross((0, 1, 0), force[6:9]), 0, atol=1e-6)
 
   @parameterized.product(
     keyframe=list(range(4)), cone=list(ConeType), jacobian=[mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE]
@@ -2853,6 +2897,7 @@ class SmoothTest(parameterized.TestCase):
   @parameterized.parameters((150.0, -40.0, -7.0), (1000.0, -500.0, 200.0))
   def test_translation_invariance_far_offset(self, ox: float, oy: float, oz: float):
     """Articulated slender chains far from origin match origin without float32 cancellation."""
+
     def _build_chain(x: float, y: float, z: float) -> str:
       links = []
       depth = 12
@@ -2867,7 +2912,7 @@ class SmoothTest(parameterized.TestCase):
       links.append('  <body name="tip_load" pos="0.1 0 0">')
       links.append('    <joint type="hinge" axis="0 1 0" stiffness="0.5" damping="0.02"/>')
       links.append('    <geom type="sphere" size="0.02" density="1000"/>')
-      links.append('  </body>')
+      links.append("  </body>")
       for _ in range(depth):
         links.append("</body>")
       links.append(
@@ -2923,9 +2968,13 @@ class SmoothTest(parameterized.TestCase):
     # Build a 96-body tree so io._unary_chain_levels populates m.body_com_levels.
     branches = []
     for br in range(8):
-      seg = [f'<body name="b{br}_0" pos="{0.2 * br:.2f} 0 0"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size="0.02" mass="0.1"/>']
+      seg = [
+        f'<body name="b{br}_0" pos="{0.2 * br:.2f} 0 0"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size="0.02" mass="0.1"/>'
+      ]
       for k in range(1, 12):
-        seg.append(f'<body name="b{br}_{k}" pos="0 0 0.1"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size="0.02" mass="0.1"/>')
+        seg.append(
+          f'<body name="b{br}_{k}" pos="0 0 0.1"><joint type="hinge" axis="0 1 0"/><geom type="sphere" size="0.02" mass="0.1"/>'
+        )
       seg.extend(["</body>"] * 12)
       branches.append("".join(seg))
     xml = f"<mujoco><worldbody>{''.join(branches)}</worldbody></mujoco>"
