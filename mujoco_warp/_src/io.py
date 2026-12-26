@@ -3383,7 +3383,7 @@ def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data, efm: dict):
   d._tree_mass_workspace = None
   if (
     d.qacc.device.is_cuda
-    and d.nworld == 1
+    and (d.nworld == 1 or len(efm["colind"]) > 0)
     and d.newton_row_capacity > 0
     and mjm.nv >= sparse_newton_cusolver.MIN_ROW_NEWTON_NV
     and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON

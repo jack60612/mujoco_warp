@@ -89,13 +89,17 @@ def _wide_contact_state(mjm, high):
   return qpos, qvel
 
 
-def _wide_contact_data(mjm, *, nworld=1, newton_row_capacity=None):
+def _wide_contact_data(mjm, *, nworld=1, newton_row_capacity=None, native=None):
   nconmax = (mjm.ngeom - 1) + 16
   njmax = 3 * nconmax
-  return mjw.make_data(
-    mjm, nworld=nworld, nconmax=nconmax, njmax=njmax,
-    njmax_nnz=2 * njmax, newton_row_capacity=newton_row_capacity,
+  options = dict(
+    nworld=nworld,
+    nconmax=nconmax,
+    njmax=njmax,
+    njmax_nnz=2 * njmax,
+    newton_row_capacity=newton_row_capacity,
   )
+  return mjw.make_data(mjm, **options) if native is None else mjw.put_data(mjm, native, **options)
 
 
 def _native_forward(mjm, qvel, qpos=None):
@@ -161,10 +165,6 @@ def test_newton_dispatch_solves_and_reports_row_overflow(device):
     np.testing.assert_allclose(data.qfrc_constraint.numpy()[0], reference.qfrc_constraint.numpy()[0], atol=3e-3, rtol=3e-3)
     assert data.nefc.numpy()[0] == native.nefc
     assert not np.any(data.overflow.numpy())
-    multiple = mjw.make_data(large, nworld=2, nconmax=4, njmax=16, njmax_nnz=128)
-    assert not sparse_newton_cusolver.use_row_newton(model, multiple)
-    assert solver.create_solver_context(model, multiple).h.shape[1] > 0
-
     if device.startswith("cuda"):
       captured = mjw.make_data(large, nconmax=4, njmax=16, njmax_nnz=128)
       captured.qvel.assign(velocity.reshape(1, -1))
@@ -298,6 +298,41 @@ def test_automatic_row_capacity_switches_to_dof_space(device):
       np.testing.assert_array_equal(data.solver_niter.numpy(), reference.solver_niter.numpy())
 
 
+def test_batched_newton_crosses_row_bound_per_world_in_capture():
+  if not wp.is_cuda_available():
+    pytest.skip("CUDA unavailable")
+
+  with wp.ScopedDevice("cuda:0"):
+    mjm = _wide_contact_model()
+    model = mjw.put_model(mjm)
+    model.opt.deterministic = types.DeterminismType.ALL
+    data = _wide_contact_data(mjm, nworld=3, native=mujoco.MjData(mjm))
+    states = [_wide_contact_state(mjm, depth) for depth in (False, True, False)]
+    states[-1][1][::2] = -0.37
+    references = []
+    for qpos, qvel in states:
+      single = _wide_contact_data(mjm)
+      single.qpos.assign(qpos[None])
+      single.qvel.assign(qvel[None])
+      mjw.forward(model, single)
+      references.append(single)
+
+    with wp.ScopedCapture() as capture:
+      mjw.forward(model, data)
+
+    expected_rows = [int(ref.nefc.numpy()[0]) for ref in references]
+    assert 0 < expected_rows[0] <= data.newton_row_capacity < expected_rows[1]
+    for order in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+      data.qpos.assign(np.stack([states[i][0] for i in order]))
+      data.qvel.assign(np.stack([states[i][1] for i in order]))
+      data.qacc_warmstart.zero_()
+      data.qacc_constraint.zero_()
+      wp.capture_launch(capture.graph)
+      assert not np.any(data.overflow.numpy())
+      np.testing.assert_array_equal(data.nefc.numpy(), [expected_rows[i] for i in order])
+      for field in ("qacc", "qfrc_constraint"):
+        expected = np.concatenate([getattr(references[i], field).numpy() for i in order])
+        np.testing.assert_allclose(getattr(data, field).numpy(), expected, rtol=1e-6, atol=1e-6)
 
 
 @wp.kernel

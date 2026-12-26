@@ -25,8 +25,8 @@ from mujoco_warp._src.types import OverflowType
 MIN_ROW_NEWTON_NV = 256
 
 
-def use_row_newton(m: types.Model, d: types.Data) -> bool:
-  """Whether the exact row-space Newton path applies to this model and data."""
+def supports_row_newton(m: types.Model, d: types.Data) -> bool:
+  """Whether the discrete metric and Jacobian support exact row-space Newton."""
   return (
     m.opt.solver == types.SolverType.NEWTON
     and m.opt.integrator == types.IntegratorType.DISCRETE
@@ -37,10 +37,14 @@ def use_row_newton(m: types.Model, d: types.Data) -> bool:
     and m.nefmK == 0
     and not m.efm0_active
     and not m.has_flex_passive
-    and d.nworld == 1
     and d.newton_row_capacity > 0
     and m.nv >= MIN_ROW_NEWTON_NV
   )
+
+
+def use_row_newton(m: types.Model, d: types.Data) -> bool:
+  """Whether this solver workspace runs the row-space solve directly."""
+  return d.nworld == 1 and supports_row_newton(m, d)
 
 
 

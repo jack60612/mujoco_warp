@@ -460,6 +460,25 @@ def solve_general(m, d, factor, diag, x, y, prefix, done=None, tree_active=None,
   wp.launch(_demote(done is not None), dim=(d.nworld, m.nv), inputs=[done, out], outputs=[x])
 
 
+def solve_effective64(m, d, x, y, done):
+  """Solve the coupled effective metric without demoting the right-hand side or solution."""
+  active = d.tree_awake if m.opt.enableflags & EnableBit.SLEEP else None
+  _solve_sparse_launch(
+    m,
+    d,
+    d.efm_qHLD64,
+    d.efm_qHDiagInv64,
+    y,
+    x,
+    m.efm_qH_all_updates,
+    m.efm_qH_level_offsets,
+    len(m.efm_qH_level_offsets_host) - 1,
+    False,
+    done,
+    active,
+  )
+
+
 @cache_kernel
 def _inverse_build(enable_sleep: bool):
   @wp.kernel(module="unique", enable_backward=False)

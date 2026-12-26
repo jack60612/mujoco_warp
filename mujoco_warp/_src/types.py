@@ -3098,6 +3098,8 @@ class SolverContext:
   # Single-world automatic row/DOF selection, set from the built constraints.
   newton_rows_fit: Optional[wp.array] = None
   newton_nonempty_rows_fit: Optional[wp.array] = None
+  # Batched row-Newton has an LDL factor, not the precomputed single-world inverse.
+  row_effective64: bool = False
   qfrc_smooth_eff: Optional[wp.array] = None
   # discrete integrator effective-metric scratch built before the solver loop, which may run
   # inside wp.capture_while where memory cannot be allocated (None otherwise)

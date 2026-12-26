@@ -6955,8 +6955,9 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
       _compact_schur_rows, dim=d.nworld, inputs=[d.nefc, ctx.done, ctx.sparse_indices],
       outputs=[ctx.sparse_schur_rows, schur_inverse, ctx.sparse_schur_count], block_dim=128,
     )
-  if cuda and d.efm_inverse64.shape[1]:
-    mass64.solve_inverse64(m, d, ctx.sparse_z64, ctx.sparse_grad64, done=ctx.done)
+  if cuda and (d.efm_inverse64.shape[1] or ctx.row_effective64):
+    solve_metric = mass64.solve_inverse64 if d.efm_inverse64.shape[1] else mass64.solve_effective64
+    solve_metric(m, d, ctx.sparse_z64, ctx.sparse_grad64, done=ctx.done)
     wp.launch(
       _sparse_newton_jz64, dim=(d.nworld, stride_row),
       inputs=[d.nefc, ctx.done, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, ctx.sparse_z64, stride_row],
@@ -6983,7 +6984,7 @@ def _sparse_newton_update(m: types.Model, d: types.Data, ctx: SolverContext):
               ctx.sparse_beta, ctx.sparse_csc_count, ctx.sparse_csc_offset, ctx.sparse_csc_entries],
       outputs=[ctx.sparse_jtb64], block_dim=128,
     )
-    mass64.solve_inverse64(m, d, ctx.sparse_correction64, ctx.sparse_jtb64, done=ctx.done)
+    solve_metric(m, d, ctx.sparse_correction64, ctx.sparse_jtb64, done=ctx.done)
     wp.launch_tiled(
       _sparse_newton_direction64, dim=d.nworld,
       inputs=[
@@ -7949,6 +7950,51 @@ def init_context(
     _update_gradient(m, d, ctx, compact=compact)
 
 
+def _solver_world_array_views(obj, world: int) -> dict:
+  """Slice the world axis, preserving the model's periodic broadcasting rules."""
+  views = {}
+  for field in dataclasses.fields(obj):
+    value = getattr(obj, field.name)
+    if getattr(value, "_is_batched", False) and value.size and value.shape[0] > 1:
+      index = world % value.shape[0]
+      views[field.name] = value[index : index + 1]
+  return views
+
+
+def _solve_batched_row_newton(m: types.Model, d: types.Data):
+  """Reuse one row workspace and at most one fallback Hessian for independent worlds."""
+  key = (
+    m.nv,
+    m.efm_qH_maxrow,
+    m.opt.deterministic,
+    d.njmax,
+    d.newton_row_capacity,
+    d.newton_row_capacity_auto,
+  )
+  cached_key, ctx = getattr(d, "_batched_row_newton_context", (None, None))
+  if cached_key != key:
+    ctx = None
+  for world in range(d.nworld):
+    dw = dataclasses.replace(
+      d,
+      nworld=1,
+      efc=dataclasses.replace(d.efc, **_solver_world_array_views(d.efc, world)),
+      **_solver_world_array_views(d, world),
+    )
+    options = _solver_world_array_views(m.opt, world)
+    arrays = _solver_world_array_views(m, world)
+    mw = dataclasses.replace(m, opt=dataclasses.replace(m.opt, **options), **arrays) if options or arrays else m
+    if ctx is None:
+      if dw.qacc.device.is_cuda:
+        dw._sparse_newton_backend = d._sparse_newton_backend
+      ctx = create_solver_context(mw, dw, inplace_cholesky=True)
+      ctx.row_effective64 = True
+      d._batched_row_newton_context = (key, ctx)
+    # Contacts are shared and retain their absolute IDs in the sliced Jacobian.
+    # Each world's active rows select the solve space independently.
+    _solve(mw, dw, ctx)
+
+
 @event_scope
 def solve(m: types.Model, d: types.Data):
   if m.nv == 0:
@@ -7976,8 +8022,11 @@ def solve(m: types.Model, d: types.Data):
       island.compute_island_mapping(m, d)
     return
 
-  ctx = create_solver_context(m, d, inplace_cholesky=True)
-  _solve(m, d, ctx)
+  if d.nworld > 1 and sparse_newton_cusolver.supports_row_newton(m, d):
+    _solve_batched_row_newton(m, d)
+  else:
+    ctx = create_solver_context(m, d, inplace_cholesky=True)
+    _solve(m, d, ctx)
   if m.opt.noslip_iterations > 0:
     noslip(m, d)
 
