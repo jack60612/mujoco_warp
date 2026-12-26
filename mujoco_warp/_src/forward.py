@@ -1484,7 +1484,7 @@ def _advance(
     outputs=[d.qpos],
   )
 
-  if m.opt.integrator == IntegratorType.DISCRETE and m.free_articulated_roots.size:
+  if m.opt.integrator == IntegratorType.DISCRETE and (m.free_articulated_roots.size or m.free_connected_rigid_roots.size):
     free_tree.project(m, d)
 
   # compute whole-flex awake mask once for rod twist transport and flex plasticity

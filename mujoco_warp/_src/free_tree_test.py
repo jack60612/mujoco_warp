@@ -22,7 +22,6 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp._src import sleep
 
-
 _CHAIN = '''<mujoco>
   <option integrator="discrete" timestep=".002" gravity="0 0 -9.81" solver="Newton" tolerance="1e-8" iterations="500">
     <flag sleep="{sleep}"/>
@@ -148,12 +147,13 @@ class FreeTreeTest(parameterized.TestCase):
       f = data.qfrc_constraint.numpy()[0]
       d.qpos[:], d.qvel[:] = data.qpos.numpy()[0], data.qvel.numpy()[0]
     if case == 'connect':
-      # This is one coupled mechanism, not two freely moving trees. Keep the
-      # native step while the constraint is present, including its reaction.
       h = m.opt.timestep
-      np.testing.assert_allclose(d.qvel, v0 + h * data.qacc.numpy()[0], atol=2e-7, rtol=0)
-      self.assertGreater(np.linalg.norm(f[:3]), .1)
       offset = m.body_dofadr[roots[1]]
+      correction = d.qvel - (v0 + h * data.qacc.numpy()[0])
+      # A shared translation does not change the CONNECT solve or the shape velocity.
+      np.testing.assert_allclose(correction[:3], correction[offset : offset + 3], atol=2e-7, rtol=0)
+      np.testing.assert_allclose(np.r_[correction[3:offset], correction[offset + 3 :]], 0.0, atol=2e-7, rtol=0)
+      self.assertGreater(np.linalg.norm(f[:3]), .1)
       np.testing.assert_allclose(h * (f[:3] + f[offset:offset+3]), 0., atol=2e-6, rtol=0)
       t1 = rr[roots[0]] @ f[3:6] + np.cross(xr[roots[0]], f[:3])
       t2 = rr[roots[1]] @ f[offset+3:offset+6] + np.cross(xr[roots[1]], f[offset:offset+3])
@@ -181,6 +181,95 @@ class FreeTreeTest(parameterized.TestCase):
     if case != 'applied':
       np.testing.assert_allclose(total_f, 0., atol=2e-6, rtol=0)
       np.testing.assert_allclose(total_t, 0., atol=2e-6, rtol=0)
+
+  def test_spinning_connected_free_component_transports_linear_momentum(self):
+    xml = """<mujoco>
+      <option integrator="discrete" timestep=".002" solver="Newton" iterations="500" tolerance="1e-8"/>
+      <default><geom contype="0" conaffinity="0"/></default>
+      <worldbody>
+        <body name="one" pos="-.15 0 .3">
+          <freejoint/><geom type="box" size=".06 .03 .02" mass=".2"/><site name="one_right" pos=".1 0 0"/>
+          <body pos="-.10 0 0"><joint axis="0 1 0" stiffness="4"/><geom size=".024" mass=".06" pos=".01 .02 0"/></body>
+        </body>
+        <body name="two" pos="0 0 .3">
+          <freejoint/><geom type="box" size=".05 .03 .01" mass=".16"/>
+          <site name="two_left" pos="-.05 0 0"/><site name="two_right" pos=".05 0 0"/>
+        </body>
+        <body name="three" pos=".15 0 .3">
+          <freejoint/><geom type="box" size=".04 .02 .01" mass=".11"/><site name="three_left" pos="-.10 0 0"/>
+          <body pos=".09 0 0"><joint axis="1 0 1" stiffness="3"/><geom size=".02" mass=".04" pos=".03 .02 0"/></body>
+        </body>
+      </worldbody>
+      <equality>
+        <connect site1="one_right" site2="two_left"/>
+        <connect site1="two_right" site2="three_left"/>
+        <connect body1="one" anchor="0 0 0" active="false"/>
+      </equality>
+    </mujoco>"""
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    roots = [m.body(name).id for name in ("one", "two", "three")]
+    spin = np.array([2.0, -3.0, 8.0])
+    for root in roots:
+      adr = m.body_dofadr[root]
+      d.qvel[adr : adr + 3] = [0.3, -0.2, 0.4] + np.cross(spin, m.body_pos[root])
+      d.qvel[adr + 3 : adr + 6] = spin
+    d.qvel[6] = 0.7
+    d.qvel[-1] = -0.5
+    masses = m.body_subtreemass[roots]
+    h = m.opt.timestep
+
+    def measurements():
+      rows = [_centroidal(m, d, root) for root in roots]
+      center = sum(mass * row[0] for mass, row in zip(masses, rows, strict=True)) / sum(masses)
+      momentum = sum(row[1] for row in rows)
+      return center, momentum
+
+    x0, p0 = measurements()
+    initial_pos, initial_vel = d.qpos.copy(), d.qvel.copy()
+    sites = [(m.site(a).id, m.site(b).id) for a, b in (("one_right", "two_left"), ("two_right", "three_left"))]
+    with wp.ScopedDevice("cpu"):
+      model = mjw.put_model(m)
+      data = mjw.put_data(m, d, nworld=2, nconmax=0, njmax=12)
+      baseline = mjw.put_data(m, d, nworld=2, nconmax=0, njmax=12)
+      data.eq_active.assign(np.array([[True, True, False], [True, True, True]]))
+      baseline.eq_active.assign(data.eq_active.numpy())
+      edges = model.free_component_edges
+      model.free_component_edges = wp.empty(0, dtype=wp.vec3i)
+      mjw.step(model, baseline)
+      model.free_component_edges = edges
+      mjw.step(model, data)
+      q0, v0 = baseline.qpos.numpy(), baseline.qvel.numpy()
+      q1, v1 = data.qpos.numpy(), data.qvel.numpy()
+      np.testing.assert_array_equal(q0[1], q1[1])
+      np.testing.assert_array_equal(v0[1], v1[1])
+      d.qpos[:], d.qvel[:] = q0[0], v0[0]
+      mujoco.mj_kinematics(m, d)
+      gaps = np.array([d.site_xpos[a] - d.site_xpos[b] for a, b in sites])
+      d.qpos[:], d.qvel[:] = q1[0], v1[0]
+      mujoco.mj_kinematics(m, d)
+      np.testing.assert_allclose([d.site_xpos[a] - d.site_xpos[b] for a, b in sites], gaps, atol=1e-7, rtol=0)
+      dp = q1[0] - q0[0]
+      dv = v1[0] - v0[0]
+      for root in roots[1:]:
+        qa, va = m.jnt_qposadr[m.body_jntadr[root]], m.body_dofadr[root]
+        np.testing.assert_allclose(dp[qa : qa + 3], dp[:3], atol=1e-7, rtol=0)
+        np.testing.assert_allclose(dv[va : va + 3], dv[:3], atol=2e-7, rtol=0)
+      self.assertGreater(np.linalg.norm(dv[:3]), 1e-5)
+
+      # Repeat from the same input without the pinned comparison world.
+      d.qpos[:], d.qvel[:] = initial_pos, initial_vel
+      data = mjw.put_data(m, d, nconmax=0, njmax=12)
+      for i in range(1, 501):
+        mjw.step(model, data)
+        if i % 25:
+          continue
+        d.qpos[:], d.qvel[:] = data.qpos.numpy()[0], data.qvel.numpy()[0]
+        x, p = measurements()
+        t = i * h
+        np.testing.assert_allclose(p, p0 + t * sum(masses) * m.opt.gravity, atol=4e-4, rtol=0)
+        np.testing.assert_allclose(x, x0 + t * p0 / sum(masses) + 0.5 * t**2 * m.opt.gravity, atol=0.001, rtol=0)
+      np.testing.assert_array_equal(data.overflow.numpy(), 0)
 
   @unittest.skipUnless(wp.is_cuda_available(), 'CUDA graph capture requires a CUDA device')
   def test_releasing_one_world_changes_its_captured_step(self):

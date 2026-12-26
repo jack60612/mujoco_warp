@@ -1621,21 +1621,22 @@ def put_model(
   free_body_counts = m.body_subtreenum[articulated_roots]
   free_body_offsets = np.cumsum(free_body_counts) - free_body_counts
   attachments = {root: [] for root in articulated_roots}
-  if attachments:
-    for eq in np.flatnonzero(np.isin(mjm.eq_type, (types.EqType.CONNECT, types.EqType.WELD))):
-      b1, b2 = int(mjm.eq_obj1id[eq]), max(0, int(mjm.eq_obj2id[eq]))
-      if mjm.eq_objtype[eq] == types.ObjType.SITE:
-        b1, b2 = int(mjm.site_bodyid[b1]), int(mjm.site_bodyid[b2])
-      r1, r2 = mjm.body_rootid[b1], mjm.body_rootid[b2]
-      if r1 != r2:
-        if r1 in attachments:
-          attachments[r1].append(eq)
-        if r2 in attachments:
-          attachments[r2].append(eq)
+  body_edges, rigid_roots, component_edges = _free_component_layout(mjm, articulated_roots, m.body_freeadr)
+  for r1, r2, eq in body_edges:
+    if r1 in attachments:
+      attachments[r1].append(eq)
+    if r2 in attachments:
+      attachments[r2].append(eq)
   eq_counts = np.array([len(attachments[root]) for root in articulated_roots], dtype=int)
   eq_ends = np.cumsum(eq_counts)
   m.free_articulated_roots = np.stack((articulated_roots, free_body_offsets, eq_ends - eq_counts, eq_ends), axis=1)
   m.free_articulated_attachments = np.array([eq for items in attachments.values() for eq in items], dtype=int)
+  rigid_counts = m.body_subtreenum[rigid_roots]
+  rigid_offsets = free_body_counts.sum() + np.cumsum(rigid_counts) - rigid_counts
+  m.free_connected_rigid_roots = np.stack(
+    (rigid_roots, rigid_offsets, np.zeros_like(rigid_roots), np.zeros_like(rigid_roots)), axis=1
+  )
+  m.free_component_edges = np.asarray(component_edges, dtype=int).reshape(-1, 3)
   body_fluid_box = np.zeros(mjm.nbody, dtype=bool)
   for b in range(1, mjm.nbody):
     if not m.body_fluid_ellipsoid[b] and mjm.body_mass[b] >= types.MJ_MINVAL:
@@ -2653,6 +2654,8 @@ def put_model(
       "nbodyfree": sum(body_is_free),
       "nfree_articulated_roots": len(articulated_roots),
       "nfree_articulated_attachments": len(m.free_articulated_attachments),
+      "nfree_connected_rigid_roots": len(m.free_connected_rigid_roots),
+      "nfree_component_edges": len(m.free_component_edges),
       "nbody_fluid_ellipsoid": len(m.body_fluid_ellipsoid_adr),
       "nbody_fluid_box": len(m.body_fluid_box_adr),
       "njnt_limited_slide_hinge": len(m.jnt_limited_slide_hinge_adr),
@@ -3333,13 +3336,41 @@ def _init_kinematics_workspace(mjm: mujoco.MjModel, d: types.Data):
     d._kinematics_workspace = smooth._KinematicsWorkspace(mjm, d)
 
 
+def _free_component_layout(mjm, articulated, rigid):
+  """Map potential CONNECT/WELD edges to free-root rows; -1 is an anchored boundary."""
+  body_edges = []
+  for eq in np.flatnonzero(np.isin(mjm.eq_type, (types.EqType.CONNECT, types.EqType.WELD))):
+    b1, b2 = int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])
+    if mjm.eq_objtype[eq] == types.ObjType.SITE:
+      b1 = int(mjm.site_bodyid[b1])
+      b2 = int(mjm.site_bodyid[b2]) if b2 >= 0 else 0
+    r1, r2 = mjm.body_rootid[b1], mjm.body_rootid[max(0, b2)]
+    if r1 != r2:
+      body_edges.append((r1, r2, eq))
+
+  free = set(articulated) | set(rigid)
+  members = {r for a, b, _ in body_edges if a in free and b in free for r in (a, b)}
+  rigid_members = np.array([r for r in rigid if r in members], dtype=int)
+  indices = {r: i for i, r in enumerate(np.concatenate((articulated, rigid_members)))}
+  edges = []
+  for a, b, eq in body_edges:
+    if a in members:
+      edges.append((indices[a], indices[b] if b in members else -1, eq))
+    elif b in members:
+      edges.append((indices[b], -1, eq))
+  return body_edges, rigid_members, edges
+
+
 def _init_free_tree_workspace(mjm: mujoco.MjModel, d: types.Data):
   from mujoco_warp._src import free_tree
 
   roots = mjm.jnt_bodyid[mjm.jnt_type == mujoco.mjtJoint.mjJNT_FREE]
   trees = mjm.body_treeid[roots]
-  count = int(mjm.tree_bodynum[trees[mjm.tree_dofnum[trees] > 6]].sum())
-  d._free_tree_workspace = free_tree.Workspace(d, count) if count else None
+  articulated = mjm.tree_dofnum[trees] > 6
+  _, rigid_members, edges = _free_component_layout(mjm, roots[articulated], roots[~articulated])
+  count = int(mjm.tree_bodynum[trees[articulated]].sum() + mjm.tree_bodynum[mjm.body_treeid[rigid_members]].sum())
+  component_roots = int(articulated.sum()) + len(rigid_members) if edges else 0
+  d._free_tree_workspace = free_tree.Workspace(d, count, component_roots) if count else None
 
 
 def _init_sparse_newton_backend(mjm: mujoco.MjModel, d: types.Data, efm: dict):

@@ -2370,6 +2370,8 @@ class Model:
   body_freeadr: array("nbodyfree", int)
   free_articulated_roots: array("nfree_articulated_roots", wp.vec4i)
   free_articulated_attachments: array("nfree_articulated_attachments", int)
+  free_connected_rigid_roots: array("nfree_connected_rigid_roots", wp.vec4i)
+  free_component_edges: array("nfree_component_edges", wp.vec3i)
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
   body_isdofancestor: array("nbody", "nv_pad", int)
