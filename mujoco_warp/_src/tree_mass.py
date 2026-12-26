@@ -37,7 +37,10 @@ class Workspace:
   """Graph-safe storage for the exact articulated factor and rank updates."""
 
   levels: tuple
-  level_offsets: wp.array
+  root_tree: wp.array
+  root_level_offsets: wp.array
+  root_group_offsets: wp.array
+  root_groups: wp.array
   few_awake: wp.array
   log_depth: int
   rank: int
@@ -52,6 +55,7 @@ class Workspace:
   up: wp.array
   actuator_ptr: wp.array
   actuator_id: wp.array
+  local_mass_pairs: wp.array
   m_colptr: wp.array
   m_colrow: wp.array
   m_perm: wp.array
@@ -212,14 +216,21 @@ def create(mjm, d):
   subtree_dofs = np.asarray(mjm.body_dofnum, dtype=np.int32).copy()
   for b in range(mjm.nbody - 1, 0, -1):
     subtree_dofs[mjm.body_parentid[b]] += subtree_dofs[b]
+  local_mass_pairs = np.zeros(mjm.nbody, dtype=np.int32)
   for b in range(1, mjm.nbody):
     start, count = int(mjm.body_dofadr[b]), int(mjm.body_dofnum[b])
     if count < 2:
       continue
-    compressed = any(
-      not set(range(start, i)).issubset(mci[mra[i]:mra[i] + mrn[i] - 1])
-      for i in range(start, start + count)
-    )
+    # Pack the strictly lower triangle of the same-body DOFs (at most six).
+    # The numeric body kernel need not search the full ancestor CSR row.
+    mask = 0
+    for hi in range(1, count):
+      i = start + hi
+      for dof in mci[mra[i]:mra[i] + mrn[i] - 1]:
+        if dof >= start:
+          mask |= 1 << (hi * (hi - 1) // 2 + int(dof) - start)
+    local_mass_pairs[b] = mask
+    compressed = mask != (1 << (count * (count - 1) // 2)) - 1
     if compressed and (mjm.dof_parentid[start] >= 0 or subtree_dofs[b] != count):
       return None
 
@@ -238,10 +249,31 @@ def create(mjm, d):
 
   n, nb = mjm.nv, mjm.nbody
   child_ptr, child, group_ptr, group_body, offsets = io._unary_chain_levels(mjm.body_parentid, max_group=16)
-
   depth = np.zeros(nb, dtype=np.int32)
+  world_root = np.zeros(nb, dtype=np.int32)
   for b in range(1, nb):
-    depth[b] = depth[int(mjm.body_parentid[b])] + 1
+    parent = int(mjm.body_parentid[b])
+    depth[b] = depth[parent] + 1
+    world_root[b] = world_root[parent] if parent else b
+
+  # A body's factor only depends on descendants below the same world child.
+  # Keep topological levels within each root but omit levels from other roots.
+  root_levels: dict[int, dict[int, list[int]]] = {}
+  group_head = group_body[group_ptr[:-1]]
+  for level, (start, count) in enumerate(offsets):
+    for group in range(start, start + count):
+      root = int(world_root[group_head[group]])
+      root_levels.setdefault(root, {}).setdefault(level, []).append(group)
+  root_tree, root_level_offsets, root_group_offsets, root_groups = [], [0], [0], []
+  for levels in root_levels.values():
+    tree_ids = set()
+    for groups in levels.values():
+      tree_ids.update(mjm.body_treeid[group_head[groups]])
+      root_groups.extend(groups)
+      root_group_offsets.append(len(root_groups))
+    root_level_offsets.append(len(root_group_offsets) - 1)
+    root_tree.append(tree_ids.pop() if len(tree_ids) == 1 else -1)
+
   log_depth = max(1, int(np.ceil(np.log2(int(depth.max()) + 1))))
   up = np.full((log_depth, nb), -1, dtype=np.int32)
   up[0, 1:] = mjm.body_parentid[1:]
@@ -338,10 +370,10 @@ def create(mjm, d):
 
   nr, ns, nnz, nt = len(active), len(selected), len(mci), len(transform_i)
   return Workspace(
-    tuple(offsets), ints([start for start, _ in offsets] + [offsets[-1][0] + offsets[-1][1]]),
+    tuple(offsets), ints(root_tree), ints(root_level_offsets), ints(root_group_offsets), ints(root_groups),
     wp.zeros(1, dtype=int, device=device), log_depth, rank, nr, ns, nt,
     ints(child_ptr), ints(child), ints(group_ptr), ints(group_body), ints(depth), ints(up.ravel()),
-    ints(act_ptr), ints(act_id), ints(colptr), ints(mrow[perm]), ints(perm), ints(mrow), ints(efm_row),
+    ints(act_ptr), ints(act_id), ints(local_mass_pairs), ints(colptr), ints(mrow[perm]), ints(perm), ints(mrow), ints(efm_row),
     ints(active), ints(active_index), ints(inv_map), ints(selected), ints(selected_ptr), ints(jac_map.ravel()),
     ints([s[0] for s in sources]), ints([s[1] for s in sources]), ints([s[2] for s in sources]),
     doubles(n), doubles(mjm.ntendon), ints([int(x) for x in tendon_has_armature]),
@@ -392,8 +424,7 @@ _BODY_GROUP_CODE = '''
  const float* dg=(const float*)diag.data; const double* ar=(const double*)arm.data;
  const float* as=(const float*)acts.data; const float* am=(const float*)moment.data;
  const int* mn=(const int*)moment_nnz.data; const int* ma=(const int*)moment_adr.data;
- const int* mrn=(const int*)M_rownnz.data; const int* mra=(const int*)M_rowadr.data;
- const int* mci=(const int*)M_colind.data;
+ const int* local_pairs=(const int*)mass_pairs.data;
  double* outbar=(double*)bar.data; double* outK=(double*)outk.data; double* outF=(double*)outf.data;
  double* outI=(double*)il.data; double* outSP=(double*)sp.data;
  double* outD=(double*)dinv.data; int* err=(int*)bad.data;
@@ -410,11 +441,23 @@ _BODY_GROUP_CODE = '''
      else {if(c==0)v=q[7];else if(c==1)v=-q[6];else if(c==5)v=q[9];}
      if(x==gstart){for(int t=ptr[node];t<ptr[node+1];++t)v+=outbar[child[t]*36+z];}
      else{v+=BAR[z];}
-     A[z]=v; S[z]=c<d ? (double)sv[(first+c)*6+r] : 0.0;
-     LL[z]=r==c?1.0:0.0; IL[z]=r==c?1.0:0.0;
+     if(d==0) {
+       // A welded body passes up its accumulated inertia without elimination.
+       BAR[z]=v;
+       if(x==gend-1) outbar[node*36+z]=v;
+       outF[node*36+z]=r==c?1.0:0.0;
+       outK[node*36+z]=0.0;
+       outI[node*36+z]=r==c?1.0:0.0;
+       outSP[node*36+z]=0.0;
+     } else {
+       A[z]=v; S[z]=c<d ? (double)sv[(first+c)*6+r] : 0.0;
+       LL[z]=r==c?1.0:0.0; IL[z]=r==c?1.0:0.0;
+     }
    }
    if(lane==0)err[node]=0;
    __syncwarp();
+   if(d==0) continue;
+   const int mask=local_pairs[node];
    for(int z=lane;z<36;z+=32) {
      int r=z/6,c=z%6; double v=0.0;
      if(c<d)for(int j=0;j<6;++j)v+=A[r*6+j]*S[j*6+c];
@@ -425,9 +468,10 @@ _BODY_GROUP_CODE = '''
      int r=z/6,c=z%6; double v=0.0;
      if(r<d && c<d) {
        for(int j=0;j<6;++j)v+=S[j*6+r]*P[j*6+c];
-       if(r!=c) {int hi=first+(r>c?r:c),lo=first+(r<c?r:c);bool present=false;
-         for(int p=mra[hi];p<mra[hi]+mrn[hi];++p)if(mci[p]==lo){present=true;break;}
-         if(!present)v=0.0;}
+       if(r!=c) {
+         int hi=r>c?r:c,lo=r<c?r:c;
+         if(!(mask & (1 << (hi*(hi-1)/2+lo)))) v=0.0;
+       }
        if(r==c) {int dof=first+r; v+=(double)dg[dof]+(double)ar[dof];
          for(int t=ap[dof];t<ap[dof+1];++t){int a=ai[t];if(mn[a]){double xval=(double)am[ma[a]];v+=(double)as[a]*xval*xval;}}}
      } else if(r==c) v=1.0;
@@ -491,8 +535,8 @@ def _body_group(gstart: int, gend: int, gbody: wp.array[int], dcnt: wp.array[int
                 cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
                 s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array2d[float],
                 arm: wp.array[wp.float64], acts: wp.array2d[float], moment: wp.array2d[float],
-                moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], M_rownnz: wp.array[int],
-                M_rowadr: wp.array[int], M_colind: wp.array[int], bar: wp.array[wp.float64],
+                moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], mass_pairs: wp.array[int],
+                bar: wp.array[wp.float64],
                 outk: wp.array[wp.float64], outf: wp.array[wp.float64], il: wp.array[wp.float64],
                 sp: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
   ...
@@ -505,8 +549,8 @@ def _body_group_fused(gstart: int, gend: int, gbody: wp.array[int], dcnt: wp.arr
                       cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
                       s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array2d[float],
                       arm: wp.array[wp.float64], acts: wp.array2d[float], moment: wp.array2d[float],
-                      moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], M_rownnz: wp.array[int],
-                      M_rowadr: wp.array[int], M_colind: wp.array[int], bar: wp.array[wp.float64],
+                      moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], mass_pairs: wp.array[int],
+                      bar: wp.array[wp.float64],
                       outk: wp.array[wp.float64], outf: wp.array[wp.float64], il: wp.array[wp.float64],
                       sp: wp.array[wp.float64], dinv: wp.array2d[wp.float64], bad: wp.array[int]):
   ...
@@ -523,25 +567,30 @@ def _select_fused_body_levels(nbody_awake: wp.array[int], few_awake: wp.array[in
 
 
 @wp.kernel(enable_backward=False)
-def _body_levels_fused(offsets: wp.array[int], gptr: wp.array[int], body: wp.array[int], body_treeid: wp.array[int],
+def _body_levels_fused(root_tree: wp.array[int], level_offsets: wp.array[int],
+                       group_offsets: wp.array[int], groups: wp.array[int],
+                       gptr: wp.array[int], body: wp.array[int], body_treeid: wp.array[int],
                        tree_awake: wp.array2d[int], dcnt: wp.array[int], dadr: wp.array[int],
                        cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
                        s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array2d[float],
                        arm: wp.array[wp.float64], acts: wp.array2d[float], moment: wp.array2d[float],
-                       moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int],
-                       M_rownnz: wp.array[int], M_rowadr: wp.array[int], M_colind: wp.array[int],
+                       moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], mass_pairs: wp.array[int],
                        bar: wp.array[wp.float64], outk: wp.array[wp.float64],
                        outf: wp.array[wp.float64], il: wp.array[wp.float64], sp: wp.array[wp.float64],
                        dinv: wp.array2d[wp.float64], bad: wp.array[int]):
-  warp, lane = wp.tid()
-  for level in range(offsets.shape[0] - 1):
-    for g in range(offsets[level] + warp, offsets[level + 1], 8):
+  root, warp, lane = wp.tid()
+  root_treeid = root_tree[root]
+  if root_treeid >= 0 and tree_awake[0, root_treeid] == 0:
+    return
+  for level in range(level_offsets[root], level_offsets[root + 1]):
+    for slot in range(group_offsets[level] + warp, group_offsets[level + 1], 8):
+      g = groups[slot]
       gs = gptr[g]
       ge = gptr[g + 1]
       tree = body_treeid[body[gs]]
       if tree < 0 or tree_awake[0, tree] != 0:
         _body_group_fused(gs, ge, body, dcnt, dadr, cptr, cidx, actptr, actid, s, cin, diag, arm, acts, moment,
-                          moment_nnz, moment_adr, M_rownnz, M_rowadr, M_colind, bar, outk, outf, il, sp, dinv, bad)
+                          moment_nnz, moment_adr, mass_pairs, bar, outk, outf, il, sp, dinv, bad)
     _body_level_barrier()
 
 
@@ -553,8 +602,7 @@ def _body_level(enable_sleep: bool):
              cptr: wp.array[int], cidx: wp.array[int], actptr: wp.array[int], actid: wp.array[int],
              s: wp.array2d[wp.spatial_vector], cin: wp.array2d[vec10], diag: wp.array2d[float],
              arm: wp.array[wp.float64], acts: wp.array2d[float], moment: wp.array2d[float],
-             moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int],
-             M_rownnz: wp.array[int], M_rowadr: wp.array[int], M_colind: wp.array[int],
+             moment_nnz: wp.array2d[int], moment_adr: wp.array2d[int], mass_pairs: wp.array[int],
              bar: wp.array[wp.float64], outk: wp.array[wp.float64],
              outf: wp.array[wp.float64], il: wp.array[wp.float64], sp: wp.array[wp.float64],
              dinv: wp.array2d[wp.float64], bad: wp.array[int]):
@@ -567,7 +615,7 @@ def _body_level(enable_sleep: bool):
       if tree >= 0 and tree_awake[0, tree] == 0:
         return
     _body_group(gs, ge, body, dcnt, dadr, cptr, cidx, actptr, actid, s, cin, diag, arm, acts, moment, moment_nnz,
-                moment_adr, M_rownnz, M_rowadr, M_colind, bar, outk, outf, il, sp, dinv, bad)
+                moment_adr, mass_pairs, bar, outk, outf, il, sp, dinv, bad)
   return kernel
 
 
@@ -1000,13 +1048,18 @@ def factor(m, d, factor, diag, build_factor: bool = True):
     body_inputs = [
       w.group_ptr, w.group_body, m.body_treeid, d.tree_awake, m.body_dofnum, m.body_dofadr,
       w.child_ptr, w.child, w.actuator_ptr, w.actuator_id, d.cdof, d.cinert, d.efm_diag, w.joint_armature,
-      d.efm_as, d.actuator_moment, d.moment_rownnz, d.moment_rowadr, m.M_rownnz, m.M_rowadr, m.M_colind,
+      d.efm_as, d.actuator_moment, d.moment_rownnz, d.moment_rowadr, w.local_mass_pairs,
     ]
     body_outputs = [w.bar, w.gain, w.transition, w.local_inverse, w.projected, w.diagonal, w.bad_body]
 
     def _fused_levels():
-      wp.launch(_body_levels_fused, dim=(8, 32), inputs=[w.level_offsets, *body_inputs],
-                outputs=body_outputs, block_dim=256)
+      wp.launch(
+        _body_levels_fused,
+        dim=(w.root_tree.size, 8, 32),
+        inputs=[w.root_tree, w.root_level_offsets, w.root_group_offsets, w.root_groups, *body_inputs],
+        outputs=body_outputs,
+        block_dim=256,
+      )
 
     def _individual_levels():
       body_level_k = _body_level(enable_sleep)
