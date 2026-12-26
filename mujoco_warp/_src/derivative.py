@@ -2551,10 +2551,12 @@ def _eff_twist_solve(has_tw_diag: bool):
 
 
 # Generalized-alpha weights of h^2 K on the current and previous acceleration:
-#   (M + h D + _ALPHA_NOW h^2 K) a = f(q, v) - _ALPHA_PREV h^2 K a_prev,  v1 = v + h a,  q1 = q + h v1
-# Every positive _ALPHA_PREV < 1/2 is stable with positive semidefinite M, D and K. A spring too stiff for the
-# step returns an impulse at (1 + _ALPHA_PREV) / _ALPHA_NOW - 1 times its speed, so _ALPHA_NOW = (1 + _ALPHA_PREV) / 2
-# is the smallest weight that never returns more than it received; contacts would keep any excess as energy.
+#   (M + h D + _ALPHA_NOW h^2 K) a = f(q, v) - _ALPHA_PREV h^2 K a_prev
+#   v1 = v + h a,  q1 = q + h v1
+# Every positive _ALPHA_PREV < 1/2 is stable with positive semidefinite M, D and K. A spring too
+# stiff for the step returns an impulse at (1 + _ALPHA_PREV) / _ALPHA_NOW - 1 times its speed, so
+# _ALPHA_NOW = (1 + _ALPHA_PREV) / 2 is the smallest weight that never returns more than it
+# received; contacts would keep any excess as energy.
 # _ALPHA_PREV = 1/4 then damps unresolved modes the fastest, by 0.79 per step.
 # Resolved modes gain a numerical damping ratio of just (omega h)^3 / 8.
 _ALPHA_NOW = 5.0 / 8.0
@@ -2710,7 +2712,8 @@ def _eff_tendon_shift(max_ten_J_rownnz: int, deterministic: bool = False):
       if not dsbl_damper:
         b = wp.max(0.0, util_misc._poly_force_deriv(damping, dpoly, v, 1))
 
-    # A tendon with a slack range switches off within a step and would keep the overshoot of the second-order rule.
+    # A tendon with a slack range switches off within a step and would keep any overshoot of the
+    # second-order rule.
     second_order = opt_generalized_alpha_springs and lower == upper
     ts = h * h * k + h * b
     if second_order:
