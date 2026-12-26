@@ -690,6 +690,34 @@ class IOTest(parameterized.TestCase):
 
     self.assertEqual(io._default_njmax_nnz(mjm, nconmax=0, njmax=2), 2)
 
+  def test_sparse_sap_row_width_uses_moving_welds(self):
+    """Large models must bound a row joining a welded tip and a deeper moving tree."""
+    mjm = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <worldbody>
+          <replicate count="1000" offset="1 0 0"><geom size=".01"/></replicate>
+          <body pos="0 1 0">
+            <freejoint/>
+            <geom size=".01"/>
+            <body pos=".1 0 0"><geom size=".01"/></body>
+          </body>
+          <body pos="0 -1 0">
+            <joint type="slide"/>
+            <geom size=".01"/>
+            <body pos=".1 0 0">
+              <joint/>
+              <geom size=".01"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m = mjwarp.put_model(mjm)
+    self.assertEqual(m.max_efc_J_rownnz, 8)
+    np.testing.assert_array_equal(m.body_isdofancestor.numpy()[2, : mjm.nv], [1, 1, 1, 1, 1, 1, 0, 0])
+
   def test_max_efc_J_rownnz(self):
     """Bound constraint rows by the widest contact, equality, friction or limit row."""
     mjm = mujoco.MjModel.from_xml_string(

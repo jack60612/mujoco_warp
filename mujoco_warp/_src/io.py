@@ -896,31 +896,38 @@ def _efm_layout(mjm: mujoco.MjModel, size_only: bool = False) -> dict:
       updates[:, 1] = uk
       updates[:, 2] = uadr
       n = uadr - rowadr[uk] + 1
-      total_elem = int(n.sum())
-      j = np.arange(total_elem, dtype=np.int64) - np.repeat(np.cumsum(n) - n, n)
-      src = np.repeat(rowadr[uk], n) + j
-      dst = np.searchsorted(keys, np.repeat(ui, n).astype(np.int64) * nv + colind[src])
+      term_ends = np.cumsum(n)
+      total_elem = int(term_ends[-1])
       terms = np.empty((total_elem, 4), dtype=np.int32)
-      terms[:, 0] = dst
-      terms[:, 1] = src
-      terms[:, 2] = np.repeat(uadr, n)
-      terms[:, 3] = np.repeat(rowadr[uk] + rownnz[uk] - 1, n)
       group_terms = np.empty(total_elem, dtype=np.int32)
-      counts = np.bincount(udepth, weights=n).astype(int)
-      start = 0
-      for count in counts[levels > 0]:
-        end = start + count
+      update_start, start = 0, 0
+      for level_size in levels[levels > 0]:
+        update_end = update_start + int(level_size)
+        level = slice(update_start, update_end)
+        end = int(term_ends[update_end - 1])
+        count = n[level]
+
+        # Build the wide index temporaries one dependency level at a time.
+        # The model retains the same contiguous factor schedule, but startup
+        # no longer holds several additional arrays the size of that schedule.
+        local_offset = np.arange(start, end, dtype=np.int64) - np.repeat(term_ends[level] - count, count)
+        src = np.repeat(rowadr[uk[level]], count) + local_offset
+        destinations = np.searchsorted(keys, np.repeat(ui[level], count).astype(np.int64) * nv + colind[src])
+        terms[start:end, 0] = destinations
+        terms[start:end, 1] = src
+        terms[start:end, 2] = np.repeat(uadr[level], count)
+        terms[start:end, 3] = np.repeat(rowadr[uk[level]] + rownnz[uk[level]] - 1, count)
+
         # All sources in this level are deeper than its destinations. Assign
         # one writer to each destination, retaining the serial update order
         # within that destination while reordering only independent writes.
-        destinations = dst[start:end]
         perm = np.argsort(destinations, kind="stable")
         group_terms[start:end] = perm + start
         ordered = destinations[perm]
         first = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1]
         groups.append(np.column_stack((ordered[first], first + start)).astype(np.int32))
         factor_offsets.append(factor_offsets[-1] + len(first))
-        start = end
+        update_start, start = update_end, end
     level_offsets = [0, *np.cumsum(levels[levels > 0])]
   if size_only:
     size_summary = {"size": 0, "rownnz": rownnz, "rowadr": rowadr, "colind": colind}
@@ -1619,8 +1626,7 @@ def put_model(
 
   # precompute body_isdofancestor: which DOFs affect each body
   # TODO: Investigate alternative approach such as bitmap
-  body_isdofancestor = np.zeros((mjm.nbody, m.nv_pad), dtype=np.int32)
-  body_isdofancestor[:, : mjm.nv] = _body_isdofancestor(mjm)
+  body_isdofancestor = _body_isdofancestor(mjm, m.nv_pad)
   m.body_isdofancestor = body_isdofancestor
 
   # precalculated geom pairs
@@ -1651,7 +1657,7 @@ def put_model(
     m.nxn_geom_pair_filtered = np.zeros((0, 2), dtype=np.int32)
     m.nxn_pairid = np.zeros((0, 2), dtype=np.int32)
     m.nxn_pairid_filtered = np.zeros((0, 2), dtype=np.int32)
-    m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, None, body_isdofancestor[:, : mjm.nv])
+    m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, None, None)
     ntypes = len(types.GeomType)
     colliding = (mjm.geom_contype != 0) | (mjm.geom_conaffinity != 0)
     if mjm.npair > 0:
@@ -2068,60 +2074,54 @@ def put_model(
   m.M_tiles = tuple(scalar_tiles + gather_tiles)
 
   # Sparse rows are full ancestor chains; their depth is M_rownnz - 1.
+  dof_parent = mjm.dof_parentid
   m.dof_subtreenum = np.ones(mjm.nv, dtype=np.int32)
-  for i in reversed(range(mjm.nv)):
-    if mjm.dof_parentid[i] >= 0:
-      m.dof_subtreenum[mjm.dof_parentid[i]] += m.dof_subtreenum[i]
-  sparse_blocks = [(start, size) for start, size in _m_blocks(mjm) if _lay["dof_adr"][start] == types.Q_LD_BLOCK_SPARSE]
+  for i in range(mjm.nv - 1, -1, -1):
+    if dof_parent[i] >= 0:
+      m.dof_subtreenum[dof_parent[i]] += m.dof_subtreenum[i]
+
+  # MuJoCo's M CSR rows are packed in row order, with columns in the lower triangle.
+  row_width = mjm.M_rownnz
+  m_rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), row_width)
+  m_cols = np.asarray(mjm.M_colind, dtype=np.int32)
+  m_adrs = np.arange(mjm.nC, dtype=np.int32)
+  sparse_dof = _lay["dof_adr"] == types.Q_LD_BLOCK_SPARSE
+  sparse_blocks = [(start, size) for start, size in _m_blocks(mjm) if sparse_dof[start]]
   level_adr, pair_adr, pairs = [0], [], []
+  pair_count = 0
   for start, size in sparse_blocks:
-    depth = mjm.M_rownnz[start : start + size] - 1
-    for level in range(int(depth.max()) + 1):
-      pair_adr.append(len(pairs))
-      for i in np.flatnonzero(depth == level) + start:
-        pairs.extend((i, j) for j in range(mjm.M_rownnz[i]))
-    pair_adr.append(len(pairs))
+    depth = row_width[start : start + size] - 1
+    rows = np.argsort(depth, kind="stable") + start
+    widths = row_width[rows]
+    ends = np.cumsum(widths)
+    within_row = np.arange(ends[-1]) - np.repeat(ends - widths, widths)
+    pairs.append(np.column_stack((np.repeat(rows, widths), within_row)).astype(np.int32))
+    level_widths = np.bincount(depth, weights=row_width[start : start + size]).astype(np.int64)
+    pair_adr.extend(pair_count + np.r_[0, np.cumsum(level_widths)])
+    pair_count += int(ends[-1])
     level_adr.append(len(pair_adr))
   m.qLD_fused_level_adr = level_adr
   m.qLD_fused_pair_adr = pair_adr
-  m.qLD_fused_pairs = np.array(pairs, dtype=np.int32).reshape(-1, 2)
+  m.qLD_fused_pairs = np.concatenate(pairs) if pairs else np.empty((0, 2), dtype=np.int32)
   # Match block width to the average number of factor entries per dependency level.
   nlevel = max(1, len(pair_adr) - len(sparse_blocks))
-  mean_width = max(1, (len(pairs) + nlevel - 1) // nlevel)
+  mean_width = max(1, (pair_count + nlevel - 1) // nlevel)
   m.block_dim.factor_LD_sparse_fused = max(64, min(512, 1 << (mean_width - 1).bit_length()))
 
-  # Group sparse LDL updates by tree depth. Block-path DOFs never touch the LDL region.
-  sparse_updates, dof_depth = {}, np.zeros(mjm.nv, dtype=int) - 1
-
-  for k in range(mjm.nv):
-    # skip diagonal rows
-    if mjm.M_rownnz[k] == 1:
-      continue
-    dof_depth[k] = dof_depth[mjm.dof_parentid[k]] + 1
-    if _lay["dof_adr"][k] != types.Q_LD_BLOCK_SPARSE:
-      continue
-    i = mjm.dof_parentid[k]
-    diag_k = mjm.M_rowadr[k] + mjm.M_rownnz[k] - 1
-    Madr_ki = diag_k - 1
-    while i > -1:
-      sparse_updates.setdefault(dof_depth[i], []).append((i, k, Madr_ki))
-      i = mjm.dof_parentid[i]
-      Madr_ki -= 1
-  m.qLD_updates = tuple(wp.array(sparse_updates[i], dtype=wp.vec3i) for i in sorted(sparse_updates))
-
-  # Build concatenated updates for fused kernel
-  all_updates_flat = []
-  level_offsets = [0]
-  for level in sorted(sparse_updates):
-    all_updates_flat.extend(sparse_updates[level])
-    level_offsets.append(len(all_updates_flat))
-  m.qLD_all_updates = all_updates_flat if all_updates_flat else [(0, 0, 0)]
+  # Each sparse row's off-diagonal columns are its DOF ancestors. Stable
+  # grouping by destination level retains ascending source row within a level.
+  ldlt_entries = sparse_dof[m_rows] & (m_rows != m_cols)
+  update_cols = m_cols[ldlt_entries]
+  levels = row_width[update_cols] - 1
+  order = np.argsort(levels, kind="stable")
+  updates = np.column_stack((update_cols, m_rows[ldlt_entries], m_adrs[ldlt_entries]))[order]
+  level_widths = np.bincount(levels)
+  level_offsets = np.r_[0, np.cumsum(level_widths[level_widths != 0])]
+  m.qLD_updates = tuple(
+    wp.array(updates[a:b], dtype=wp.vec3i) for a, b in zip(level_offsets[:-1], level_offsets[1:])
+  )
+  m.qLD_all_updates = updates if len(updates) else np.zeros((1, 3), dtype=np.int32)
   m.qLD_level_offsets = level_offsets
-
-  # MuJoCo's M CSR rows are packed in row order, with columns in the lower triangle.
-  m_rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.M_rownnz)
-  m_cols = np.asarray(mjm.M_colind, dtype=np.int32)
-  m_adrs = np.arange(mjm.nC, dtype=np.int32)
   nv_int = int(mjm.nv)
 
   # Large sparse models use CSR lookup instead of an O(nv^2) table.
@@ -2826,20 +2826,27 @@ def _calculate_efm_con_max_dof(mjm: mujoco.MjModel) -> int:
   return int(min(max(max_passive + max_other, 1), max(mjm.nv, 1)))
 
 
-def _body_isdofancestor(mjm: mujoco.MjModel) -> np.ndarray:
-  """Returns which dofs move each body (nbody, nv)."""
-  body_isdofancestor = np.zeros((mjm.nbody, mjm.nv), dtype=np.int32)
-  for bodyid in range(mjm.nbody):
-    b = bodyid
-    while b > 0 and mjm.body_dofnum[b] == 0:
-      b = mjm.body_parentid[b]
-    if mjm.body_dofnum[b] == 0:
-      continue
-    dofid = mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1
-    while dofid >= 0:
-      body_isdofancestor[bodyid, dofid] = 1
-      dofid = mjm.dof_parentid[dofid]
-  return body_isdofancestor
+def _body_isdofancestor(mjm: mujoco.MjModel, nv_pad: int | None = None) -> np.ndarray:
+  """Returns which DOFs move each body, optionally padded with zero columns."""
+  ancestors = np.zeros((mjm.nbody, mjm.nv if nv_pad is None else nv_pad), dtype=np.int32)
+  dofnum = mjm.body_dofnum
+  last_dof = np.where(dofnum != 0, mjm.body_dofadr + dofnum - 1, -1)
+  # Fixed descendants start at the same DOF as their nearest moving ancestor.
+  body_parent = mjm.body_parentid
+  for body in np.flatnonzero(dofnum[1:] == 0) + 1:
+    last_dof[body] = last_dof[body_parent[body]]
+
+  # Traverse one ancestor per remaining body rather than indexing the model
+  # from Python for each (body, ancestor) pair.
+  body = np.flatnonzero(last_dof >= 0)
+  dof = last_dof[body]
+  dof_parent = mjm.dof_parentid
+  while body.size:
+    ancestors[body, dof] = 1
+    dof = dof_parent[dof]
+    active = dof >= 0
+    body, dof = body[active], dof[active]
+  return ancestors
 
 
 def _nxn_pairid_contact(
@@ -2989,17 +2996,13 @@ def _calculate_max_contact_nnz(
     if welds.size < 2:
       max_contact_nnz = 0
     else:
-      if body_isdofancestor is not None:
-        ndof = body_isdofancestor[welds].sum(axis=1)
-      else:
-        ndof = np.empty(welds.size, dtype=np.int32)
-        for idx, b in enumerate(welds):
-          da = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
-          c = 0
-          while da >= 0:
-            c += 1
-            da = int(mjm.dof_parentid[da])
-          ndof[idx] = c
+      # In this path we only need the count; all DOF parents precede their
+      # children. The last entry is the zero-depth sentinel for parent -1.
+      depth = np.zeros(mjm.nv + 1, dtype=np.int32)
+      for dof, parent in enumerate(mjm.dof_parentid):
+        depth[dof] = depth[parent] + 1
+      last = mjm.body_dofadr[welds] + mjm.body_dofnum[welds] - 1
+      ndof = depth[np.maximum(last, -1)]
       top2 = np.partition(ndof, -2)[-2:]
       max_contact_nnz = int(min(int(top2[0]) + int(top2[1]), mjm.nv))
   else:
@@ -3205,7 +3208,9 @@ def _efc_rownnz(mjm: mujoco.MjModel) -> list[tuple[int, int]]:
 
 
 def _max_efc_J_rownnz(
-  mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray] | None, body_isdofancestor: np.ndarray
+  mjm: mujoco.MjModel,
+  nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+  body_isdofancestor: np.ndarray | None,
 ) -> int:
   """Returns an upper bound on the number of non-zeros in one constraint Jacobian row.
 
