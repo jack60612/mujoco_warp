@@ -159,17 +159,23 @@ class LeafMassTest(parameterized.TestCase):
       # Exercise the sleeping metric without depending on the automatic sleep timer.
       m.opt.enableflags |= types.EnableBit.SLEEP
       m_ref.opt.enableflags |= types.EnableBit.SLEEP
-      sleeping = int(model.dof_treeid[model.jnt_dofadr[model.joint("apple").id]])
-      awake = np.ones((world_count, m.ntree), dtype=np.int32)
-      awake[-1, sleeping] = 0
-      d.tree_awake.assign(awake)
-      ref.tree_awake.assign(awake)
-      derivative.eff_actuation(m, d)
-      derivative.eff_actuation(m_ref, ref)
-      solve(m, d, result, d.tree_awake)
-      solve(m_ref, ref, expect, ref.tree_awake)
-      np.testing.assert_allclose(result.numpy(), expect.numpy(), rtol=2e-9, atol=2e-9)
-      np.testing.assert_array_equal(result.numpy()[-1, model.dof_treeid == sleeping], 0)
+      apple = int(model.dof_treeid[model.jnt_dofadr[model.joint("apple").id]])
+      component = d._leaf_mass_workspace.tree_component.numpy()
+      coupled = np.flatnonzero(component == component[apple])
+      self.assertGreater(len(coupled), 2)
+      self.assertLess(len(coupled), m.ntree)
+      # One tree of a coupled component asleep, all of it asleep, then awake again.
+      for sleeping in ([apple], coupled, []):
+        awake = np.ones((world_count, m.ntree), dtype=np.int32)
+        awake[-1, sleeping] = 0
+        d.tree_awake.assign(awake)
+        ref.tree_awake.assign(awake)
+        derivative.eff_actuation(m, d)
+        derivative.eff_actuation(m_ref, ref)
+        solve(m, d, result, d.tree_awake)
+        solve(m_ref, ref, expect, ref.tree_awake)
+        np.testing.assert_allclose(result.numpy(), expect.numpy(), rtol=2e-9, atol=2e-9)
+        np.testing.assert_array_equal(result.numpy()[-1, np.isin(model.dof_treeid, sleeping)], 0)
 
   def test_second_host_uses_general_factor(self):
     """A free body can never be condensed onto only one of its two attachment hosts."""
