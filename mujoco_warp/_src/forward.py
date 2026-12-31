@@ -39,7 +39,6 @@ from mujoco_warp._src.support import xfrc_accumulate
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BiasType
-from mujoco_warp._src.types import BroadphaseType
 from mujoco_warp._src.types import CtrlInput
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
@@ -2984,13 +2983,14 @@ def needs_eq_com_vel(m: Model) -> bool:
 
 
 @event_scope
-def fwd_position(m: Model, d: Data, factorize: bool = True):
+def fwd_position(m: Model, d: Data, factorize: bool = True, *, guard_friction: bool = True):
   """Position-dependent computations.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
+    guard_friction: Reserve preview friction rows for the forward acceleration phase.
   """
   fwd_kinematics(m, d)
 
@@ -3043,7 +3043,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
   if guard_enabled:
-    guarded_speculative.promote(m, d, ctx)
+    guarded_speculative.promote(m, d, ctx, guard_friction)
   constraint.make_constraint(m, d)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
@@ -3165,7 +3165,7 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
     and cfrc_int_in is None
   )
   if can_guard_vel:
-    # Preallocate rne scratch outside wp.capture_if so zero allocations occur inside the conditional body.
+    # Allocate RNE scratch outside the CUDA conditional body.
     cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
 
     def _run_velocity_guarded():
@@ -3939,13 +3939,20 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   )
   xfrc_accumulate(m, d, d.qfrc_smooth)
 
-  if smooth.skip_qacc_smooth(m, d):
-    return
+  skip_smooth = smooth.skip_qacc_smooth(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    if solver.use_eff_solve_newton(m, d):
+    if skip_smooth:
+      skip = guarded_speculative.skip_free_acceleration(m, d)
+      if skip is None:
+        return
+      derivative.eff_solve(m, d, d.qacc_smooth, skip=skip)
+    elif solver.use_eff_solve_newton(m, d):
       solver.eff_solve_newton(m, d, d.qacc_smooth)
     else:
       derivative.eff_solve(m, d, d.qacc_smooth)
+    guarded_speculative.gate_friction(m, d)
+  elif skip_smooth:
+    return
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)

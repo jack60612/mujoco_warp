@@ -112,6 +112,93 @@ def _classify_components(
       leader[world, i] = r
 
 
+@wp.func
+def _projection_group(
+  world: int,
+  index: int,
+  entry: wp.vec4i,
+  articulated_count: int,
+  attachments: wp.array[int],
+  body_treeid: wp.array[int],
+  tree_awake: wp.array2d[int],
+  eq_active: wp.array2d[bool],
+  leader: wp.array2d[int],
+  enable_sleep: bool,
+  enable_attachments: bool,
+  enable_components: bool,
+):
+  # -2: no projection, -1: independent articulated tree, >=0: free component.
+  group = int(-1)
+  if enable_components:
+    group = leader[world, index]
+    if group < 0 and index >= articulated_count:
+      return -2
+  if enable_sleep and tree_awake[world, body_treeid[entry[0]]] == 0:
+    return -2
+  if enable_attachments and group < 0:
+    for a in range(entry[2], entry[3]):
+      if eq_active[world, attachments[a]]:
+        return -2
+  return group
+
+
+@wp.func
+def _root_index(roots: wp.array[wp.vec4i], body: int):
+  # Model import orders these entries by body id.
+  lo = int(0)
+  hi = roots.shape[0]
+  while lo < hi:
+    mid = (lo + hi) // 2
+    if roots[mid][0] < body:
+      lo = mid + 1
+    else:
+      hi = mid
+  if lo < roots.shape[0] and roots[lo][0] == body:
+    return lo
+  return -1
+
+
+@wp.func
+def has_projected_drift(
+  world: int,
+  body: int,
+  roots: wp.array[wp.vec4i],
+  rigid: wp.array[wp.vec4i],
+  attachments: wp.array[int],
+  body_treeid: wp.array[int],
+  tree_awake: wp.array2d[int],
+  eq_active: wp.array2d[bool],
+  leader: wp.array2d[int],
+  enable_sleep: bool,
+  enable_attachments: bool,
+  enable_components: bool,
+):
+  index = _root_index(roots, body)
+  if index < 0 and enable_components:
+    member = _root_index(rigid, body)
+    if member >= 0:
+      index = roots.shape[0] + member
+  if index < 0:
+    return False
+  return (
+    _projection_group(
+      world,
+      index,
+      _entry(roots, rigid, index),
+      roots.shape[0],
+      attachments,
+      body_treeid,
+      tree_awake,
+      eq_active,
+      leader,
+      enable_sleep,
+      enable_attachments,
+      enable_components,
+    )
+    != -2
+  )
+
+
 @cache_kernel
 def _project_kernel(enable_sleep: bool, enable_attachments: bool, enable_components: bool):
   @wp.kernel(module="unique", enable_backward=False)
@@ -166,23 +253,24 @@ def _project_kernel(enable_sleep: bool, enable_attachments: bool, enable_compone
     component_dx: wp.array2d[wp.vec3d],
   ):
     world, index = wp.tid()
-    group = int(-1)
-    if wp.static(enable_components):
-      group = leader[world, index]
-      if group < 0 and index >= roots.shape[0]:
-        return
     entry = _entry(roots, rigid, index)
+    group = _projection_group(
+      world,
+      index,
+      entry,
+      roots.shape[0],
+      attachments,
+      body_treeid,
+      tree_awake,
+      eq_active,
+      leader,
+      wp.static(enable_sleep),
+      wp.static(enable_attachments),
+      wp.static(enable_components),
+    )
+    if group == -2:
+      return
     root = entry[0]
-    if wp.static(enable_sleep):
-      if tree_awake[world, body_treeid[root]] == 0:
-        return
-
-    # A root is either freely moving on its own, or belongs to a complete free component.
-    if wp.static(enable_attachments):
-      if group < 0:
-        for a in range(entry[2], entry[3]):
-          if eq_active[world, attachments[a]]:
-            return
 
     offset = entry[1] - root
     joint = body_jntadr[root]
@@ -376,6 +464,28 @@ class Workspace:
     self.dx = wp.empty(shape, dtype=wp.vec3d, device=device)
 
 
+def classify_components(m: Model, d: Data):
+  ws = d._free_tree_workspace
+  wp.launch(
+    _classify_components,
+    dim=d.nworld,
+    inputs=[
+      m.free_component_edges,
+      m.free_articulated_roots,
+      m.free_connected_rigid_roots,
+      m.eq_type,
+      d.eq_active,
+      m.body_treeid,
+      d.tree_awake,
+      bool(m.opt.enableflags & EnableBit.SLEEP),
+      ws.parent,
+      ws.size,
+      ws.leader,
+    ],
+    device=d.qpos.device,
+  )
+
+
 @event_scope
 def project(m: Model, d: Data):
   roots = m.free_articulated_roots
@@ -388,24 +498,7 @@ def project(m: Model, d: Data):
     return
   ws = d._free_tree_workspace
   if enable_components:
-    wp.launch(
-      _classify_components,
-      dim=d.nworld,
-      inputs=[
-        m.free_component_edges,
-        roots,
-        rigid,
-        m.eq_type,
-        d.eq_active,
-        m.body_treeid,
-        d.tree_awake,
-        enable_sleep,
-        ws.parent,
-        ws.size,
-        ws.leader,
-      ],
-      device=d.qpos.device,
-    )
+    classify_components(m, d)
   wp.launch(
     _project_kernel(
       enable_sleep,

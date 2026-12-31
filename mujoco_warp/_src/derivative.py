@@ -3395,10 +3395,13 @@ def _eff_rhs(
   qfrc_smooth_in: wp.array2d[float],
   efm_c_in: wp.array2d[float],
   efm_ca_in: wp.array2d[float],
+  skip: wp.array[bool],
   # Out:
   rhs_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
+  if skip and skip[worldid]:
+    return
   if (opt_enableflags & EnableBit.SLEEP) and tree_awake_in[worldid, dof_treeid[dofid]] == 0:
     rhs_out[worldid, dofid] = 0.0
     return
@@ -4727,6 +4730,7 @@ def _pcg_init_tiled(
   flex_any: bool,
   tendon_any: bool,
   actuator_any: bool,
+  skip: wp.array[bool],
   # Data out:
   qacc_out: wp.array2d[float],
   # Out:
@@ -4740,6 +4744,11 @@ def _pcg_init_tiled(
   worldid, tid = wp.tid()
   BLOCK_DIM = wp.block_dim()
   sleep_enabled = (opt_enableflags & EnableBit.SLEEP) != 0
+  if skip and skip[worldid]:
+    if tid == 0:
+      efm_done_out[worldid] = True
+      wp.atomic_sub(efm_nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+    return
 
   active = flex_any
   if not active and tendon_any:
@@ -6607,7 +6616,7 @@ def eff_prec(
 
 
 @event_scope
-def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.array] = None):
+def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.array] = None, *, skip: Optional[wp.array] = None):
   """Solves the effective metric system M_hat * qacc = qfrc_eff."""
   efm_r = wp.empty((d.nworld, m.nv), dtype=float) if qfrc is None else None
   if qfrc is None:
@@ -6622,6 +6631,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
         d.qfrc_smooth,
         d.efm_c,
         d.efm_ca,
+        skip,
       ],
       outputs=[rhs],
     )
@@ -6642,7 +6652,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
     or not m.flex_interp_assemblable
   )
   if not has_flex_any and (m.efm_qH_coupled or not (has_efm_tendon or has_efm_actuator)):
-    eff_solve_qH(m, d, qacc, rhs)
+    eff_solve_qH(m, d, qacc, rhs, done=skip)
     if m.opt.enableflags & EnableBit.SLEEP:
       wp.launch(
         zero_sleeping_dofs,
@@ -6658,7 +6668,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
     else None
   )
   if m.efm_prec_exact and m.opt.iterations > 0:
-    eff_prec(m, d, qacc, rhs, x_scratch=solve_ld_scratch)
+    eff_prec(m, d, qacc, rhs, skip=skip, x_scratch=solve_ld_scratch)
     return
 
   if efm_r is None:
@@ -6678,7 +6688,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
   efm_con, flex_scratch = eff_mul_m_scratch(m, d)
   chol_scratch = wp.empty((d.nworld, 3 * m.nefmdof), dtype=float) if m.efm_chol_active else None
 
-  eff_prec(m, d, efm_z, rhs, x_scratch=solve_ld_scratch, chol_scratch=chol_scratch)
+  eff_prec(m, d, efm_z, rhs, skip=skip, x_scratch=solve_ld_scratch, chol_scratch=chol_scratch)
   wp.launch_tiled(
     _pcg_init_tiled,
     dim=d.nworld,
@@ -6696,6 +6706,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
       has_flex_any,
       has_efm_tendon,
       has_efm_actuator,
+      skip,
     ],
     outputs=[qacc, efm_r, efm_p, efm_rz, efm_bn, efm_done, efm_nsolving],
     block_dim=m.block_dim.eff_pcg,

@@ -72,9 +72,22 @@ class GuardedSpeculativeTest(parameterized.TestCase):
     with wp.ScopedDevice("cpu"):
       wm, wd = _data(m, d)
       mjw.step(wm, wd)
-    self.assertEqual(int(wd.nefc.numpy()[0]), 1)
+    self.assertEqual(int(np.count_nonzero(wd.contact.efc_address.numpy()[0] >= 0)), 1)
     np.testing.assert_allclose(wd.efc.force.numpy()[0, 0], 0.0, atol=1e-6)
     np.testing.assert_allclose(wd.qvel.numpy()[0], (vx, expected), atol=1e-7)
+
+  def test_preview_brakes_only_the_world_that_would_close(self):
+    m = _sphere()
+    d = mujoco.MjData(m)
+    d.qvel[0] = 0.1
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(m, d, nworld=2)
+      wm.opt.run_qacc_smooth = False
+      wd.qfrc_applied.assign(np.array([[0.0, 0.0], [0.0, 0.05 * 9.81]], dtype=np.float32))
+      mjw.step(wm, wd)
+    v = wd.qvel.numpy()
+    self.assertLess(float(v[0, 0]), 0.095)
+    np.testing.assert_allclose(v[1], [0.1, 0.0], atol=1e-7)
 
   def test_acceleration_only_first_impact_and_inverse(self):
     m = _sphere()
