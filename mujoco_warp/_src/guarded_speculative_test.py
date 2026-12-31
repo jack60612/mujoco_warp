@@ -26,6 +26,7 @@ from mujoco_warp._src import forward
 from mujoco_warp._src import smooth
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import IntegratorType
 
@@ -347,6 +348,58 @@ class GuardedSpeculativeTest(parameterized.TestCase):
       mjw.inverse(wm, wd)
     for original, output in zip(before, outputs):
       np.testing.assert_array_equal(output.numpy(), original)
+
+  @parameterized.named_parameters(("reset", False), ("disabled_actuation", True))
+  def test_inverse_ignores_invalid_recorded_actuator_force(self, disable):
+    model = self._motor_sphere()
+    data = mujoco.MjData(model)
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      wd.ctrl.fill_(0.4905)
+      mjw.forward(wm, wd)
+      if disable:
+        wm.opt.disableflags |= DisableBit.ACTUATION
+      else:
+        mjw.reset_data(wm, wd)
+      _, fresh = _data(model, data)
+      for state in (wd, fresh):
+        state.qvel.assign(np.array([[0.1, 0.0]], dtype=np.float32))
+        state.qacc.zero_()
+        mjw.inverse(wm, state)
+    self.assertEqual(fresh.contact.dim.numpy()[0], 3)
+    self.assertEqual(wd.contact.dim.numpy()[0], fresh.contact.dim.numpy()[0])
+    np.testing.assert_array_equal(wd.qfrc_inverse.numpy(), fresh.qfrc_inverse.numpy())
+
+  @staticmethod
+  def _motor_sphere():
+    return mujoco.MjModel.from_xml_string("""<mujoco>
+      <option integrator="discrete" timestep=".002" cone="elliptic"><flag speculative="enable"/></option>
+      <worldbody>
+        <geom type="plane" size="1 1 .1"/>
+        <body pos="0 0 .05001">
+          <joint type="slide" axis="1 0 0"/><joint name="height" type="slide" axis="0 0 1"/>
+          <geom size=".05" mass=".05" friction=".505 0 0"/>
+        </body>
+      </worldbody>
+      <actuator><motor joint="height"/></actuator>
+    </mujoco>""")
+
+  def test_masked_reset_invalidates_only_the_reset_worlds_actuator_force(self):
+    model = self._motor_sphere()
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, mujoco.MjData(model), nworld=2)
+      wd.ctrl.fill_(0.4905)
+      mjw.forward(wm, wd)
+      mjw.reset_data(wm, wd, reset=wp.array([True, False], dtype=bool))
+      expected = np.array([0.0, 0.4905], dtype=np.float32)
+      np.testing.assert_array_equal(wd.qfrc_actuator.numpy()[:, 1], expected)
+      np.testing.assert_array_equal(wd.actuator_force.numpy()[:, 0], expected)
+      wd.qvel.assign(np.array([[0.1, 0.0], [0.1, 0.0]], dtype=np.float32))
+      wd.qacc.zero_()
+      mjw.inverse(wm, wd)
+    world = wd.contact.worldid.numpy()[:2]
+    dims = wd.contact.dim.numpy()[:2]
+    np.testing.assert_array_equal(dims[np.argsort(world)], [3, 1])
 
   @parameterized.named_parameters(("fast", 1.0, 6), ("slow", 0.05, 0), ("twig", None, 2))
   def test_continuous_preview_does_not_add_energy(self, speed, max_switches):

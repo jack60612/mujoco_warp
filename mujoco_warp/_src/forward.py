@@ -3923,7 +3923,7 @@ def _qfrc_smooth(enable_sleep: bool):
     qfrc_smooth_out[worldid, dofid] = (
       qfrc_passive_in[worldid, dofid]
       - qfrc_bias_in[worldid, dofid]
-      + qfrc_actuator_in[worldid, dofid]
+      + (qfrc_actuator_in[worldid, dofid] if qfrc_actuator_in else 0.0)
       + qfrc_applied_in[worldid, dofid]
     )
 
@@ -3979,7 +3979,7 @@ def _smooth_force(m: Model, d: Data, out: wp.array, skip: wp.array | None = None
       d.tree_awake,
       d.qfrc_bias,
       d.qfrc_passive,
-      d.qfrc_actuator,
+      d.qfrc_actuator if not (m.opt.disableflags & DisableBit.ACTUATION) else None,
       skip,
     ],
     outputs=[out],

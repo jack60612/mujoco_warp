@@ -248,7 +248,11 @@ def inv_constraint(m: Model, d: Data):
 
 
 def inverse(m: Model, d: Data):
-  """Inverse dynamics."""
+  """Inverse dynamics.
+
+  Discrete preview contacts are classified using the actuator forces recorded
+  by the last forward pass. Inverse does not evaluate the control law.
+  """
   forward.check_discrete(m)
   if m.opt.generalized_alpha_springs:
     raise NotImplementedError("inverse dynamics needs the previous step's acceleration with generalized_alpha_springs")

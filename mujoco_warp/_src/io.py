@@ -4623,6 +4623,8 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     qacc_warmstart_out: wp.array2d[float],
     ctrl_out: wp.array2d[float],
     qfrc_applied_out: wp.array2d[float],
+    qfrc_actuator_out: wp.array2d[float],
+    actuator_force_out: wp.array2d[float],
     eq_active_out: wp.array2d[bool],
     qacc_out: wp.array2d[float],
     act_dot_out: wp.array2d[float],
@@ -4661,8 +4663,11 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
         qacc_out[worldid, i] = 0.0
     for i in range(nv):
       qacc_constraint_out[worldid, i] = 0.0
+      qfrc_actuator_out[worldid, i] = 0.0
     for i in range(nu):
       ctrl_out[worldid, i] = 0.0
+    for i in range(actuator_force_out.shape[1]):
+      actuator_force_out[worldid, i] = 0.0
     for i in range(na):
       act_out[worldid, i] = 0.0
       act_dot_out[worldid, i] = 0.0
@@ -4956,6 +4961,8 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       d.qacc_warmstart,
       d.ctrl,
       d.qfrc_applied,
+      d.qfrc_actuator,
+      d.actuator_force,
       d.eq_active,
       d.qacc,
       d.act_dot,
