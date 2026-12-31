@@ -18,6 +18,7 @@ import warp as wp
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import forward
+from mujoco_warp._src import guarded_speculative
 from mujoco_warp._src import sensor
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
@@ -252,12 +253,16 @@ def inverse(m: Model, d: Data):
   forward.check_discrete(m)
   if m.opt.generalized_alpha_springs:
     raise NotImplementedError("inverse dynamics needs the previous step's acceleration with generalized_alpha_springs")
-  forward.fwd_position(m, d, guard_friction=False)
+  forward.fwd_position(m, d)
   sensor.sensor_pos(m, d)
   forward.fwd_velocity(m, d, skip_com_vel=forward.needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)
 
   is_discrete = m.opt.integrator == IntegratorType.DISCRETE
+  if is_discrete and guarded_speculative.enabled(m):
+    # Classify previews with the current controls and loads, not the prescribed acceleration.
+    forward.fwd_actuation(m, d)
+    forward.fwd_acceleration(m, d)
   invdiscrete = (m.opt.enableflags & EnableBit.INVDISCRETE) or is_discrete
   if invdiscrete:
     # save discrete-time qacc and compute continuous-time qacc

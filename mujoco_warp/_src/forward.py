@@ -119,10 +119,13 @@ def _next_position(enable_sleep: bool = False):
     tree_awake_in: wp.array2d[int],
     # In:
     qvel_scale_in: float,
+    skip: wp.array[bool],
     # Data out:
     qpos_out: wp.array2d[float],
   ):
     worldid, jntid = wp.tid()
+    if skip and skip[worldid]:
+      return
     if wp.static(enable_sleep):
       treeid = body_treeid[jnt_bodyid[jntid]]
       if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
@@ -197,11 +200,14 @@ def _next_velocity(
     # In:
     qacc_step_in: wp.array2d[float],
     qacc_scale_in: float,
+    skip: wp.array[bool],
     # Data out:
     qvel_out: wp.array2d[float],
     overflow_out: wp.array[int],
   ):
     worldid, dofid = wp.tid()
+    if skip and skip[worldid]:
+      return
     if wp.static(enable_sleep):
       treeid = dof_treeid[dofid]
       if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
@@ -1458,7 +1464,7 @@ def _advance(
       qacc is not d.qacc,
     ),
     dim=(d.nworld, m.nv),
-    inputs=[m.opt.timestep, m.dof_treeid, d.qvel, d.qacc, d.tree_awake, qacc, 1.0],
+    inputs=[m.opt.timestep, m.dof_treeid, d.qvel, d.qacc, d.tree_awake, qacc, 1.0, None],
     outputs=[d.qvel, d.overflow],
   )
 
@@ -1479,6 +1485,7 @@ def _advance(
       qvel_in,
       d.tree_awake,
       1.0,
+      None,
     ],
     outputs=[d.qpos],
   )
@@ -1897,6 +1904,7 @@ def _rk_perturb_state(
       qvel_pos,
       d.tree_awake,
       scale,
+      None,
     ],
     outputs=[d.qpos],
   )
@@ -1909,7 +1917,7 @@ def _rk_perturb_state(
       check_badqacc and bool(int(m.opt.warn_overflow) & OverflowType.BADQACC),
     ),
     dim=(d.nworld, m.nv),
-    inputs=[m.opt.timestep, m.dof_treeid, qvel_t0, d.qacc, d.tree_awake, d.qacc, scale],
+    inputs=[m.opt.timestep, m.dof_treeid, qvel_t0, d.qacc, d.tree_awake, d.qacc, scale, None],
     outputs=[d.qvel, d.overflow],
   )
 
@@ -3913,6 +3921,44 @@ def _qfrc_smooth(enable_sleep: bool):
   return kernel
 
 
+def _predict_guard_projection(m: Model, d: Data):
+  ws = d._guard_friction
+  if ws is None or ws.offset is None or not guarded_speculative.enabled(m):
+    return
+  skip = guarded_speculative.projection_skip(d)
+  acc = d.qacc_smooth
+  if m.free_connected_rigid_roots.size:
+    wp.copy(ws.qacc, acc)
+    _launch_discrete_free_gyro(m, d, ws.qacc, acc, False)
+    acc = ws.qacc
+  sleeping = bool(m.opt.enableflags & EnableBit.SLEEP)
+  wp.launch(
+    _next_velocity(sleeping),
+    dim=(d.nworld, m.nv),
+    inputs=[m.opt.timestep, m.dof_treeid, d.qvel, acc, d.tree_awake, acc, 1.0, skip],
+    outputs=[ws.qvel, d.overflow],
+  )
+  wp.launch(
+    _next_position(sleeping),
+    dim=(d.nworld, m.njnt),
+    inputs=[
+      m.opt.timestep,
+      m.body_treeid,
+      m.jnt_type,
+      m.jnt_qposadr,
+      m.jnt_dofadr,
+      m.jnt_bodyid,
+      d.qpos,
+      ws.qvel,
+      d.tree_awake,
+      1.0,
+      skip,
+    ],
+    outputs=[ws.qpos],
+  )
+  free_tree.project(m, d, qpos=ws.qpos, qvel=ws.qvel, qacc=acc, skip=skip)
+
+
 @event_scope
 def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   """Add up all non-constraint forces, compute qacc_smooth.
@@ -3950,6 +3996,7 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
       solver.eff_solve_newton(m, d, d.qacc_smooth)
     else:
       derivative.eff_solve(m, d, d.qacc_smooth)
+    _predict_guard_projection(m, d)
     guarded_speculative.gate_friction(m, d)
   elif skip_smooth:
     return

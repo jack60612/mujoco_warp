@@ -89,6 +89,110 @@ class GuardedSpeculativeTest(parameterized.TestCase):
     self.assertLess(float(v[0, 0]), 0.095)
     np.testing.assert_allclose(v[1], [0.1, 0.0], atol=1e-7)
 
+  @parameterized.named_parameters(("floor", False), ("moving_support", True))
+  def test_projected_witness_does_not_brake_a_clear_step(self, moving_support):
+    floor = '<geom name="support" type="plane" size="1 1 .1"/>'
+    if moving_support:
+      floor = """<body pos="0 0 -.1" gravcomp="1">
+        <joint type="slide" axis="0 0 1"/>
+        <geom name="support" type="box" size=".5 .5 .1" mass="1"/>
+      </body>"""
+    model = mujoco.MjModel.from_xml_string(f"""<mujoco>
+      <option integrator="discrete" timestep=".002" cone="elliptic" tolerance="1e-8">
+        <flag speculative="enable"/>
+      </option>
+      <worldbody>
+        {floor}
+        <body name="root" pos="0 0 .050037">
+          <freejoint/>
+          <geom name="ball" size=".05" mass=".05" friction=".505"/>
+          <body pos="0 0 -.02">
+            <joint axis="0 0 1"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia=".00005 .00005 .00005"/>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>""")
+    data = mujoco.MjData(model)
+    if moving_support:
+      data.qvel[0] = 0.001
+    root_dof = model.body("root").dofadr[0]
+    data.qvel[[root_dof, root_dof + 4]] = [0.1, 25.0]
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      mjw.step(wm, wd)
+      self.assertEqual(int(wd.contact.dim.numpy()[0]), 1)
+      wm.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
+      wd = mjw.put_data(model, data, nconmax=32, njmax=32)
+      mjw.step(wm, wd)
+    data.qpos[:] = wd.qpos.numpy()[0]
+    mujoco.mj_kinematics(model, data)
+    support_z = data.geom("support").xpos[2] + (0.1 if moving_support else 0.0)
+    self.assertGreater(data.geom("ball").xpos[2] - 0.05, support_z)
+
+  def test_inverse_recovers_applied_load_under_preview_friction(self):
+    model = _sphere()
+    data = mujoco.MjData(model)
+    data.qvel[0] = 0.1
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      mjw.forward(wm, wd)
+      self.assertLess(float(wd.qacc.numpy()[0, 0]), -1.0)
+      mjw.inverse(wm, wd)
+    np.testing.assert_allclose(wd.qfrc_inverse.numpy()[0], [0.0, 0.0], atol=5e-5)
+
+  def test_preview_workspace_is_ready_before_first_forward(self):
+    model = _sphere()
+    with wp.ScopedDevice("cpu"):
+      for data in (mjw.make_data(model), mjw.put_data(model, mujoco.MjData(model))):
+        self.assertEqual(data._guard_friction.reference.shape, (data.naconmax,))
+
+  def test_unloaded_grazing_does_not_generate_impulse(self):
+    model = _sphere(gap=0.0, gravity=0.0)
+    data = mujoco.MjData(model)
+    data.qvel[0] = 0.1
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      mjw.step(wm, wd)
+    np.testing.assert_allclose(wd.qvel.numpy()[0], [0.1, 0.0], atol=1e-7)
+
+  def test_preview_gate_switches_without_touching_a_world_with_no_preview(self):
+    model = _sphere()
+    data = mujoco.MjData(model)
+    data.qvel[0] = 0.1
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data, nworld=2)
+      wm.opt.run_qacc_smooth = False
+      initial_q = wd.qpos.numpy().copy()
+      initial_q[1, 1] = 0.01
+      initial_v = wd.qvel.numpy().copy()
+      for force, braking in [(0.0, True), (0.05 * 9.81, False), (0.0, True)]:
+        wd.qpos.assign(initial_q)
+        wd.qvel.assign(initial_v)
+        wd.qacc_smooth.fill_(123.0)
+        wd.qfrc_applied.assign(np.array([[0.0, force], [0.0, 0.0]], dtype=np.float32))
+        mjw.step(wm, wd)
+        np.testing.assert_array_equal(wd.qacc_smooth.numpy()[1], [123.0, 123.0])
+        actual = wd.qvel.numpy()
+        np.testing.assert_allclose(actual[1], [0.1, -0.002 * 9.81], atol=1e-7)
+        if braking:
+          self.assertLess(float(actual[0, 0]), 0.095)
+        else:
+          np.testing.assert_allclose(actual[0], [0.1, 0.0], atol=1e-7)
+
+  def test_exported_island_maps_do_not_include_inert_slots(self):
+    model = _sphere(gravity=9.81, sleep=True, stack=True)
+    data = mujoco.MjData(model)
+    data.qvel[0] = 0.1
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      mjw.forward(wm, wd)
+    result = mujoco.MjData(model)
+    mjw.get_data_into(result, model, wd)
+    self.assertGreater(result.nisland, 0)
+    self.assertEqual(int(result.island_nefc.sum()), result.nefc)
+    np.testing.assert_array_equal(result.map_efc2iefc[result.map_iefc2efc], np.arange(result.nefc))
+
   def test_acceleration_only_first_impact_and_inverse(self):
     m = _sphere()
     d = mujoco.MjData(m)
@@ -177,6 +281,8 @@ class GuardedSpeculativeTest(parameterized.TestCase):
         wm.opt.deterministic |= DeterminismType.CONTACTS
         with wp.ScopedCapture(force_module_load=True) as cap:
           mjw.step(wm, wd)
+        # The captured allocation nodes have not executed yet.
+        mjw.step(wm, wd)
         for _ in range(30):
           wp.capture_launch(cap.graph)
         wp.synchronize()

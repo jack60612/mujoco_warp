@@ -159,7 +159,7 @@ def _root_index(roots: wp.array[wp.vec4i], body: int):
 
 
 @wp.func
-def has_projected_drift(
+def projected_body_start(
   world: int,
   body: int,
   roots: wp.array[wp.vec4i],
@@ -179,12 +179,13 @@ def has_projected_drift(
     if member >= 0:
       index = roots.shape[0] + member
   if index < 0:
-    return False
-  return (
+    return -1
+  entry = _entry(roots, rigid, index)
+  if (
     _projection_group(
       world,
       index,
-      _entry(roots, rigid, index),
+      entry,
       roots.shape[0],
       attachments,
       body_treeid,
@@ -195,8 +196,10 @@ def has_projected_drift(
       enable_attachments,
       enable_components,
     )
-    != -2
-  )
+    == -2
+  ):
+    return -1
+  return entry[1]
 
 
 @cache_kernel
@@ -251,8 +254,11 @@ def _project_kernel(enable_sleep: bool, enable_attachments: bool, enable_compone
     component_mass: wp.array2d[wp.float64],
     component_dp: wp.array2d[wp.vec3d],
     component_dx: wp.array2d[wp.vec3d],
+    skip: wp.array[bool],
   ):
     world, index = wp.tid()
+    if skip and skip[world]:
+      return
     entry = _entry(roots, rigid, index)
     group = _projection_group(
       world,
@@ -423,9 +429,10 @@ def _translate_components(
   jnt_dofadr: wp.array[int],
   qpos: wp.array2d[float],
   qvel: wp.array2d[float],
+  skip: wp.array[bool],
 ):
   world, index = wp.tid()
-  if leader[world, index] != index:
+  if (skip and skip[world]) or leader[world, index] != index:
     return
   component_mass = wp.float64(0.0)
   impulse = wp.vec3d(0.0)
@@ -487,7 +494,7 @@ def classify_components(m: Model, d: Data):
 
 
 @event_scope
-def project(m: Model, d: Data):
+def project(m: Model, d: Data, *, qpos: wp.array = None, qvel: wp.array = None, qacc: wp.array = None, skip: wp.array = None):
   roots = m.free_articulated_roots
   rigid = m.free_connected_rigid_roots
   enable_equalities = not (m.opt.disableflags & DisableBit.EQUALITY)
@@ -497,6 +504,9 @@ def project(m: Model, d: Data):
   if not count:
     return
   ws = d._free_tree_workspace
+  qpos = d.qpos if qpos is None else qpos
+  qvel = d.qvel if qvel is None else qvel
+  qacc = d.qacc if qacc is None else qacc
   if enable_components:
     classify_components(m, d)
   wp.launch(
@@ -541,17 +551,18 @@ def project(m: Model, d: Data):
       d.cvel,
       d.M64,
       d.qfrc_bias,
-      d.qacc,
+      qacc,
       ws.pos,
       ws.quat,
       ws.linear,
       ws.angular,
-      d.qpos,
-      d.qvel,
+      qpos,
+      qvel,
       ws.leader,
       ws.mass,
       ws.dp,
       ws.dx,
+      skip,
     ],
     device=d.qpos.device,
   )
@@ -559,6 +570,6 @@ def project(m: Model, d: Data):
     wp.launch(
       _translate_components,
       dim=(d.nworld, count),
-      inputs=[roots, rigid, ws.leader, ws.mass, ws.dp, ws.dx, m.body_jntadr, m.jnt_qposadr, m.jnt_dofadr, d.qpos, d.qvel],
+      inputs=[roots, rigid, ws.leader, ws.mass, ws.dp, ws.dx, m.body_jntadr, m.jnt_qposadr, m.jnt_dofadr, qpos, qvel, skip],
       device=d.qpos.device,
     )

@@ -5088,6 +5088,15 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc_smooth[0], qacc_smooth[1]))
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
+      m.opt.enableflags |= types.EnableBit.SLEEP
+      tree_awake = d.tree_awake.numpy().copy()
+      tree_awake[0] = 0
+      d.tree_awake.assign(tree_awake)
+      sol_wp.fill_(123.0)
+      derivative.eff_solve(m, d, sol_wp, skip=wp.array([True, False], dtype=bool))
+      masked = sol_wp.numpy()
+      np.testing.assert_array_equal(masked[0], 123.0)
+      _assert_eq(masked[1], qacc_smooth[1], "masked exact rod solve")
 
   @parameterized.parameters(1, 2)
   def test_eff_chol_1d_rod_ring_only(self, nworld):

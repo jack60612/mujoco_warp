@@ -160,7 +160,7 @@ def _metric_rhs(m, d):
   wp.launch(
     derivative._eff_rhs,
     dim=(d.nworld, m.nv),
-    inputs=[m.opt.enableflags, m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.efm_c, d.efm_ca],
+    inputs=[m.opt.enableflags, m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.efm_c, d.efm_ca, None],
     outputs=[rhs],
   )
   return rhs
@@ -354,9 +354,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
   def test_assembled_metric_long_chain_tail_matches_matrix_free(self):
     """Rows longer than a lane group retain their trailing entries and couplings."""
     n = 19
-    chain = "".join(
-      f'<body pos=".2 0 0"><joint name="j{i}" axis="0 1 0"/><geom/>' for i in range(n)
-    ) + "</body>" * n
+    chain = "".join(f'<body pos=".2 0 0"><joint name="j{i}" axis="0 1 0"/><geom/>' for i in range(n)) + "</body>" * n
     xml = f"""
     <mujoco>
       <option integrator="discrete" solver="Newton" cone="elliptic" jacobian="sparse" timestep=".002"/>
@@ -366,7 +364,7 @@ class DiscreteCoupledFactorTest(parameterized.TestCase):
     </mujoco>
     """
     _, _, m, d = test_data.fixture(xml=xml, nworld=2)
-    d.qpos.assign(np.linspace(-.2, .3, n * 2, dtype=np.float32).reshape(2, n))
+    d.qpos.assign(np.linspace(-0.2, 0.3, n * 2, dtype=np.float32).reshape(2, n))
     mjw.forward(m, d)
     expected = _matrix_free_metric(m, d)
     np.testing.assert_allclose(_assembled_metric(m, d), expected, rtol=1e-5, atol=1e-6 * np.max(np.abs(expected)))

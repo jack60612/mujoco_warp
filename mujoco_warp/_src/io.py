@@ -23,6 +23,7 @@ import mujoco
 import numpy as np
 import warp as wp
 
+from mujoco_warp._src import guarded_speculative
 from mujoco_warp._src import history
 from mujoco_warp._src import math
 from mujoco_warp._src import sleep
@@ -3825,6 +3826,7 @@ def make_data(
   _init_sparse_newton_backend(mjm, d, efm)
   _init_kinematics_workspace(mjm, d)
   _init_free_tree_workspace(mjm, d)
+  guarded_speculative.init_workspace(mjm, d)
   _init_speculative_workspace(mjm, d)
   _init_contact_metric_workspace(mjm, d, efm)
   warp_util.mark_batched(d)
@@ -4230,6 +4232,7 @@ def put_data(
   _init_sparse_newton_backend(mjm, d, efm)
   _init_kinematics_workspace(mjm, d)
   _init_free_tree_workspace(mjm, d)
+  guarded_speculative.init_workspace(mjm, d)
   _init_speculative_workspace(mjm, d)
   _init_contact_metric_workspace(mjm, d, efm)
   warp_util.mark_batched(d)
@@ -4524,21 +4527,30 @@ def get_data_into(
     result.island_idofadr[:nisland] = d.island_idofadr.numpy()[world_id, :nisland]
     result.island_dofadr[:nisland] = d.island_dofadr.numpy()[world_id, :nisland]
     result.island_nv[:nisland] = d.island_nv.numpy()[world_id, :nisland]
-    result.island_nefc[:nisland] = d.island_nefc.numpy()[world_id, :nisland]
     result.island_ne[:nisland] = d.island_ne.numpy()[world_id, :nisland]
     result.island_nf[:nisland] = d.island_nf.numpy()[world_id, :nisland]
-    result.island_iefcadr[:nisland] = d.island_iefcadr.numpy()[world_id, :nisland]
     nv = mjm.nv
     result.map_dof2idof[:nv] = d.map_dof2idof.numpy()[world_id, :nv]
     result.map_idof2dof[:nv] = d.map_idof2dof.numpy()[world_id, :nv]
     result.efc_island[:] = d.efc.island.numpy()[world_id, efc_idx]
-    result.map_efc2iefc[:nefc] = d.map_efc2iefc.numpy()[world_id, efc_idx]
-    # remap island-to-efc indices to match compacted/reordered efc_idx
+    # Drop inert preview slots while compacting the island-order permutation.
     old_to_new = np.full(nefc_raw, -1, dtype=np.int32)
     old_to_new[efc_idx] = np.arange(nefc, dtype=np.int32)
-    niefc = min(int(result.island_nefc[:nisland].sum()), nefc)
-    result.map_iefc2efc[:nefc] = 0
-    result.map_iefc2efc[:niefc] = old_to_new[d.map_iefc2efc.numpy()[world_id, :niefc]]
+    island_count = d.island_nefc.numpy()[world_id, :nisland]
+    island_addr = d.island_iefcadr.numpy()[world_id, :nisland]
+    niefc = min(int(island_count.sum()), nefc_raw)
+    rows = d.map_iefc2efc.numpy()[world_id, :niefc]
+    mapped = np.full(niefc, -1, dtype=np.int32)
+    indexable = (rows >= 0) & (rows < nefc_raw)
+    mapped[indexable] = old_to_new[rows[indexable]]
+    retained = np.flatnonzero(mapped >= 0)
+    start = np.searchsorted(retained, island_addr)
+    result.island_iefcadr[:nisland] = start
+    result.island_nefc[:nisland] = np.searchsorted(retained, island_addr + island_count) - start
+    result.map_efc2iefc[:nefc] = -1
+    result.map_iefc2efc[:nefc] = -1
+    result.map_iefc2efc[: len(retained)] = mapped[retained]
+    result.map_efc2iefc[mapped[retained]] = np.arange(len(retained))
 
 
 def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):

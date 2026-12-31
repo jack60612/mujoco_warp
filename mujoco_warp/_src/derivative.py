@@ -2473,6 +2473,7 @@ def _eff_twist_solve(has_tw_diag: bool):
     # In:
     rhs_in: wp.array2d[float],
     tw_diag_in: wp.array2d[float],
+    skip: wp.array[bool],
     # Data out:
     flex_rodedge_tridiag_out: wp.array2d[wp.vec2],
     # Out:
@@ -2480,7 +2481,7 @@ def _eff_twist_solve(has_tw_diag: bool):
   ):
     """Exact O(nedge) symmetric tridiagonal LDL^T solve on 1D DER rod twist chains."""
     worldid, flexid = wp.tid()
-    if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
+    if (skip and skip[worldid]) or flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
       return
     h_dt = opt_timestep[worldid % opt_timestep.shape[0]]
     s1 = 0.0 if (opt_disableflags & DisableBit.SPRING) else h_dt * h_dt
@@ -6212,13 +6213,41 @@ def _eff_fold_contact_rank1(max_dof: int, deterministic: bool = False):
 
 
 @wp.kernel
+def _zero_sleeping_active_worlds(
+  dof_treeid: wp.array[int], tree_awake: wp.array2d[int], skip: wp.array[bool], out: wp.array2d[float]
+):
+  w, i = wp.tid()
+  if not skip[w] and tree_awake[w, dof_treeid[i]] == 0:
+    out[w, i] = 0.0
+
+
+def _clear_sleeping_acceleration(m: Model, d: Data, out: wp.array, skip: wp.array | None):
+  if not m.opt.enableflags & EnableBit.SLEEP:
+    return
+  if skip is None:
+    wp.launch(zero_sleeping_dofs, dim=out.shape, inputs=[m.dof_treeid, d.tree_awake], outputs=[out])
+  else:
+    wp.launch(_zero_sleeping_active_worlds, dim=out.shape, inputs=[m.dof_treeid, d.tree_awake, skip], outputs=[out])
+
+
+@wp.kernel
+def _eff_copy_worlds(src: wp.array2d[float], skip: wp.array[bool], dst: wp.array2d[float]):
+  w, i = wp.tid()
+  if not skip[w]:
+    dst[w, i] = src[w, i]
+
+
+@wp.kernel
 def _eff_zero_covered_dofs(
   # Model:
   efm_dofid: wp.array[int],
+  skip: wp.array[bool],
   # Out:
   vec_out: wp.array2d[float],
 ):
   worldid, k = wp.tid()
+  if skip and skip[worldid]:
+    return
   i = efm_dofid[k]
   vec_out[worldid, i] = 0.0
   vec_out[worldid, i + 1] = 0.0
@@ -6395,6 +6424,7 @@ def eff_prec(
             d.qH,
             vec,
             tw_in,
+            skip,
           ],
           outputs=[d.flex_rodedge_tridiag, res],
         )
@@ -6442,25 +6472,22 @@ def eff_prec(
         ],
         outputs=[chol_scratch, res],
       )
-      if m.opt.enableflags & EnableBit.SLEEP:
-        wp.launch(
-          zero_sleeping_dofs,
-          dim=(d.nworld, m.nv),
-          inputs=[m.dof_treeid, d.tree_awake],
-          outputs=[res],
-        )
+      _clear_sleeping_acceleration(m, d, res, skip)
       return
 
     # res must not alias vec: the twist and covered solves below read vec after res is written
     if not (m.efm_all_covered_or_twist and has_rod_twist):
-      wp.copy(res, vec)
+      if skip is None:
+        wp.copy(res, vec)
+      else:
+        wp.launch(_eff_copy_worlds, dim=res.shape, inputs=[vec, skip], outputs=[res])
       wp.launch(
         _eff_zero_covered_dofs,
         dim=(d.nworld, m.nefmdof),
-        inputs=[m.efm_dofid],
+        inputs=[m.efm_dofid, skip],
         outputs=[res],
       )
-      mass64.solve_native(m, d, d.qHLD64, d.qHDiagInv64, res, res, tree_active=tree_active)
+      mass64.solve_native(m, d, d.qHLD64, d.qHDiagInv64, res, res, done=skip, tree_active=tree_active)
     if has_rod_twist:
       wp.launch(
         _eff_twist_solve(has_tw_diag),
@@ -6484,6 +6511,7 @@ def eff_prec(
           d.qH,
           vec,
           tw_in,
+          skip,
         ],
         outputs=[d.flex_rodedge_tridiag, res],
       )
@@ -6502,13 +6530,7 @@ def eff_prec(
       ],
       outputs=[chol_scratch, res],
     )
-    if m.opt.enableflags & EnableBit.SLEEP:
-      wp.launch(
-        zero_sleeping_dofs,
-        dim=(d.nworld, m.nv),
-        inputs=[m.dof_treeid, d.tree_awake],
-        outputs=[res],
-      )
+    _clear_sleeping_acceleration(m, d, res, skip)
     return
 
   if has_tw_diag and m.nefmdof > 0:
@@ -6534,7 +6556,7 @@ def eff_prec(
     wp.launch(
       _eff_zero_covered_dofs,
       dim=(d.nworld, m.nefmdof),
-      inputs=[m.efm_dofid],
+      inputs=[m.efm_dofid, skip],
       outputs=[res],
     )
     mass64.solve_native(m, d, d.qHLD64, d.qHDiagInv64, res, res, tree_active=tree_active)
@@ -6561,6 +6583,7 @@ def eff_prec(
           d.qH,
           rhs,
           tw_in,
+          skip,
         ],
         outputs=[d.flex_rodedge_tridiag, res],
       )
@@ -6603,6 +6626,7 @@ def eff_prec(
         d.qH,
         vec,
         tw_in,
+        skip,
       ],
       outputs=[d.flex_rodedge_tridiag, res],
     )
@@ -6653,13 +6677,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
   )
   if not has_flex_any and (m.efm_qH_coupled or not (has_efm_tendon or has_efm_actuator)):
     eff_solve_qH(m, d, qacc, rhs, done=skip)
-    if m.opt.enableflags & EnableBit.SLEEP:
-      wp.launch(
-        zero_sleeping_dofs,
-        dim=(d.nworld, m.nv),
-        inputs=[m.dof_treeid, d.tree_awake],
-        outputs=[qacc],
-      )
+    _clear_sleeping_acceleration(m, d, qacc, skip)
     return
 
   solve_ld_scratch = (
