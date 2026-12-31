@@ -22,7 +22,9 @@ import warp as wp
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import IntegratorType
 
 
 def _sphere(*, radius=0.05, gap=1e-5, gravity=-9.81, stack=False, sleep=False):
@@ -192,6 +194,103 @@ class GuardedSpeculativeTest(parameterized.TestCase):
     self.assertGreater(result.nisland, 0)
     self.assertEqual(int(result.island_nefc.sum()), result.nefc)
     np.testing.assert_array_equal(result.map_efc2iefc[result.map_iefc2efc], np.arange(result.nefc))
+
+  @parameterized.named_parameters(("compressed", -1e-5), ("preview", 1e-5))
+  def test_inverse_regularizes_damped_contact_once(self, gap):
+    model = _sphere(gap=gap)
+    model.dof_damping[1] = 25.0
+    data = mujoco.MjData(model)
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      mjw.forward(wm, wd)
+      forward_diag = wd.efc.D.numpy()[0, 0].copy()
+      mjw.inverse(wm, wd)
+    np.testing.assert_equal(wd.efc.D.numpy()[0, 0], forward_diag)
+    np.testing.assert_allclose(wd.qfrc_inverse.numpy()[0], [0.0, 0.0], atol=5e-5)
+
+  def test_rotating_hinge_clears_the_moving_support(self):
+    model = mujoco.MjModel.from_xml_string("""<mujoco>
+      <option integrator="discrete" timestep=".002" cone="elliptic"><flag speculative="enable"/></option>
+      <worldbody>
+        <body pos="0 0 .15001" gravcomp="1">
+          <joint axis="0 1 0"/><geom pos="0 0 -.1" size=".05" mass=".05"/>
+        </body>
+        <body pos="0 0 -.1" gravcomp="1">
+          <joint type="slide" axis="0 0 1"/><geom type="box" size="1 1 .1" mass="1"/>
+        </body>
+      </worldbody>
+    </mujoco>""")
+    data = mujoco.MjData(model)
+    data.qvel[:] = [10.0, 0.01]
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      mjw.step(wm, wd)
+    self.assertTrue(wd.contact.type.numpy()[0] & ContactType.ACCELERATION_PREVIEW)
+    self.assertEqual(wd.contact.dim.numpy()[0], 1)
+    np.testing.assert_allclose(wd.qvel.numpy()[0], [10.0, 0.01], atol=5e-6)
+
+  def test_discrete_preview_after_live_integrator_change(self):
+    model = _sphere(gravity=9.81, gap=0.0)
+    model.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER
+    data = mujoco.MjData(model)
+    data.qvel[0] = 0.1
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      wm.opt.integrator = IntegratorType.DISCRETE
+      mjw.step(wm, wd)
+    self.assertTrue(wd.contact.type.numpy()[0] & ContactType.ACCELERATION_PREVIEW)
+    self.assertEqual(wd.contact.dim.numpy()[0], 1)
+    np.testing.assert_allclose(wd.qvel.numpy()[0], [0.1, 9.81 * 0.002], atol=1e-7)
+
+  @parameterized.named_parameters(("fast", 1.0), ("slow", 0.05), ("twig", None))
+  def test_continuous_preview_does_not_add_energy(self, speed):
+    if speed is None:
+      model = mujoco.MjModel.from_xml_string("""<mujoco>
+        <option integrator="discrete" timestep=".002" cone="elliptic" iterations="100" tolerance="1e-8">
+          <flag speculative="enable"/>
+        </option>
+        <default>
+          <geom friction=".505 .001 .0001" solref=".00832976938 .24634015786" solimp=".95 .95 .001 .5 2"/>
+        </default>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .034" quat=".9987503 0 .0499792 0">
+            <freejoint/>
+            <geom type="capsule" size=".009 .09" quat=".70710678 0 .70710678 0" mass=".045"/>
+            <body pos=".075 0 0">
+              <joint axis="0 1 0" damping=".0008"/>
+              <geom size=".012" mass=".005" contype="0" conaffinity="0"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>""")
+      data = mujoco.MjData(model)
+      data.qvel[:] = [0.11, 0.0, -0.5, 0.0, 4.0, 0.0, 0.0]
+    else:
+      model = _sphere()
+      data = mujoco.MjData(model)
+      data.qvel[0] = speed
+
+    def energy():
+      mujoco.mj_fwdPosition(model, data)
+      mujoco.mj_fwdVelocity(model, data)
+      mujoco.mj_energyPos(model, data)
+      mujoco.mj_energyVel(model, data)
+      return float(data.energy.sum())
+
+    initial = energy()
+    peak = initial
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      for _ in range(350):
+        mjw.step(wm, wd)
+        data.qpos[:] = wd.qpos.numpy()[0]
+        data.qvel[:] = wd.qvel.numpy()[0]
+        final = energy()
+        peak = max(peak, final)
+    # The twig's first unconstrained tick changes computed energy by a few float32 ULPs.
+    self.assertLessEqual(peak, initial * (1.0 + 8.0 * np.finfo(np.float32).eps))
+    self.assertLess(final, initial)
 
   def test_acceleration_only_first_impact_and_inverse(self):
     m = _sphere()

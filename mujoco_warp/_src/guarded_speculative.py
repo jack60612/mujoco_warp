@@ -20,9 +20,7 @@ import dataclasses
 import mujoco
 import warp as wp
 
-from mujoco_warp._src import free_tree
 from mujoco_warp._src import math
-from mujoco_warp._src import support
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.collision_speculative import pair_min_size
@@ -32,7 +30,6 @@ from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
-from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
 
@@ -202,25 +199,9 @@ def _cap_reference(
   ctype: wp.array[int],
   address: wp.array2d[int],
   Jqvel: wp.array2d[float],
-  geom: wp.array[wp.vec2i],
-  geom_bodyid: wp.array[int],
-  body_rootid: wp.array[int],
-  body_treeid: wp.array[int],
-  roots: wp.array[wp.vec4i],
-  rigid: wp.array[wp.vec4i],
-  attachments: wp.array[int],
-  tree_awake: wp.array2d[int],
-  eq_active: wp.array2d[bool],
-  leader: wp.array2d[int],
-  enable_sleep: bool,
-  enable_attachments: bool,
-  enable_components: bool,
-  dim: wp.array[int],
   aref: wp.array2d[float],
   reference: wp.array[wp.vec2],
-  projected_offset: wp.array[wp.vec2i],
   needs_free_acceleration: wp.array[int],
-  needs_projection: wp.array[int],
 ):
   c = wp.tid()
   if c >= nacon[0] or not (ctype[c] & ContactType.ACCELERATION_PREVIEW):
@@ -234,34 +215,9 @@ def _cap_reference(
   # Only the cold, still-separated row is guarded. At signed gap zero the
   # next state uses the regular solver and its authored tangential rows.
   if gap >= 0.0:
+    reference[c] = wp.vec2(aref[world, row], gap)
+    wp.atomic_max(needs_free_acceleration, world, 1)
     end_gap_limit = -(gap + h * Jqvel[world, row]) / (h * h)
-    projected = False
-    if projected_offset:
-      pair = geom[c]
-      offset = wp.vec2i(-1)
-      for j in range(2):
-        root = body_rootid[geom_bodyid[pair[j]]]
-        offset[j] = free_tree.projected_body_start(
-          world,
-          root,
-          roots,
-          rigid,
-          attachments,
-          body_treeid,
-          tree_awake,
-          eq_active,
-          leader,
-          enable_sleep,
-          enable_attachments,
-          enable_components,
-        )
-      projected_offset[c] = offset
-      projected = offset[0] >= 0 or offset[1] >= 0
-      if projected:
-        wp.atomic_max(needs_projection, world, 1)
-    if dim[c] > 1 or projected:
-      reference[c] = wp.vec2(aref[world, row], end_gap_limit)
-      wp.atomic_max(needs_free_acceleration, world, 1)
     aref[world, row] = wp.min(aref[world, row], end_gap_limit)
 
 
@@ -272,60 +228,44 @@ def _mask_unused_worlds(needs_free_acceleration: wp.array[int], skip: wp.array[b
 
 
 @wp.struct
-class WitnessProjection:
-  offset: wp.array[wp.vec2i]
-  pos: wp.array2d[wp.vec3d]
-  quat: wp.array2d[wp.quat]
-  qpos: wp.array2d[float]
+class WitnessMotion:
   timestep: wp.array[float]
   geom: wp.array[wp.vec2i]
   point: wp.array[wp.vec3]
   frame: wp.array[wp.mat33]
   geom_bodyid: wp.array[int]
-  body_rootid: wp.array[int]
-  body_weldid: wp.array[int]
-  body_dofadr: wp.array[int]
-  body_dofnum: wp.array[int]
-  dof_parentid: wp.array[int]
-  body_jntadr: wp.array[int]
-  jnt_qposadr: wp.array[int]
   xpos: wp.array2d[wp.vec3d]
   xquat: wp.array2d[wp.quat]
-  subtree_com: wp.array2d[wp.vec3d]
-  cdof: wp.array2d[wp.spatial_vector]
-  qvel: wp.array2d[float]
+  next_xpos: wp.array2d[wp.vec3d]
+  next_xquat: wp.array2d[wp.quat]
 
 
 @wp.func
-def _witness_correction(p: WitnessProjection, c: int, w: int, acceleration: wp.array2d[float]) -> float:
-  correction = float(0.0)
-  h = p.timestep[w % p.timestep.shape[0]]
-  point = p.point[c]
-  normal = p.frame[c][0]
+def _end_gap(p: WitnessMotion, c: int, w: int, gap: float) -> float:
+  point = wp.vec3d(p.point[c])
+  normal = wp.vec3d(p.frame[c][0])
+  result = wp.float64(gap)
   for side in range(2):
-    offset = p.offset[c][side]
-    if offset < 0:
-      continue
     body = p.geom_bodyid[p.geom[c][side]]
-    root = p.body_rootid[body]
-    adr = p.jnt_qposadr[p.body_jntadr[root]]
-    origin = wp.vec3d(wp.float64(p.qpos[w, adr]), wp.float64(p.qpos[w, adr + 1]), wp.float64(p.qpos[w, adr + 2]))
-    local = math.rot_vec_quat(wp.vec3(wp.vec3d(point) - p.xpos[w, body]), math.quat_inv(p.xquat[w, body]))
-    slot = offset + body - root
-    moved = origin + p.pos[w, slot] + wp.vec3d(math.rot_vec_quat(local, p.quat[w, slot]))
-    delta = float(wp.dot(moved - wp.vec3d(point), wp.vec3d(normal)))
-
-    # Remove this side's linear displacement already included in Jv and Ja.
-    lever = wp.vec3(wp.vec3d(point) - p.subtree_com[w, root])
-    welded = p.body_weldid[body]
-    dof = p.body_dofadr[welded] + p.body_dofnum[welded] - 1
-    linear = float(0.0)
-    while dof >= 0:
-      jac = wp.dot(support._compute_jacp(p.cdof[w, dof], lever, 1), normal)
-      linear += jac * (p.qvel[w, dof] + h * acceleration[w, dof])
-      dof = p.dof_parentid[dof]
-    correction += float(2 * side - 1) * (delta - h * linear)
-  return correction / (h * h)
+    if body == 0:
+      continue
+    # Exact discrete FK includes the full exponential at every joint, so there
+    # is no second-order chain truncation term. This transports the existing
+    # witnesses on their old contact normal; it is not another collision query.
+    delta = p.next_xpos[w, body] - p.xpos[w, body]
+    old_rotation = p.xquat[w, body]
+    new_rotation = p.next_xquat[w, body]
+    if (
+      old_rotation[0] != new_rotation[0]
+      or old_rotation[1] != new_rotation[1]
+      or old_rotation[2] != new_rotation[2]
+      or old_rotation[3] != new_rotation[3]
+    ):
+      relative = math.mul_quat(new_rotation, math.quat_inv(old_rotation))
+      lever = wp.vec3(point - p.xpos[w, body])
+      delta += wp.vec3d(math.rot_vec_quat(lever, relative)) - wp.vec3d(lever)
+    result += wp.float64(2 * side - 1) * wp.dot(delta, normal)
+  return float(result)
 
 
 @wp.kernel(enable_backward=False)
@@ -336,7 +276,7 @@ def _gate_friction(
   reference: wp.array[wp.vec2],
   acceleration: wp.array2d[float],
   sparse: bool,
-  projection: WitnessProjection,
+  motion: WitnessMotion,
   dim: wp.array[int],
   address: wp.array2d[int],
   rownnz: wp.array2d[int],
@@ -353,9 +293,6 @@ def _gate_friction(
   c = wp.tid()
   if c >= nacon[0] or not (kind[c] & ContactType.ACCELERATION_PREVIEW):
     return
-  projected = projection.offset and (projection.offset[c][0] >= 0 or projection.offset[c][1] >= 0)
-  if not projected and dim[c] <= 1:
-    return
   normal = address[c, 0]
   if normal < 0:
     return
@@ -368,11 +305,10 @@ def _gate_friction(
   else:
     for dof in range(acceleration.shape[1]):
       normal_acceleration += jac[w, normal, dof] * acceleration[w, dof]
-  limit = reference[c][1]
-  if projected:
-    limit -= _witness_correction(projection, c, w, acceleration)
-    aref[w, normal] = wp.min(reference[c][0], limit)
-  if dim[c] <= 1 or normal_acceleration < limit:
+  h = motion.timestep[w % motion.timestep.shape[0]]
+  gap = _end_gap(motion, c, w, reference[c][1])
+  aref[w, normal] = wp.min(reference[c][0], normal_acceleration - gap / (h * h))
+  if dim[c] <= 1 or gap < 0.0:
     return
 
   # A separating preview must not buy a normal force to obtain friction.
@@ -396,67 +332,52 @@ def _gate_friction(
   dim[c] = 1
 
 
+@wp.kernel
+def _init_world_pose(xpos: wp.array2d[wp.vec3d], xquat: wp.array2d[wp.quat]):
+  w = wp.tid()
+  xpos[w, 0] = wp.vec3d(0.0)
+  xquat[w, 0] = wp.quat_identity()
+
+
 class Workspace:
   def __init__(self, d: Data, mjm: mujoco.MjModel):
     device = d.qpos.device
-    projects = d._free_tree_workspace is not None
     self.reference = wp.empty(d.naconmax, dtype=wp.vec2, device=device)
     self.needed = wp.zeros(d.nworld, dtype=int, device=device)
     self.skip = wp.empty(d.nworld, dtype=bool, device=device)
-    self.offset = wp.empty(d.naconmax, dtype=wp.vec2i, device=device) if projects else None
-    self.projects = wp.zeros(d.nworld, dtype=int, device=device) if projects else None
-    self.skip_project = wp.empty(d.nworld, dtype=bool, device=device) if projects else None
-    self.qpos = wp.empty_like(d.qpos) if projects else None
-    self.qvel = wp.empty_like(d.qvel) if projects else None
-    self.qacc = wp.empty_like(d.qacc) if projects and mjm.neq else None
+    self.qpos = wp.empty_like(d.qpos)
+    self.qvel = wp.empty_like(d.qvel)
+    self.qacc = wp.empty_like(d.qacc) if mujoco.mjtJoint.mjJNT_FREE in mjm.jnt_type else None
+    self.xpos = wp.empty_like(d.xpos64)
+    self.xquat = wp.empty_like(d.xquat)
+    wp.launch(_init_world_pose, dim=d.nworld, outputs=[self.xpos, self.xquat], device=device)
 
 
 def init_workspace(mjm: mujoco.MjModel, d: Data):
-  discrete = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
-  d._guard_friction = Workspace(d, mjm) if discrete and mjm.ngeom and d.naconmax else None
+  # The runtime integrator can change after make_data or put_data.
+  d._guard_friction = Workspace(d, mjm) if mjm.nv and mjm.ngeom and d.naconmax else None
 
 
 def skip_free_acceleration(m: Model, d: Data) -> wp.array | None:
   ws = d._guard_friction
-  if not enabled(m) or ws is None or (ws.offset is None and m.nmaxcondim <= 1):
+  if not enabled(m) or ws is None:
     return None
   wp.launch(_mask_unused_worlds, dim=d.nworld, inputs=[ws.needed], outputs=[ws.skip])
   return ws.skip
 
 
-def projection_skip(d: Data):
-  ws = d._guard_friction
-  wp.launch(_mask_unused_worlds, dim=d.nworld, inputs=[ws.projects], outputs=[ws.skip_project])
-  return ws.skip_project
-
-
 def gate_friction(m: Model, d: Data):
   ws = d._guard_friction
-  if not enabled(m) or ws is None or (ws.offset is None and m.nmaxcondim <= 1):
-    return
-  p = WitnessProjection()
-  if ws.offset is not None:
-    p.offset = ws.offset
-    p.pos = d._free_tree_workspace.pos
-    p.quat = d._free_tree_workspace.quat
-    p.qpos = ws.qpos
-    p.timestep = m.opt.timestep
-    p.geom = d.contact.geom
-    p.point = d.contact.pos
-    p.frame = d.contact.frame
-    p.geom_bodyid = m.geom_bodyid
-    p.body_rootid = m.body_rootid
-    p.body_weldid = m.body_weldid
-    p.body_dofadr = m.body_dofadr
-    p.body_dofnum = m.body_dofnum
-    p.dof_parentid = m.dof_parentid
-    p.body_jntadr = m.body_jntadr
-    p.jnt_qposadr = m.jnt_qposadr
-    p.xpos = d.xpos64
-    p.xquat = d.xquat
-    p.subtree_com = d.subtree_com64
-    p.cdof = d.cdof
-    p.qvel = d.qvel
+  p = WitnessMotion()
+  p.timestep = m.opt.timestep
+  p.geom = d.contact.geom
+  p.point = d.contact.pos
+  p.frame = d.contact.frame
+  p.geom_bodyid = m.geom_bodyid
+  p.xpos = d.xpos64
+  p.xquat = d.xquat
+  p.next_xpos = ws.xpos
+  p.next_xquat = ws.xquat
   wp.launch(
     _gate_friction,
     dim=d.naconmax,
@@ -516,17 +437,10 @@ def promote(m: Model, d: Data, ctx: CollisionContext | None, elliptic_friction: 
 
 
 def cap(m: Model, d: Data):
-  ws = d._free_tree_workspace
   friction = d._guard_friction
   if friction is None:
     return
   friction.needed.zero_()
-  if friction.projects is not None:
-    friction.projects.zero_()
-  enable_equalities = not (m.opt.disableflags & DisableBit.EQUALITY)
-  enable_components = bool(m.free_component_edges.size and enable_equalities)
-  if enable_components:
-    free_tree.classify_components(m, d)
   wp.launch(
     _cap_reference,
     dim=d.naconmax,
@@ -539,20 +453,6 @@ def cap(m: Model, d: Data):
       d.contact.type,
       d.contact.efc_address,
       d.efc.Jqvel,
-      d.contact.geom,
-      m.geom_bodyid,
-      m.body_rootid,
-      m.body_treeid,
-      m.free_articulated_roots,
-      m.free_connected_rigid_roots,
-      m.free_articulated_attachments,
-      d.tree_awake,
-      d.eq_active,
-      ws.leader if enable_components else None,
-      bool(m.opt.enableflags & EnableBit.SLEEP),
-      bool(m.free_articulated_attachments.size and enable_equalities),
-      enable_components,
-      d.contact.dim,
     ],
-    outputs=[d.efc.aref, friction.reference, friction.offset, friction.needed, friction.projects],
+    outputs=[d.efc.aref, friction.reference, friction.needed],
   )

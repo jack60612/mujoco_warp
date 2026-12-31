@@ -2663,11 +2663,14 @@ def _discrete_free_gyro_kernel(
     efm_con_dof_in: wp.array2d[int],
     efm_con_scale_in: wp.array[float],
     efm_con_nnz_in: wp.array[int],
+    skip: wp.array[bool],
     # Out:
     out: wp.array2d[float],
   ):
     """One block per free body: the threads scan the couplings, then one thread solves."""
     worldid, freeid, tid = wp.tid()
+    if skip and skip[worldid]:
+      return
     nthread = wp.block_dim()
     bodyid = body_freeadr[freeid]
     dof_adr = body_dofadr[bodyid]
@@ -2808,7 +2811,9 @@ def _discrete_free_gyro_kernel(
   return _discrete_free_gyro
 
 
-def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: wp.array2d[float], is_inverse: bool):
+def _launch_discrete_free_gyro(
+  m: Model, d: Data, out: wp.array2d[float], qacc: wp.array2d[float], is_inverse: bool, skip: wp.array | None = None
+):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
@@ -2876,6 +2881,7 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
       efm_con_dof,
       efm_con_scale,
       efm_con_nnz,
+      skip,
     ],
     outputs=[out],
   )
@@ -3921,17 +3927,16 @@ def _qfrc_smooth(enable_sleep: bool):
   return kernel
 
 
-def _predict_guard_projection(m: Model, d: Data):
+def _predict_guard_projection(m: Model, d: Data, skip: wp.array):
   ws = d._guard_friction
-  if ws is None or ws.offset is None or not guarded_speculative.enabled(m):
-    return
-  skip = guarded_speculative.projection_skip(d)
   acc = d.qacc_smooth
-  if m.free_connected_rigid_roots.size:
-    wp.copy(ws.qacc, acc)
-    _launch_discrete_free_gyro(m, d, ws.qacc, acc, False)
+  if m.body_freeadr.size:
+    wp.launch(derivative._eff_copy_worlds, dim=ws.qacc.shape, inputs=[acc, skip], outputs=[ws.qacc])
+    _launch_discrete_free_gyro(m, d, ws.qacc, acc, False, skip)
     acc = ws.qacc
   sleeping = bool(m.opt.enableflags & EnableBit.SLEEP)
+  if sleeping:
+    wp.copy(ws.qpos, d.qpos)
   wp.launch(
     _next_velocity(sleeping),
     dim=(d.nworld, m.nv),
@@ -3956,7 +3961,9 @@ def _predict_guard_projection(m: Model, d: Data):
     ],
     outputs=[ws.qpos],
   )
-  free_tree.project(m, d, qpos=ws.qpos, qvel=ws.qvel, qacc=acc, skip=skip)
+  if m.free_articulated_roots.size or m.free_connected_rigid_roots.size:
+    free_tree.project(m, d, qpos=ws.qpos, qvel=ws.qvel, qacc=acc, skip=skip)
+  smooth.predict_body_poses(m, d, ws.qpos, ws.xpos, ws.xquat, skip)
 
 
 @event_scope
@@ -3987,8 +3994,8 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
 
   skip_smooth = smooth.skip_qacc_smooth(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
+    skip = guarded_speculative.skip_free_acceleration(m, d)
     if skip_smooth:
-      skip = guarded_speculative.skip_free_acceleration(m, d)
       if skip is None:
         return
       derivative.eff_solve(m, d, d.qacc_smooth, skip=skip)
@@ -3996,8 +4003,9 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
       solver.eff_solve_newton(m, d, d.qacc_smooth)
     else:
       derivative.eff_solve(m, d, d.qacc_smooth)
-    _predict_guard_projection(m, d)
-    guarded_speculative.gate_friction(m, d)
+    if skip is not None:
+      _predict_guard_projection(m, d, skip)
+      guarded_speculative.gate_friction(m, d)
   elif skip_smooth:
     return
   elif factorize:

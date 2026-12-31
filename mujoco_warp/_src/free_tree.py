@@ -142,66 +142,6 @@ def _projection_group(
   return group
 
 
-@wp.func
-def _root_index(roots: wp.array[wp.vec4i], body: int):
-  # Model import orders these entries by body id.
-  lo = int(0)
-  hi = roots.shape[0]
-  while lo < hi:
-    mid = (lo + hi) // 2
-    if roots[mid][0] < body:
-      lo = mid + 1
-    else:
-      hi = mid
-  if lo < roots.shape[0] and roots[lo][0] == body:
-    return lo
-  return -1
-
-
-@wp.func
-def projected_body_start(
-  world: int,
-  body: int,
-  roots: wp.array[wp.vec4i],
-  rigid: wp.array[wp.vec4i],
-  attachments: wp.array[int],
-  body_treeid: wp.array[int],
-  tree_awake: wp.array2d[int],
-  eq_active: wp.array2d[bool],
-  leader: wp.array2d[int],
-  enable_sleep: bool,
-  enable_attachments: bool,
-  enable_components: bool,
-):
-  index = _root_index(roots, body)
-  if index < 0 and enable_components:
-    member = _root_index(rigid, body)
-    if member >= 0:
-      index = roots.shape[0] + member
-  if index < 0:
-    return -1
-  entry = _entry(roots, rigid, index)
-  if (
-    _projection_group(
-      world,
-      index,
-      entry,
-      roots.shape[0],
-      attachments,
-      body_treeid,
-      tree_awake,
-      eq_active,
-      leader,
-      enable_sleep,
-      enable_attachments,
-      enable_components,
-    )
-    == -2
-  ):
-    return -1
-  return entry[1]
-
-
 @cache_kernel
 def _project_kernel(enable_sleep: bool, enable_attachments: bool, enable_components: bool):
   @wp.kernel(module="unique", enable_backward=False)

@@ -259,7 +259,8 @@ def inverse(m: Model, d: Data):
   sensor.sensor_vel(m, d)
 
   is_discrete = m.opt.integrator == IntegratorType.DISCRETE
-  if is_discrete and guarded_speculative.enabled(m):
+  predicts_previews = is_discrete and guarded_speculative.enabled(m)
+  if predicts_previews:
     # Classify previews with the current controls and loads, not the prescribed acceleration.
     forward.fwd_actuation(m, d)
     forward.fwd_acceleration(m, d)
@@ -269,7 +270,7 @@ def inverse(m: Model, d: Data):
     qacc_discrete = wp.clone(d.qacc)
     discrete_acc(m, d, d.qacc)
 
-  if is_discrete:
+  if is_discrete and not predicts_previews:
     derivative.eff_actuation(m, d)
     constraint.regularize_constraint(m, d)
 

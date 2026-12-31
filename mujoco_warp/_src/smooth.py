@@ -134,6 +134,7 @@ def _kinematics_branch(
   use_cache: bool,
   cache_valid: wp.array[int],
   cache_dirty: wp.array2d[int],
+  skip: wp.array[bool],
   # Data out:
   xpos_out: wp.array2d[wp.vec3],
   xquat_out: wp.array2d[wp.quat],
@@ -143,6 +144,8 @@ def _kinematics_branch(
   xanchor64_out: wp.array2d[wp.vec3d],
 ):
   worldid, branchid = wp.tid()
+  if skip and skip[worldid]:
+    return
 
   start = body_branch_start[branchid]
   end = body_branch_start[branchid + 1]
@@ -182,11 +185,13 @@ def _kinematics_branch(
         xquat = wp.normalize(xquat)
 
         xpos64_out[worldid, bodyid] = xpos64
-        xanchor64_out[worldid, jntadr] = xpos64
-        xpos_out[worldid, bodyid] = xpos
         xquat_out[worldid, bodyid] = xquat
-        xanchor_out[worldid, jntadr] = xpos
-        xaxis_out[worldid, jntadr] = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
+        if xpos_out:
+          xpos_out[worldid, bodyid] = xpos
+        if xanchor_out:
+          xanchor64_out[worldid, jntadr] = xpos64
+          xanchor_out[worldid, jntadr] = xpos
+          xaxis_out[worldid, jntadr] = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
         prev_bodyid = bodyid
         prev_xpos64 = xpos64
         prev_xquat = xquat
@@ -241,14 +246,16 @@ def _kinematics_branch(
         # correct for off-center rotation
         xpos64 = xanchor64 - _to_vec3d(math.rot_vec_quat(jnt_pos_val, xquat))
 
-      xanchor64_out[worldid, jntadr] = xanchor64
-      xanchor_out[worldid, jntadr] = _to_vec3(xanchor64)
-      xaxis_out[worldid, jntadr] = xaxis
+      if xanchor_out:
+        xanchor64_out[worldid, jntadr] = xanchor64
+        xanchor_out[worldid, jntadr] = _to_vec3(xanchor64)
+        xaxis_out[worldid, jntadr] = xaxis
       jntadr += 1
 
     xquat = wp.normalize(xquat)
     xpos64_out[worldid, bodyid] = xpos64
-    xpos_out[worldid, bodyid] = _to_vec3(xpos64)
+    if xpos_out:
+      xpos_out[worldid, bodyid] = _to_vec3(xpos64)
     xquat_out[worldid, bodyid] = xquat
     prev_bodyid = bodyid
     prev_xpos64 = xpos64
@@ -711,6 +718,43 @@ def _flex_edges(
   flexedge_velocity_out[worldid, edgeid] = vel
 
 
+def _body_kinematics(m: Model, d: Data, qpos: wp.array, outputs: list, cache=None, skip=None):
+  wp.launch(
+    _kinematics_branch,
+    dim=(d.nworld, m.nbranch),
+    inputs=[
+      m.qpos0,
+      m.body_parentid,
+      m.body_mocapid,
+      m.body_jntnum,
+      m.body_jntadr,
+      m.body_treeid,
+      m.body_pos,
+      m.body_quat,
+      m.jnt_type,
+      m.jnt_qposadr,
+      m.jnt_pos,
+      m.jnt_axis,
+      m.body_branches,
+      m.body_branch_start,
+      qpos,
+      d.mocap_pos,
+      d.mocap_quat,
+      d.tree_awake,
+      cache is not None,
+      cache.valid if cache is not None else None,
+      cache.dirty if cache is not None else None,
+      skip,
+    ],
+    outputs=outputs,
+  )
+
+
+def predict_body_poses(m: Model, d: Data, qpos: wp.array, xpos64: wp.array, xquat: wp.array, skip: wp.array):
+  """Use the live FK at predicted joint coordinates without overwriting live poses."""
+  _body_kinematics(m, d, qpos, [None, xquat, None, None, xpos64, None], skip=skip)
+
+
 @event_scope
 def kinematics1(m: Model, d: Data):
   """Computes body poses and joint anchors and axes."""
@@ -765,34 +809,7 @@ def kinematics1(m: Model, d: Data):
           cache.xanchor64,
         ],
       )
-    wp.launch(
-      _kinematics_branch,
-      dim=(d.nworld, m.nbranch),
-      inputs=[
-        m.qpos0,
-        m.body_parentid,
-        m.body_mocapid,
-        m.body_jntnum,
-        m.body_jntadr,
-        m.body_treeid,
-        m.body_pos,
-        m.body_quat,
-        m.jnt_type,
-        m.jnt_qposadr,
-        m.jnt_pos,
-        m.jnt_axis,
-        m.body_branches,
-        m.body_branch_start,
-        d.qpos,
-        d.mocap_pos,
-        d.mocap_quat,
-        d.tree_awake,
-        cache is not None,
-        cache.valid if cache is not None else d.ntree_awake,
-        cache.dirty if cache is not None else d.tree_awake,
-      ],
-      outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis, d.xpos64, d.xanchor64],
-    )
+    _body_kinematics(m, d, d.qpos, [d.xpos, d.xquat, d.xanchor, d.xaxis, d.xpos64, d.xanchor64], cache)
 
   if enable_sleep and m.nmocap == 0 and d.nworld == 1 and m.opt.graph_conditional:
     wp.capture_if(d.ntree_awake, on_true=_run)
