@@ -4012,6 +4012,11 @@ def _predict_inverse_contacts(m: Model, d: Data):
 def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   """Add up all non-constraint forces, compute qacc_smooth.
 
+  The friction gate for an early contact is one-way per collision pass: once
+  demoted, it stays normal-only until collision detection runs again. To
+  reclassify it after changing forces, rerun collision detection and constraint
+  assembly (for example with ``forward``).
+
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.

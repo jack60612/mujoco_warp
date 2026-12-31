@@ -22,9 +22,9 @@ import warp as wp
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp._src import constraint
 from mujoco_warp._src import forward
 from mujoco_warp._src import smooth
-from mujoco_warp._src import solver
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
@@ -492,32 +492,39 @@ class GuardedSpeculativeTest(parameterized.TestCase):
     np.testing.assert_array_equal(wd.qacc_smooth.numpy(), 123.0)
 
   @parameterized.named_parameters(("dense", mujoco.mjtJacobian.mjJAC_DENSE), ("sparse", mujoco.mjtJacobian.mjJAC_SPARSE))
-  def test_recomputed_acceleration_restores_preview_friction(self, jacobian):
+  def test_demoted_preview_needs_fresh_collision_to_regain_friction(self, jacobian):
     model = _sphere()
     model.opt.jacobian = jacobian
     data = mujoco.MjData(model)
     data.qvel[0] = 0.1
     with wp.ScopedDevice("cpu"):
       wm, wd = _data(model, data, nworld=2)
-      wm.opt.run_qacc_smooth = False
-      wm.opt.deterministic |= DeterminismType.CONSTRAINT
       # World 0 has a preview; world 1 has an ordinary compressed contact.
       positions = np.array([[0.0, 0.0], [0.0, -0.0001]], dtype=np.float32)
       wd.qpos.assign(positions)
+      wd.qfrc_applied.assign(np.array([[0.0, 0.4905], [0.0, 0.0]], dtype=np.float32))
       forward.fwd_position(wm, wd, factorize=False)
       forward.fwd_velocity(wm, wd)
       forward.fwd_actuation(wm, wd)
-      for force in (0.4905, 0.4905, 0.0, 0.0, 0.4905, 0.0):
-        wd.qfrc_applied.assign(np.array([[0.0, force], [0.0, 0.0]], dtype=np.float32))
-        forward.fwd_acceleration(wm, wd, factorize=True)
-        world = wd.contact.worldid.numpy()[:2]
-        dims = wd.contact.dim.numpy()[:2]
-        np.testing.assert_array_equal(dims[np.argsort(world)], [1 if force else 3, 3])
-      solver.solve(wm, wd)
+      forward.fwd_acceleration(wm, wd)
+      order = np.argsort(wd.contact.worldid.numpy()[:2])
+      self.assertTrue(wd.contact.type.numpy()[order[0]] & ContactType.ACCELERATION_PREVIEW)
+      np.testing.assert_array_equal(wd.contact.dim.numpy()[order], [1, 3])
+      wd.qfrc_applied.zero_()
+      constraint.make_constraint(wm, wd)
+      forward.fwd_velocity(wm, wd)
+      forward.fwd_actuation(wm, wd)
+      forward.fwd_acceleration(wm, wd)
+      np.testing.assert_array_equal(wd.nefc.numpy(), [1, 3])
+      np.testing.assert_array_equal(wd.contact.dim.numpy()[order], [1, 3])
+      np.testing.assert_array_equal(wd.contact.efc_address.numpy()[order, :3], [[0, -1, -1], [0, 1, 2]])
+
       _, fresh = _data(model, data, nworld=2)
       fresh.qpos.assign(positions)
+      mjw.forward(wm, wd)  # Refreshes collisions and rebuilds all rows.
       mjw.forward(wm, fresh)
     self.assertLess(fresh.qacc.numpy()[0, 0], -1.0)
+    np.testing.assert_array_equal(wd.nefc.numpy(), [3, 3])
     np.testing.assert_array_equal(wd.qfrc_constraint.numpy(), fresh.qfrc_constraint.numpy())
     np.testing.assert_array_equal(wd.qacc.numpy(), fresh.qacc.numpy())
 
