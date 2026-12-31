@@ -37,6 +37,7 @@ from mujoco_warp._src.types import Model
 def enabled(m: Model) -> bool:
   return (
     m.ngeom > 0
+    and m.opt.run_collision_detection
     and m.opt.integrator == IntegratorType.DISCRETE
     and speculative_enabled(m)
     and not m.opt.disableflags & (DisableBit.CONTACT | DisableBit.CONSTRAINT)
@@ -153,6 +154,7 @@ def _promote_guarded_rows(
   elliptic_friction: bool,
   contact_type: wp.array[int],
   dim: wp.array[int],
+  saved_dim: wp.array[int],
 ):
   c = wp.tid()
   if c >= nacon[0]:
@@ -187,6 +189,8 @@ def _promote_guarded_rows(
   contact_type[c] = typ | ContactType.SPECULATIVE | ContactType.ACCELERATION_PREVIEW
   if not elliptic_friction:
     dim[c] = 1
+  if saved_dim:
+    saved_dim[c] = 0
 
 
 @wp.kernel(enable_backward=False)
@@ -268,6 +272,14 @@ def _end_gap(p: WitnessMotion, c: int, w: int, gap: float) -> float:
   return float(result)
 
 
+@wp.struct
+class SavedTangents:
+  dim: wp.array[int]
+  rows: wp.array2d[wp.vec2i]
+  motion: wp.array2d[wp.vec4]
+  dense_jac: wp.array3d[float]
+
+
 @wp.kernel(enable_backward=False)
 def _gate_friction(
   nacon: wp.array[int],
@@ -277,6 +289,7 @@ def _gate_friction(
   acceleration: wp.array2d[float],
   sparse: bool,
   motion: WitnessMotion,
+  saved: SavedTangents,
   dim: wp.array[int],
   address: wp.array2d[int],
   rownnz: wp.array2d[int],
@@ -308,19 +321,44 @@ def _gate_friction(
   h = motion.timestep[w % motion.timestep.shape[0]]
   gap = _end_gap(motion, c, w, reference[c][1])
   aref[w, normal] = wp.min(reference[c][0], normal_acceleration - gap / (h * h))
-  if dim[c] <= 1 or gap < 0.0:
-    return
-
-  # A separating preview must not buy a normal force to obtain friction.
-  # Leave the allocated slots inert; the original normal row keeps its law.
-  rowtype[w, normal] = int(ConstraintType.CONTACT_FRICTIONLESS)
-  for j in range(1, dim[c]):
-    row = address[c, j]
-    if row >= 0:
+  if gap < 0.0:
+    if not saved.dim or saved.dim[c] <= 1:
+      return
+    # Acceleration may be evaluated again with a different applied load.
+    rowtype[w, normal] = int(ConstraintType.CONTACT_ELLIPTIC)
+    # The allocator reserves an entire contiguous cone, and sorting preserves its component order.
+    for j in range(1, saved.dim[c]):
+      row = normal + j
+      address[c, j] = row
+      entry = saved.rows[w, row]
+      if sparse:
+        rownnz[w, row] = entry[0]
+      else:
+        for dof in range(jac.shape[2]):
+          jac[w, row, dof] = saved.dense_jac[w, row, dof]
+      value = saved.motion[w, row]
+      jvel[w, row] = value[0]
+      vel[w, row] = value[1]
+      aref[w, row] = value[2]
+      force[w, row] = value[3]
+      state[w, row] = entry[1]
+      rowtype[w, row] = int(ConstraintType.CONTACT_ELLIPTIC)
+    dim[c] = saved.dim[c]
+    saved.dim[c] = 0
+  elif dim[c] > 1:
+    # A separating preview must not buy a normal force to obtain friction.
+    # Save only demoted rows; the sparse Jacobian data itself is not erased.
+    rowtype[w, normal] = int(ConstraintType.CONTACT_FRICTIONLESS)
+    saved.dim[c] = dim[c]
+    for j in range(1, dim[c]):
+      row = normal + j
+      saved.rows[w, row] = wp.vec2i(rownnz[w, row] if sparse else 0, state[w, row])
+      saved.motion[w, row] = wp.vec4(jvel[w, row], vel[w, row], aref[w, row], force[w, row])
       if sparse:
         rownnz[w, row] = 0
       else:
         for dof in range(jac.shape[2]):
+          saved.dense_jac[w, row, dof] = jac[w, row, dof]
           jac[w, row, dof] = 0.0
       jvel[w, row] = 0.0
       vel[w, row] = 0.0
@@ -329,7 +367,7 @@ def _gate_friction(
       state[w, row] = int(ConstraintState.SATISFIED)
       force[w, row] = 0.0
       address[c, j] = -1
-  dim[c] = 1
+    dim[c] = 1
 
 
 class Workspace:
@@ -343,6 +381,13 @@ class Workspace:
     self.qacc = wp.empty_like(d.qacc) if mujoco.mjtJoint.mjJNT_FREE in mjm.jnt_type else None
     self.xpos = wp.empty_like(d.xpos64)
     self.xquat = wp.empty_like(d.xquat)
+    self.tangents = SavedTangents()
+    if d.contact.efc_address.shape[1] > 1 and d.njmax > 1:
+      self.tangents.dim = wp.empty(d.naconmax, dtype=int, device=device)
+      self.tangents.rows = wp.empty((d.nworld, d.njmax), dtype=wp.vec2i, device=device)
+      self.tangents.motion = wp.empty((d.nworld, d.njmax), dtype=wp.vec4, device=device)
+      if d.efc.J.shape[1] == d.njmax:
+        self.tangents.dense_jac = wp.empty_like(d.efc.J)
 
 
 def init_workspace(mjm: mujoco.MjModel, d: Data):
@@ -381,6 +426,7 @@ def gate_friction(m: Model, d: Data, acc: wp.array):
       acc,
       m.is_sparse,
       p,
+      ws.tangents,
     ],
     outputs=[
       d.contact.dim,
@@ -424,7 +470,7 @@ def promote(m: Model, d: Data, ctx: CollisionContext | None, elliptic_friction: 
       has_motion,
       elliptic_friction and m.opt.cone == ConeType.ELLIPTIC,
     ],
-    outputs=[d.contact.type, d.contact.dim],
+    outputs=[d.contact.type, d.contact.dim, d._guard_friction.tangents.dim if d._guard_friction is not None else None],
   )
 
 

@@ -24,6 +24,7 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp._src import forward
 from mujoco_warp._src import smooth
+from mujoco_warp._src import solver
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
@@ -472,6 +473,53 @@ class GuardedSpeculativeTest(parameterized.TestCase):
     self.assertLessEqual(preview.max(), preview[0] + roundoff)
     self.assertLessEqual(np.diff(preview).max(), np.diff(ordinary).max() + roundoff)
     self.assertLess(preview[-1], preview[0])
+
+  @parameterized.named_parameters(("full_forward", False), ("acceleration_only", True))
+  def test_external_contacts_do_not_reuse_internal_preview_mask(self, acceleration_only):
+    model = _sphere()
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, mujoco.MjData(model))
+      mjw.forward(wm, wd)
+      self.assertTrue(wd.contact.type.numpy()[0] & ContactType.ACCELERATION_PREVIEW)
+      wm.opt.run_collision_detection = False
+      wm.opt.run_qacc_smooth = False
+      wd.nacon.zero_()
+      wd.qacc_smooth.fill_(123.0)
+      if acceleration_only:
+        forward.fwd_acceleration(wm, wd)
+      else:
+        mjw.forward(wm, wd)
+    np.testing.assert_array_equal(wd.qacc_smooth.numpy(), 123.0)
+
+  @parameterized.named_parameters(("dense", mujoco.mjtJacobian.mjJAC_DENSE), ("sparse", mujoco.mjtJacobian.mjJAC_SPARSE))
+  def test_recomputed_acceleration_restores_preview_friction(self, jacobian):
+    model = _sphere()
+    model.opt.jacobian = jacobian
+    data = mujoco.MjData(model)
+    data.qvel[0] = 0.1
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data, nworld=2)
+      wm.opt.run_qacc_smooth = False
+      wm.opt.deterministic |= DeterminismType.CONSTRAINT
+      # World 0 has a preview; world 1 has an ordinary compressed contact.
+      positions = np.array([[0.0, 0.0], [0.0, -0.0001]], dtype=np.float32)
+      wd.qpos.assign(positions)
+      forward.fwd_position(wm, wd, factorize=False)
+      forward.fwd_velocity(wm, wd)
+      forward.fwd_actuation(wm, wd)
+      for force in (0.4905, 0.4905, 0.0, 0.0, 0.4905, 0.0):
+        wd.qfrc_applied.assign(np.array([[0.0, force], [0.0, 0.0]], dtype=np.float32))
+        forward.fwd_acceleration(wm, wd, factorize=True)
+        world = wd.contact.worldid.numpy()[:2]
+        dims = wd.contact.dim.numpy()[:2]
+        np.testing.assert_array_equal(dims[np.argsort(world)], [1 if force else 3, 3])
+      solver.solve(wm, wd)
+      _, fresh = _data(model, data, nworld=2)
+      fresh.qpos.assign(positions)
+      mjw.forward(wm, fresh)
+    self.assertLess(fresh.qacc.numpy()[0, 0], -1.0)
+    np.testing.assert_array_equal(wd.qfrc_constraint.numpy(), fresh.qfrc_constraint.numpy())
+    np.testing.assert_array_equal(wd.qacc.numpy(), fresh.qacc.numpy())
 
   def test_acceleration_only_first_impact_and_inverse(self):
     m = _sphere()
