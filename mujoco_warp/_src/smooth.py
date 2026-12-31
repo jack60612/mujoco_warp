@@ -750,8 +750,24 @@ def _body_kinematics(m: Model, d: Data, qpos: wp.array, outputs: list, cache=Non
   )
 
 
+@wp.kernel(enable_backward=False)
+def _copy_world_body_pose(
+  skip: wp.array[bool],
+  xpos: wp.array2d[wp.vec3d],
+  xquat: wp.array2d[wp.quat],
+  xpos_next: wp.array2d[wp.vec3d],
+  xquat_next: wp.array2d[wp.quat],
+):
+  world = wp.tid()
+  if not skip[world]:
+    xpos_next[world, 0] = xpos[world, 0]
+    xquat_next[world, 0] = xquat[world, 0]
+
+
 def predict_body_poses(m: Model, d: Data, qpos: wp.array, xpos64: wp.array, xquat: wp.array, skip: wp.array):
   """Use the live FK at predicted joint coordinates without overwriting live poses."""
+  # Body branches start below body 0; use the live world frame as their root.
+  wp.launch(_copy_world_body_pose, d.nworld, inputs=[skip, d.xpos64, d.xquat], outputs=[xpos64, xquat])
   _body_kinematics(m, d, qpos, [None, xquat, None, None, xpos64, None], skip=skip)
 
 

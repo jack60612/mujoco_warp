@@ -3905,10 +3905,13 @@ def _qfrc_smooth(enable_sleep: bool):
     qfrc_bias_in: wp.array2d[float],
     qfrc_passive_in: wp.array2d[float],
     qfrc_actuator_in: wp.array2d[float],
+    skip: wp.array[bool],
     # Data out:
     qfrc_smooth_out: wp.array2d[float],
   ):
     worldid, dofid = wp.tid()
+    if skip and skip[worldid]:
+      return
 
     if wp.static(enable_sleep):
       bodyid = dof_bodyid[dofid]
@@ -3927,9 +3930,8 @@ def _qfrc_smooth(enable_sleep: bool):
   return kernel
 
 
-def _predict_guard_projection(m: Model, d: Data, skip: wp.array):
+def _predict_guard_projection(m: Model, d: Data, skip: wp.array, acc: wp.array):
   ws = d._guard_friction
-  acc = d.qacc_smooth
   if m.body_freeadr.size:
     wp.launch(derivative._eff_copy_worlds, dim=ws.qacc.shape, inputs=[acc, skip], outputs=[ws.qacc])
     _launch_discrete_free_gyro(m, d, ws.qacc, acc, False, skip)
@@ -3966,18 +3968,9 @@ def _predict_guard_projection(m: Model, d: Data, skip: wp.array):
   smooth.predict_body_poses(m, d, ws.qpos, ws.xpos, ws.xquat, skip)
 
 
-@event_scope
-def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
-  """Add up all non-constraint forces, compute qacc_smooth.
-
-  Args:
-    m: The model containing kinematic and dynamic information.
-    d: The data object containing the current state and output arrays.
-    factorize: Flag to factorize inertia matrix.
-  """
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+def _smooth_force(m: Model, d: Data, out: wp.array, skip: wp.array | None = None):
   wp.launch(
-    _qfrc_smooth(enable_sleep),
+    _qfrc_smooth(bool(m.opt.enableflags & EnableBit.SLEEP)),
     dim=(d.nworld, m.nv),
     inputs=[
       m.body_treeid,
@@ -3987,11 +3980,44 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
       d.qfrc_bias,
       d.qfrc_passive,
       d.qfrc_actuator,
+      skip,
     ],
-    outputs=[d.qfrc_smooth],
+    outputs=[out],
   )
-  xfrc_accumulate(m, d, d.qfrc_smooth)
+  xfrc_accumulate(m, d, out, skip=skip)
 
+
+def _predict_inverse_contacts(m: Model, d: Data):
+  skip = guarded_speculative.skip_free_acceleration(m, d)
+  if skip is None:
+    return
+  # Inverse does not run the control law. Use the actuator force already in
+  # Data, and borrow the predicted-velocity and inverse-force buffers for RHS
+  # and acceleration until they are written below.
+  rhs = d._guard_friction.qvel
+  acc = d.qfrc_inverse
+  _smooth_force(m, d, rhs, skip)
+  wp.launch(
+    derivative._eff_rhs,
+    rhs.shape,
+    inputs=[m.opt.enableflags, m.dof_treeid, d.tree_awake, rhs, d.efm_c, d.efm_ca, skip],
+    outputs=[rhs],
+  )
+  derivative.eff_solve(m, d, acc, qfrc=rhs, skip=skip)
+  _predict_guard_projection(m, d, skip, acc)
+  guarded_speculative.gate_friction(m, d, acc)
+
+
+@event_scope
+def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
+  """Add up all non-constraint forces, compute qacc_smooth.
+
+  Args:
+    m: The model containing kinematic and dynamic information.
+    d: The data object containing the current state and output arrays.
+    factorize: Flag to factorize inertia matrix.
+  """
+  _smooth_force(m, d, d.qfrc_smooth)
   skip_smooth = smooth.skip_qacc_smooth(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
     skip = guarded_speculative.skip_free_acceleration(m, d)
@@ -4004,8 +4030,8 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
     else:
       derivative.eff_solve(m, d, d.qacc_smooth)
     if skip is not None:
-      _predict_guard_projection(m, d, skip)
-      guarded_speculative.gate_friction(m, d)
+      _predict_guard_projection(m, d, skip, d.qacc_smooth)
+      guarded_speculative.gate_friction(m, d, d.qacc_smooth)
   elif skip_smooth:
     return
   elif factorize:

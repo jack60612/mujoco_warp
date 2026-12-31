@@ -972,7 +972,8 @@ def mul_m_warp_kernel(check_skip: bool, skip_sleeping: bool = False):
   return _mul_m_warp
 
 
-@wp.func_native(snippet="""
+@wp.func_native(
+  snippet="""
   double sum = value;
 #if defined(__CUDA_ARCH__)
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -980,9 +981,9 @@ def mul_m_warp_kernel(check_skip: bool, skip_sleeping: bool = False):
   }
 #endif
   return sum;
-""")
-def _warp_sum_f64(value: wp.float64) -> wp.float64:
-  ...
+"""
+)
+def _warp_sum_f64(value: wp.float64) -> wp.float64: ...
 
 
 @cache_kernel
@@ -1133,6 +1134,7 @@ def mul_m(
     vec: Input vector to multiply by M.
     skip: Per-world bitmask to skip computing output.
     M: Input matrix: M @ vec.
+    skip_sleeping: Exclude sleeping DOFs from the sparse multiply.
   """
   check_skip = skip is not None
   skip = skip or wp.empty(0, dtype=bool)
@@ -1148,12 +1150,7 @@ def mul_m(
       inputs=[M, vec, skip],
       outputs=[res],
     )
-  elif (
-    M.device.is_cuda
-    and m.nv >= 128
-    and m.M_mulm_entry.shape[0] >= 32 * m.nv
-    and not m.opt.deterministic
-  ):
+  elif M.device.is_cuda and m.nv >= 128 and m.M_mulm_entry.shape[0] >= 32 * m.nv and not m.opt.deterministic:
     wp.launch(
       mul_m_warp_kernel(check_skip, skip_sleeping),
       dim=(d.nworld, m.nv, 32),
@@ -1183,10 +1180,13 @@ def _apply_ft_gather(
   # In:
   ft_in: wp.array2d[wp.spatial_vector],
   flg_add: bool,
+  skip: wp.array[bool],
   # Out:
   qfrc_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
+  if skip and skip[worldid]:
+    return
   cdof = cdof_in[worldid, dofid]
   rotational_cdof = wp.vec3(cdof[0], cdof[1], cdof[2])
   jac = wp.spatial_vector(cdof[3], cdof[4], cdof[5], cdof[0], cdof[1], cdof[2])
@@ -1221,9 +1221,12 @@ def _apply_ft_scatter(
   subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
   ft_in: wp.array2d[wp.spatial_vector],
+  skip: wp.array[bool],
   qfrc_out: wp.array2d[float],
 ):
   worldid, bodyid = wp.tid()
+  if skip and skip[worldid]:
+    return
 
   # J' ft over the ancestor dofs of bodies with a wrench
   ft = ft_in[worldid, bodyid]
@@ -1247,19 +1250,26 @@ def _apply_ft_scatter(
 
 
 def apply_ft(
-  m: Model, d: Data, ft: wp.array2d[wp.spatial_vector], qfrc: wp.array2d[float], flg_add: bool, sparse: bool = False
+  m: Model,
+  d: Data,
+  ft: wp.array2d[wp.spatial_vector],
+  qfrc: wp.array2d[float],
+  flg_add: bool,
+  sparse: bool = False,
+  *,
+  skip: wp.array | None = None,
 ):
-  """Maps body wrenches ft to dof space; sparse: most wrenches are zero."""
+  """Maps body wrenches to DOF space, optionally skipping selected worlds."""
   deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS) or (
     wp.config.deterministic != wp.DeterministicMode.NOT_GUARANTEED
   )
-  if not sparse or deterministic:
+  if not sparse or deterministic or (skip is not None and not flg_add):
     # Gather in body order instead of reserving a deterministic scatter record
     # for every possible body/DOF contribution.
     wp.launch(
       _apply_ft_gather,
       dim=(d.nworld, m.nv),
-      inputs=[m.body_rootid, m.dof_bodyid, m.body_subtreenum, d.xipos, d.subtree_com, d.cdof, ft, flg_add],
+      inputs=[m.body_rootid, m.dof_bodyid, m.body_subtreenum, d.xipos, d.subtree_com, d.cdof, ft, flg_add, skip],
       outputs=[qfrc],
     )
     return
@@ -1270,21 +1280,33 @@ def apply_ft(
   wp.launch(
     _apply_ft_scatter,
     dim=(d.nworld, m.nbody),
-    inputs=[m.body_rootid, m.body_weldid, m.body_dofnum, m.body_dofadr, m.dof_parentid, d.xipos, d.subtree_com, d.cdof, ft],
+    inputs=[
+      m.body_rootid,
+      m.body_weldid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.dof_parentid,
+      d.xipos,
+      d.subtree_com,
+      d.cdof,
+      ft,
+      skip,
+    ],
     outputs=[qfrc],
   )
 
 
 @event_scope
-def xfrc_accumulate(m: Model, d: Data, qfrc: wp.array2d[float]):
+def xfrc_accumulate(m: Model, d: Data, qfrc: wp.array2d[float], *, skip: wp.array | None = None):
   """Map applied forces at each body via Jacobians to dof space and accumulate.
 
   Args:
     m: The model containing kinematic and dynamic information (device).
     d: The data object containing the current state and output arrays (device).
     qfrc: Total applied force mapped to dof space.
+    skip: Optional mask of worlds to leave unchanged.
   """
-  apply_ft(m, d, d.xfrc_applied, qfrc, True, sparse=True)
+  apply_ft(m, d, d.xfrc_applied, qfrc, True, sparse=True, skip=skip)
 
 
 @wp.func
@@ -1667,7 +1689,18 @@ def jac_dot_dof(
   com = subtree_com_in[worldid, body_rootid[bodyid]]
   offset = point - com
   return jac_dot_dof_offset(
-    jnt_type, jnt_dofadr, dof_bodyid, dof_jntid, body_isdofancestor, cdof_in, cvel_in, cdof_dot_in, offset, bodyid, dofid, worldid
+    jnt_type,
+    jnt_dofadr,
+    dof_bodyid,
+    dof_jntid,
+    body_isdofancestor,
+    cdof_in,
+    cvel_in,
+    cdof_dot_in,
+    offset,
+    bodyid,
+    dofid,
+    worldid,
   )
 
 

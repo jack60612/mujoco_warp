@@ -22,8 +22,11 @@ import warp as wp
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp._src import forward
+from mujoco_warp._src import smooth
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import IntegratorType
 
 
@@ -242,8 +245,111 @@ class GuardedSpeculativeTest(parameterized.TestCase):
     self.assertEqual(wd.contact.dim.numpy()[0], 1)
     np.testing.assert_allclose(wd.qvel.numpy()[0], [0.1, 9.81 * 0.002], atol=1e-7)
 
-  @parameterized.named_parameters(("fast", 1.0), ("slow", 0.05), ("twig", None))
-  def test_continuous_preview_does_not_add_energy(self, speed):
+  @parameterized.named_parameters(
+    ("vertical_closing", 90.0, True, False),
+    ("vertical_opening", 90.0, False, False),
+    ("tilted_closing", 60.0, True, False),
+    ("tilted_opening", 60.0, False, False),
+    ("tilted_mocap_opening", 60.0, False, True),
+  )
+  def test_preview_beside_wall(self, angle, closing, mocap):
+    radians = np.deg2rad(angle)
+    normal_x, normal_z = np.sin(radians), np.cos(radians)
+    x, z = 0.1 + 0.05001 * normal_x, 0.05001 * normal_z
+    wall = f'<geom type="plane" pos=".1 0 0" euler="0 {angle} 0" size="1 1 .1"/>'
+    if mocap:
+      # MuJoCo requires world planes; use a box's flat top as the mocap witness.
+      wall = f"""<body mocap="true" pos="{0.1 - 0.1 * normal_x} 0 {-0.1 * normal_z}" euler="0 {angle} 0">
+        <geom type="box" size="1 1 .1"/>
+      </body>"""
+    model = mujoco.MjModel.from_xml_string(f"""<mujoco>
+      <option integrator="discrete" timestep=".002" cone="elliptic" gravity="{-9.81 * normal_x} 0 {-9.81 * normal_z}">
+        <flag speculative="enable"/>
+      </option>
+      <worldbody>
+        {wall}
+        <body pos="{x} 0 {z}">
+          <joint type="slide" axis="{normal_x} 0 {normal_z}"/><joint type="slide" axis="0 1 0"/>
+          <geom size=".05" mass=".05" friction=".5 .01 .001"/>
+        </body>
+      </worldbody>
+    </mujoco>""")
+    data = mujoco.MjData(model)
+    data.qvel[1] = 0.1
+    if not closing:
+      data.qfrc_applied[0] = 0.05 * 9.81 * 2
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, data)
+      mjw.step(wm, wd)
+    self.assertTrue(wd.contact.type.numpy()[0] & ContactType.ACCELERATION_PREVIEW)
+    if closing:
+      self.assertEqual(wd.contact.dim.numpy()[0], 3)
+      self.assertLess(wd.qvel.numpy()[0, 1], 0.099)
+      self.assertLess(wd.efc.force.numpy()[0, 0], 0.5)
+    else:
+      self.assertEqual(wd.contact.dim.numpy()[0], 1)
+      np.testing.assert_allclose(wd.qvel.numpy()[0], [0.002 * 9.81, 0.1], atol=1e-7)
+
+  def test_predicted_mixed_body_poses_match_applied_step(self):
+    model = mujoco.MjModel.from_xml_string("""<mujoco>
+      <option integrator="discrete" timestep=".002" cone="elliptic"><flag speculative="enable"/></option>
+      <default><geom size=".02" mass=".1" contype="0" conaffinity="0"/></default>
+      <worldbody>
+        <body pos=".37 .22 .3"><joint type="hinge" axis="1 2 3"/><geom pos=".07 .01 .03"/>
+          <body pos=".19 .34 -.01"><joint type="slide" axis="3 -1 1"/><geom/></body>
+        </body>
+        <body pos="1 .11 .3"><freejoint/><geom pos=".01 .03 .11"/>
+          <body pos=".13 .04 .17"><joint type="ball" pos=".02 .04 .01"/><geom/></body>
+        </body>
+        <body pos=".03 .01 .29" mocap="true"><geom/></body>
+      </worldbody>
+    </mujoco>""")
+    rng = np.random.default_rng(1239)
+    with wp.ScopedDevice("cpu"):
+      mask = wp.zeros(1, dtype=bool)
+      for _ in range(4):
+        data = mujoco.MjData(model)
+        mujoco.mj_integratePos(model, data.qpos, rng.uniform(-0.8, 0.8, model.nv), 0.75)
+        data.qvel[:] = rng.uniform(-3, 3, model.nv)
+        data.mocap_pos[0] = rng.uniform(-1, 1, 3)
+        q = rng.normal(size=4)
+        data.mocap_quat[0] = q / np.linalg.norm(q)
+        wm, wd = _data(model, data)
+        mjw.forward(wm, wd)
+        forward._predict_guard_projection(wm, wd, mask, wd.qacc_smooth)
+        pos, quat = wd._guard_friction.xpos.numpy(), wd._guard_friction.xquat.numpy()
+        mjw.step(wm, wd)
+        smooth.kinematics(wm, wd)
+        # FK and the integrator use float32 joint coordinates and quaternions.
+        np.testing.assert_allclose(pos, wd.xpos64.numpy(), atol=5e-7, rtol=0)
+        np.testing.assert_allclose(quat, wd.xquat.numpy(), atol=5e-7, rtol=0)
+
+  def test_inverse_does_not_evaluate_control_without_preview(self):
+    model = mujoco.MjModel.from_xml_string("""<mujoco>
+      <option integrator="discrete" timestep=".002" cone="elliptic"><flag speculative="enable"/></option>
+      <worldbody>
+        <geom type="plane" size="1 1 .1"/>
+        <body pos="0 0 .5"><joint name="lift" type="slide" axis="0 0 1"/><geom size=".05" mass=".05"/></body>
+      </worldbody>
+      <actuator><position joint="lift" kp="30" forcerange="-2 4" timeconst=".01"/></actuator>
+    </mujoco>""")
+    with wp.ScopedDevice("cpu"):
+      wm, wd = _data(model, mujoco.MjData(model))
+      wd.act.fill_(1.0)
+      wd.ctrl.fill_(2.0)
+      mjw.forward(wm, wd)
+      self.assertEqual(wd.actuator_force.numpy()[0, 0], 4.0)
+      outputs = (wd.actuator_force, wd.qfrc_actuator, wd.act_dot, wd.qacc_smooth)
+      before = [output.numpy() for output in outputs]
+      wm.callback.act_bias = lambda *_: self.fail("inverse invoked the actuator callback")
+      wd.ctrl.fill_(-2.0)
+      wd.act.fill_(-1.0)
+      mjw.inverse(wm, wd)
+    for original, output in zip(before, outputs):
+      np.testing.assert_array_equal(output.numpy(), original)
+
+  @parameterized.named_parameters(("fast", 1.0, 6), ("slow", 0.05, 0), ("twig", None, 2))
+  def test_continuous_preview_does_not_add_energy(self, speed, max_switches):
     if speed is None:
       model = mujoco.MjModel.from_xml_string("""<mujoco>
         <option integrator="discrete" timestep=".002" cone="elliptic" iterations="100" tolerance="1e-8">
@@ -278,19 +384,41 @@ class GuardedSpeculativeTest(parameterized.TestCase):
       mujoco.mj_energyVel(model, data)
       return float(data.energy.sum())
 
-    initial = energy()
-    peak = initial
-    with wp.ScopedDevice("cpu"):
-      wm, wd = _data(model, data)
+    def replay(wm, wd):
+      previous = {}
+      switches = 0
+      energies = [energy()]
       for _ in range(350):
         mjw.step(wm, wd)
+        ncontacts = wd.nacon.numpy()[0]
+        contact_types = wd.contact.type.numpy()[:ncontacts]
+        address = wd.contact.efc_address.numpy()[:ncontacts]
+        current = {
+          tuple(geom): row[1] >= 0
+          for geom, kind, row in zip(wd.contact.geom.numpy()[:ncontacts], contact_types, address)
+          if kind & ContactType.ACCELERATION_PREVIEW and row[0] >= 0
+        }
+        switches += sum(previous[geom] != current[geom] for geom in previous.keys() & current.keys())
+        previous = current
         data.qpos[:] = wd.qpos.numpy()[0]
         data.qvel[:] = wd.qvel.numpy()[0]
-        final = energy()
-        peak = max(peak, final)
+        energies.append(energy())
+      return np.asarray(energies), switches
+
+    initial_pos, initial_vel = data.qpos.copy(), data.qvel.copy()
+    with wp.ScopedDevice("cpu"):
+      preview, switches = replay(*_data(model, data))
+      data.qpos[:], data.qvel[:] = initial_pos, initial_vel
+      wm, wd = _data(model, data)
+      wm.opt.enableflags &= ~EnableBit.SPECULATIVE
+      ordinary, ordinary_switches = replay(wm, wd)
+    self.assertEqual(ordinary_switches, 0)
+    self.assertLessEqual(switches, max_switches)
     # The twig's first unconstrained tick changes computed energy by a few float32 ULPs.
-    self.assertLessEqual(peak, initial * (1.0 + 8.0 * np.finfo(np.float32).eps))
-    self.assertLess(final, initial)
+    roundoff = preview[0] * 8.0 * np.finfo(np.float32).eps
+    self.assertLessEqual(preview.max(), preview[0] + roundoff)
+    self.assertLessEqual(np.diff(preview).max(), np.diff(ordinary).max() + roundoff)
+    self.assertLess(preview[-1], preview[0])
 
   def test_acceleration_only_first_impact_and_inverse(self):
     m = _sphere()

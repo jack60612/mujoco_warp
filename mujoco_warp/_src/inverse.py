@@ -18,7 +18,6 @@ import warp as wp
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import forward
-from mujoco_warp._src import guarded_speculative
 from mujoco_warp._src import sensor
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
@@ -259,20 +258,16 @@ def inverse(m: Model, d: Data):
   sensor.sensor_vel(m, d)
 
   is_discrete = m.opt.integrator == IntegratorType.DISCRETE
-  predicts_previews = is_discrete and guarded_speculative.enabled(m)
-  if predicts_previews:
-    # Classify previews with the current controls and loads, not the prescribed acceleration.
-    forward.fwd_actuation(m, d)
-    forward.fwd_acceleration(m, d)
   invdiscrete = (m.opt.enableflags & EnableBit.INVDISCRETE) or is_discrete
   if invdiscrete:
     # save discrete-time qacc and compute continuous-time qacc
     qacc_discrete = wp.clone(d.qacc)
     discrete_acc(m, d, d.qacc)
 
-  if is_discrete and not predicts_previews:
+  if is_discrete:
     derivative.eff_actuation(m, d)
     constraint.regularize_constraint(m, d)
+    forward._predict_inverse_contacts(m, d)
 
   inv_constraint(m, d)
   smooth.rne(m, d)

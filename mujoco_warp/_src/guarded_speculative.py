@@ -332,13 +332,6 @@ def _gate_friction(
   dim[c] = 1
 
 
-@wp.kernel
-def _init_world_pose(xpos: wp.array2d[wp.vec3d], xquat: wp.array2d[wp.quat]):
-  w = wp.tid()
-  xpos[w, 0] = wp.vec3d(0.0)
-  xquat[w, 0] = wp.quat_identity()
-
-
 class Workspace:
   def __init__(self, d: Data, mjm: mujoco.MjModel):
     device = d.qpos.device
@@ -350,7 +343,6 @@ class Workspace:
     self.qacc = wp.empty_like(d.qacc) if mujoco.mjtJoint.mjJNT_FREE in mjm.jnt_type else None
     self.xpos = wp.empty_like(d.xpos64)
     self.xquat = wp.empty_like(d.xquat)
-    wp.launch(_init_world_pose, dim=d.nworld, outputs=[self.xpos, self.xquat], device=device)
 
 
 def init_workspace(mjm: mujoco.MjModel, d: Data):
@@ -366,7 +358,7 @@ def skip_free_acceleration(m: Model, d: Data) -> wp.array | None:
   return ws.skip
 
 
-def gate_friction(m: Model, d: Data):
+def gate_friction(m: Model, d: Data, acc: wp.array):
   ws = d._guard_friction
   p = WitnessMotion()
   p.timestep = m.opt.timestep
@@ -386,7 +378,7 @@ def gate_friction(m: Model, d: Data):
       d.contact.type,
       d.contact.worldid,
       ws.reference,
-      d.qacc_smooth,
+      acc,
       m.is_sparse,
       p,
     ],
